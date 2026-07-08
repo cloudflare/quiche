@@ -13695,6 +13695,7 @@ fn pmtud_probe_success(
     config.verify_peer(false);
     config.set_max_send_udp_payload_size(1400);
     config.discover_pmtu(true);
+    config.set_pmtud_raise_timer(Duration::from_millis(50));
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
@@ -13743,6 +13744,36 @@ fn pmtud_probe_success(
 
     assert_eq!(pipe.advance(), Ok(()));
     assert_eq!(pipe.client.path_event_next(), Some(expected_valid));
+    assert_eq!(pipe.client.path_event_next(), None);
+
+    // Once the raise timer expires, the path re-enters the Search Phase and
+    // re-discovers the same PMTU.
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert!(pmtud.should_probe());
+    assert_eq!(pmtud.get_probe_size(), 1400);
+
+    assert_eq!(pipe.advance(), Ok(()));
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert_eq!(pmtud.get_pmtu(), Some(1400));
+    assert!(pmtud.raise_timer().is_some());
     assert_eq!(pipe.client.path_event_next(), None);
 }
 
@@ -13978,6 +14009,7 @@ fn enable_pmtud_mid_handshake(
         server_config.set_cc_algorithm_name(cc_algorithm_name),
         Ok(())
     );
+    server_config.set_pmtud_raise_timer(Duration::from_secs(1200));
 
     let mut client_config = Config::new(PROTOCOL_VERSION).unwrap();
     client_config
@@ -14041,6 +14073,18 @@ fn enable_pmtud_mid_handshake(
         .unwrap()
         .get_current_mtu();
     assert_eq!(current_mtu, 1350);
+
+    // PMTUD enabled mid-handshake inherits the raise timer from Config.
+    assert!(pipe
+        .server
+        .paths
+        .get_active_mut()
+        .unwrap()
+        .pmtud
+        .as_mut()
+        .unwrap()
+        .raise_timer()
+        .is_some());
 
     let path_stats = pipe.server.path_stats().next().unwrap();
     assert_eq!(path_stats.pmtu, current_mtu);
