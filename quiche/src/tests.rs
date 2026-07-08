@@ -13832,6 +13832,7 @@ fn pmtud_probe_retry_after_loss(
     config.set_max_send_udp_payload_size(1400);
     config.discover_pmtu(true);
     config.set_pmtud_max_probes(2);
+    config.set_pmtud_raise_timer(Duration::from_millis(50));
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
@@ -13944,6 +13945,44 @@ fn pmtud_probe_retry_after_loss(
     assert!(pmtus.len() > 1);
     assert!(pmtus.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(pmtus.last(), Some(&current_mtu));
+
+    // Once the raise timer expires, the path re-enters the Search Phase and
+    // probes the maximum supported MTU again.
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert!(pmtud.should_probe());
+    assert_eq!(pmtud.get_probe_size(), 1400);
+
+    assert_eq!(pipe.advance(), Ok(()));
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert_eq!(pmtud.get_pmtu(), Some(1400));
+    assert_eq!(pmtud.raise_timer(), None);
+    assert_eq!(
+        pipe.client.path_event_next(),
+        Some(PathEvent::PmtuUpdated {
+            local: path_stats.local_addr,
+            peer: path_stats.peer_addr,
+            pmtu: 1400,
+        })
+    );
+    assert_eq!(pipe.client.path_event_next(), None);
 }
 
 #[cfg(feature = "boringssl-boring-crate")]
