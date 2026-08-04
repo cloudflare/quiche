@@ -13448,12 +13448,26 @@ fn pmtud_probe_success(
     config.verify_peer(false);
     config.set_max_send_udp_payload_size(1400);
     config.discover_pmtu(true);
+    config.enable_dgram(true, 10, 10);
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
     assert_eq!(pipe.client.path_event_next(), None);
 
-    // Send probe and let it be acknowledged
+    // Send the probe, but don't deliver it yet.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(
+        pipe.client
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .max_datagram_size(),
+        1200,
+    );
+    assert_eq!(pipe.client.dgram_max_writable_len(), Some(1160));
+
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
     assert_eq!(pipe.advance(), Ok(()));
 
     // Verify probing is disabled after successful probe
@@ -13470,6 +13484,15 @@ fn pmtud_probe_success(
     // Verify MTU was updated
     let current_mtu = pmtud.get_current_mtu();
     assert_eq!(current_mtu, 1400);
+    assert_eq!(
+        pipe.client
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .max_datagram_size(),
+        current_mtu,
+    );
 
     let path_stats = pipe.client.path_stats().next().unwrap();
     assert_eq!(path_stats.pmtu, current_mtu);
@@ -13497,6 +13520,24 @@ fn pmtud_probe_success(
     assert_eq!(pipe.advance(), Ok(()));
     assert_eq!(pipe.client.path_event_next(), Some(expected_valid));
     assert_eq!(pipe.client.path_event_next(), None);
+
+    // Drop the next revalidation probe and trigger its loss.
+    pipe.client.revalidate_pmtu();
+    test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::trigger_ack_based_loss(&mut pipe.client, &mut pipe.server);
+
+    // The loss is processed on the next send.
+    let mut out = [0; 65535];
+    pipe.client.send(&mut out).unwrap();
+    assert_eq!(
+        pipe.client
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .max_datagram_size(),
+        1200,
+    );
 }
 
 #[rstest]
