@@ -2333,31 +2333,26 @@ mod tests {
         // are passed.
         let pacing_rate = if pacing_enabled {
             let cwnd_gain: f64 = 2.0;
+            let startup_pacing_gain: f64 = 2.773;
             // Adjust for cwnd_gain.  BW estimate was made before the CWND
             // increase.
             let bw = r.cwnd() as f64 / cwnd_gain / initial_rtt.as_secs_f64();
-            bw as u64
+            (bw * startup_pacing_gain).round() as u64
         } else {
             0
         };
         assert_eq!(r.pacing_rate(), pacing_rate);
 
-        let scale_factor = if pacing_enabled {
-            // For bbr2_gcongestion, send time is almost 13000 / pacing_rate.
-            // Don't know where 13000 comes from.
-            1.08333332
+        // The 13000 bytes in flight are released at the pacing rate.
+        let expected_delay = if pacing_enabled {
+            Bandwidth::from_bytes_per_second(pacing_rate).transfer_time(13000)
         } else {
-            1.0
+            Duration::ZERO
         };
-        assert_eq!(
-            r.get_packet_send_time(now) - now,
-            if pacing_enabled {
-                Duration::from_secs_f64(
-                    scale_factor * 12000.0 / pacing_rate as f64,
-                )
-            } else {
-                Duration::ZERO
-            }
+        let delay = r.get_packet_send_time(now) - now;
+        assert!(
+            delay.abs_diff(expected_delay) < Duration::from_micros(1),
+            "{delay:?} != {expected_delay:?}"
         );
         assert_eq!(r.startup_exit(), None);
 
@@ -2415,14 +2410,17 @@ mod tests {
             }
         );
 
-        // When enabled, the pacer adds a 25msec delay to the packet
-        // sends which will be applied to the sent times tracked by
-        // the recovery module, bringing down RTT to 15msec.
+        // When enabled, the pacer delays the packet send by the time it
+        // takes to release the 6000 bytes sent before it. The delay is
+        // applied to the sent times tracked by the recovery module, bringing
+        // down the RTT.
         let expected_min_rtt = if pacing_enabled &&
             !time_sent_set_to_now &&
             cfg!(feature = "internal")
         {
-            reduced_rtt - Duration::from_millis(25)
+            reduced_rtt -
+                Bandwidth::from_bytes_per_second(pacing_rate)
+                    .transfer_time(6000)
         } else {
             reduced_rtt
         };
@@ -2457,13 +2455,15 @@ mod tests {
             }
         );
 
-        // Pacer adds 50msec delay to the second packet, resulting in
-        // an effective RTT of 0.
+        // The pacer delays the second packet by the release time of both
+        // 6000 byte sends before it.
         let expected_min_rtt = if pacing_enabled &&
             !time_sent_set_to_now &&
             cfg!(feature = "internal")
         {
-            Duration::from_millis(0)
+            reduced_rtt -
+                2 * Bandwidth::from_bytes_per_second(pacing_rate)
+                    .transfer_time(6000)
         } else {
             reduced_rtt
         };
@@ -2477,18 +2477,19 @@ mod tests {
     }
 
     #[rstest]
-    // initial_cwnd / first_rtt == initial_pacing_rate.  Pacing is 1.0 * bw before
-    // and after.
-    #[case::bw_estimate_equal_after_first_rtt(1.0, 1.0)]
-    // initial_cwnd / first_rtt < initial_pacing_rate.  Pacing decreases from 2 *
-    // bw to 1.0 * bw.
-    #[case::bw_estimate_decrease_after_first_rtt(2.0, 1.0)]
-    // initial_cwnd / first_rtt > initial_pacing_rate from 0.5 * bw to 1.0 * bw.
-    // Initial pacing remains 0.5 * bw because the initial_pacing_rate parameter
-    // is used an upper bound for the pacing rate after the first RTT.
-    // Pacing rate after the first ACK should be:
-    // min(initial_pacing_rate_bytes_per_second, init_cwnd / first_rtt)
-    #[case::bw_estimate_increase_after_first_rtt(0.5, 0.5)]
+    // With bw = initial_cwnd / first_rtt, the pacing rate after the first ACK
+    // should be:
+    // min(initial_pacing_rate_bytes_per_second, startup_pacing_gain * bw)
+    //
+    // initial_pacing_rate == bw.  Pacing is 1.0 * bw before and after.
+    #[case::initial_rate_equal_to_bw(1.0, 1.0)]
+    // initial_pacing_rate > startup_pacing_gain * bw.  Pacing decreases from
+    // 4 * bw to startup_pacing_gain * bw.
+    #[case::initial_rate_above_startup_gain(4.0, 2.773)]
+    // initial_pacing_rate < bw.  Pacing remains 0.5 * bw because the
+    // initial_pacing_rate parameter is used as an upper bound for the pacing
+    // rate after the first RTT.
+    #[case::initial_rate_below_bw(0.5, 0.5)]
     #[cfg(feature = "internal")]
     fn initial_pacing_rate_override(
         #[case] initial_multipler: f64, #[case] expected_multiplier: f64,
@@ -2986,7 +2987,7 @@ mod tests {
         assert_eq!(
             r.pacing_rate(),
             if cc_algorithm_name == "bbr2_gcongestion" {
-                120000
+                332760
             } else {
                 0
             },
@@ -3047,7 +3048,7 @@ mod tests {
                 if cc_algorithm_name == "bbr2_gcongestion" ||
                     cc_algorithm_name == "bbr2"
                 {
-                    120000
+                    332760
                 } else {
                     0
                 },
