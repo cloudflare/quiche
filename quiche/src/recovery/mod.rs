@@ -2149,6 +2149,9 @@ mod tests {
             ..Default::default()
         });
 
+        #[cfg(not(feature = "internal"))]
+        let _ = time_sent_set_to_now;
+
         let mut r = Recovery::new(&cfg);
 
         let mut now = Instant::now();
@@ -2266,13 +2269,7 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 6000);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt);
 
-        if !pacing_enabled {
-            // Pacing is disabled.
-            assert_eq!(r.get_packet_send_time(now), now);
-        } else {
-            // Pacing is done from the beginning.
-            assert_ne!(r.get_packet_send_time(now), now);
-        }
+        assert_eq!(r.get_packet_send_time(now), now);
 
         // Send the third and fourth packet bursts together.
         let p = Sent {
@@ -2338,8 +2335,6 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 13000);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt);
 
-        // We pace this outgoing packet. as all conditions for pacing
-        // are passed.
         let pacing_rate = if pacing_enabled {
             let cwnd_gain: f64 = 2.0;
             let startup_pacing_gain: f64 = 2.773;
@@ -2352,17 +2347,7 @@ mod tests {
         };
         assert_eq!(r.pacing_rate(), pacing_rate);
 
-        // The 13000 bytes in flight are released at the pacing rate.
-        let expected_delay = if pacing_enabled {
-            Bandwidth::from_bytes_per_second(pacing_rate).transfer_time(13000)
-        } else {
-            Duration::ZERO
-        };
-        let delay = r.get_packet_send_time(now) - now;
-        assert!(
-            delay.abs_diff(expected_delay) < Duration::from_micros(1),
-            "{delay:?} != {expected_delay:?}"
-        );
+        assert_eq!(r.get_packet_send_time(now) - now, Duration::ZERO);
         assert_eq!(r.startup_exit(), None);
 
         let reduced_rtt = Duration::from_millis(40);
@@ -2419,20 +2404,7 @@ mod tests {
             }
         );
 
-        // When enabled, the pacer delays the packet send by the time it
-        // takes to release the 6000 bytes sent before it. The delay is
-        // applied to the sent times tracked by the recovery module, bringing
-        // down the RTT.
-        let expected_min_rtt = if pacing_enabled &&
-            !time_sent_set_to_now &&
-            cfg!(feature = "internal")
-        {
-            reduced_rtt -
-                Bandwidth::from_bytes_per_second(pacing_rate)
-                    .transfer_time(6000)
-        } else {
-            reduced_rtt
-        };
+        let expected_min_rtt = reduced_rtt;
 
         assert_eq!(r.sent_packets_len(packet::Epoch::Application), 1);
         assert_eq!(r.bytes_in_flight(), 1000);
@@ -2464,18 +2436,7 @@ mod tests {
             }
         );
 
-        // The pacer delays the second packet by the release time of both
-        // 6000 byte sends before it.
-        let expected_min_rtt = if pacing_enabled &&
-            !time_sent_set_to_now &&
-            cfg!(feature = "internal")
-        {
-            reduced_rtt -
-                2 * Bandwidth::from_bytes_per_second(pacing_rate)
-                    .transfer_time(6000)
-        } else {
-            reduced_rtt
-        };
+        let expected_min_rtt = reduced_rtt;
         assert_eq!(r.sent_packets_len(packet::Epoch::Application), 0);
         assert_eq!(r.bytes_in_flight(), 0);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt + reduced_rtt);
@@ -2483,6 +2444,66 @@ mod tests {
 
         let expected_srtt = (7 * expected_srtt + expected_min_rtt) / 8;
         assert_eq!(r.rtt(), expected_srtt);
+
+        if pacing_enabled {
+            for pkt_num in 13..23 {
+                let p = Sent {
+                    pkt_num,
+                    frames: smallvec![],
+                    time_sent: now,
+                    time_acked: None,
+                    time_lost: None,
+                    size: 1,
+                    ack_eliciting: true,
+                    in_flight: true,
+                    delivered: 0,
+                    delivered_time: now,
+                    first_sent_time: now,
+                    is_app_limited: false,
+                    tx_in_flight: 0,
+                    lost: 0,
+                    has_data: true,
+                    is_pmtud_probe: false,
+                };
+
+                r.on_packet_sent(
+                    p,
+                    packet::Epoch::Application,
+                    HandshakeStatus::default(),
+                    now,
+                    "",
+                );
+                assert_eq!(r.get_packet_send_time(now), now);
+                assert_eq!(r.get_next_release_time().allow_burst, pkt_num < 22);
+            }
+
+            let p = Sent {
+                pkt_num: 23,
+                frames: smallvec![],
+                time_sent: now,
+                time_acked: None,
+                time_lost: None,
+                size: 1,
+                ack_eliciting: true,
+                in_flight: true,
+                delivered: 0,
+                delivered_time: now,
+                first_sent_time: now,
+                is_app_limited: false,
+                tx_in_flight: 0,
+                lost: 0,
+                has_data: true,
+                is_pmtud_probe: false,
+            };
+            r.on_packet_sent(
+                p,
+                packet::Epoch::Application,
+                HandshakeStatus::default(),
+                now,
+                "",
+            );
+            assert!(r.get_packet_send_time(now) > now);
+        }
     }
 
     #[rstest]
