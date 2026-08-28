@@ -585,7 +585,7 @@ impl BBRv2 {
             self.pacing_rate = Bandwidth::from_bytes_and_time_delta(
                 self.cwnd,
                 network_model.min_rtt(),
-            );
+            ) * self.params.startup_pacing_gain;
 
             if let Some(pacing_rate) =
                 self.params.initial_pacing_rate_bytes_per_second
