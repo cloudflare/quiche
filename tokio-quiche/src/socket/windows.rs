@@ -35,7 +35,9 @@
 use std::io;
 use std::mem;
 use std::ptr;
+use windows_sys::Win32::Networking::WinSock;
 use windows_sys::Win32::Networking::WinSock::getsockopt;
+use windows_sys::Win32::Networking::WinSock::setsockopt;
 use windows_sys::Win32::Networking::WinSock::CMSGHDR;
 use windows_sys::Win32::Networking::WinSock::IPPROTO_UDP;
 use windows_sys::Win32::Networking::WinSock::SOCKET;
@@ -43,7 +45,7 @@ use windows_sys::Win32::Networking::WinSock::SOCKET_ERROR;
 
 /// Rounds `len` up to the alignment of a control message header, like
 /// `WSA_CMSGHDR_ALIGN`.
-const fn wsa_cmsg_align(len: usize) -> usize {
+pub(crate) const fn wsa_cmsg_align(len: usize) -> usize {
     len.next_multiple_of(mem::align_of::<CMSGHDR>())
 }
 
@@ -78,4 +80,26 @@ pub(crate) fn get_udp_option(socket: SOCKET, option: i32) -> io::Result<u32> {
     }
 
     Ok(value)
+}
+
+/// Sets `UDP_RECV_MAX_COALESCED_SIZE`, the largest receive Windows may
+/// coalesce datagrams into. Zero turns UDP receive offload (URO) off.
+pub(crate) fn set_max_coalesced_size(
+    socket: SOCKET, size: u32,
+) -> io::Result<()> {
+    // SAFETY: `size` is a DWORD that outlives the call.
+    let rc = unsafe {
+        setsockopt(
+            socket,
+            IPPROTO_UDP,
+            WinSock::UDP_RECV_MAX_COALESCED_SIZE,
+            ptr::from_ref(&size).cast(),
+            mem::size_of::<u32>() as i32,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
 }

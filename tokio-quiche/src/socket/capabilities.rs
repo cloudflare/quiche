@@ -75,6 +75,7 @@ use macos_imports::*;
 #[cfg(windows)]
 mod windows_imports {
     pub(super) use crate::socket::windows::get_udp_option;
+    pub(super) use crate::socket::windows::set_max_coalesced_size;
     pub use std::os::windows::io::AsRawSocket;
     pub use std::os::windows::io::AsSocket;
     pub use windows_sys::Win32::Networking::WinSock::SOCKET;
@@ -83,6 +84,19 @@ mod windows_imports {
 
 #[cfg(windows)]
 use windows_imports::*;
+
+/// Largest coalesced receive a socket opted into UDP receive offload (URO)
+/// asks Windows for: the largest UDP payload, which is what msquic asks for.
+/// A receive buffer of
+/// [`BufFactory::MAX_BUF_SIZE`](crate::buf_factory::BufFactory::MAX_BUF_SIZE)
+/// holds it.
+#[cfg(windows)]
+const MAX_COALESCED_SIZE: u32 = u16::MAX as u32 - 8;
+
+#[cfg(windows)]
+const _: () = assert!(
+    crate::buf_factory::BufFactory::MAX_BUF_SIZE >= MAX_COALESCED_SIZE as usize
+);
 
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
@@ -370,8 +384,9 @@ pub struct SocketCapabilities {
     )]
     pub(crate) has_rxtime: bool,
 
-    /// Indicates if the socket has `UDP_GRO` enabled, or on macOS, can batch
-    /// receives with `recvmsg_x`.
+    /// Indicates if the socket has `UDP_GRO` enabled, on Windows,
+    /// `UDP_RECV_MAX_COALESCED_SIZE` set, or on macOS, can batch receives with
+    /// `recvmsg_x`.
     pub(crate) has_gro: bool,
 
     /// Indicates if the socket has `IP_PKTINFO` set.
@@ -452,13 +467,15 @@ impl SocketCapabilities {
         }
     }
 
-    /// Detects the supported sockopts and returns indicators of which ones
-    /// are available.
+    /// Tries to enable all supported sockopts and returns indicators
+    /// of which settings were successfully applied.
     ///
     /// On Windows, this checks for UDP segmentation offload (USO) via
-    /// [`UDP_SEND_MSG_SIZE`](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options).
-    /// The segment size is passed with each send, so the socket is left
-    /// unchanged.
+    /// [`UDP_SEND_MSG_SIZE`](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options),
+    /// whose segment size is passed with each send, and enables UDP receive
+    /// offload (URO) by setting `UDP_RECV_MAX_COALESCED_SIZE`. Only
+    /// tokio-quiche's packet router splits the coalesced receives, so a socket
+    /// with URO must not be read any other way.
     #[cfg(windows)]
     pub fn apply_all_and_get_compatibility<S>(socket: &S) -> Self
     where
@@ -467,8 +484,11 @@ impl SocketCapabilities {
         let socket = socket.as_socket().as_raw_socket() as SOCKET;
         let uso = get_udp_option(socket, UDP_SEND_MSG_SIZE);
 
+        let uro = set_max_coalesced_size(socket, MAX_COALESCED_SIZE);
+
         Self {
             has_gso: uso.is_ok(),
+            has_gro: uro.is_ok(),
             ..Default::default()
         }
     }
