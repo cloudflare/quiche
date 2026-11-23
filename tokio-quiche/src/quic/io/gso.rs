@@ -59,6 +59,28 @@ mod macos_imports {
 #[cfg(all(apple_fast, not(feature = "fuzzing")))]
 use self::macos_imports::*;
 
+#[cfg(all(windows, not(feature = "fuzzing")))]
+mod windows_imports {
+    pub(super) use crate::socket::windows::wsa_cmsg_len;
+    pub(super) use crate::socket::windows::wsa_cmsg_space;
+    pub(super) use socket2::SockAddr;
+    pub(super) use std::io::ErrorKind;
+    pub(super) use std::mem;
+    pub(super) use std::os::windows::io::AsRawSocket;
+    pub(super) use std::ptr;
+    pub(super) use tokio::io::Interest;
+    pub(super) use windows_sys::Win32::Networking::WinSock::WSASendMsg;
+    pub(super) use windows_sys::Win32::Networking::WinSock::CMSGHDR;
+    pub(super) use windows_sys::Win32::Networking::WinSock::IPPROTO_UDP;
+    pub(super) use windows_sys::Win32::Networking::WinSock::SOCKET;
+    pub(super) use windows_sys::Win32::Networking::WinSock::UDP_SEND_MSG_SIZE;
+    pub(super) use windows_sys::Win32::Networking::WinSock::WSABUF;
+    pub(super) use windows_sys::Win32::Networking::WinSock::WSAMSG;
+}
+
+#[cfg(all(windows, not(feature = "fuzzing")))]
+use self::windows_imports::*;
+
 // Maximum number of packets can be sent in UDP GSO.
 pub(crate) const UDP_MAX_SEGMENT_COUNT: usize = 64;
 
@@ -249,7 +271,116 @@ pub(crate) async fn send_to(
     Ok(sent)
 }
 
-#[cfg(any(not(any(target_os = "linux", apple_fast)), feature = "fuzzing"))]
+/// Sends `send_buf` as datagrams of `segment_size` bytes using UDP
+/// segmentation offload (USO), with a `UDP_SEND_MSG_SIZE` control message.
+#[cfg(all(windows, not(feature = "fuzzing")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_to(
+    socket: &tokio::net::UdpSocket, to: SocketAddr, _from: Option<SocketAddr>,
+    send_buf: &[u8], segment_size: Option<usize>, _tx_time: Option<Instant>,
+    _dscp: Option<Dscp>, would_block_metric: Counter,
+    send_to_wouldblock_duration_s: TimeHistogram,
+) -> io::Result<usize> {
+    let Some(segment_size) =
+        segment_size.filter(|&size| size > 0 && size < send_buf.len())
+    else {
+        return socket.send_to(send_buf, to).await;
+    };
+
+    let mut sendmsg_retry_timer = None;
+    loop {
+        // Must use [`try_io`] so tokio can properly clear its readyness flag
+        let res = socket.try_io(Interest::WRITABLE, || {
+            send_segmented(socket, to, send_buf, segment_size)
+        });
+
+        match res {
+            // Wait for the socket to become writable and try again
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if sendmsg_retry_timer.is_none() {
+                    sendmsg_retry_timer =
+                        Some(send_to_wouldblock_duration_s.start_timer());
+                }
+                would_block_metric.inc();
+                socket.writable().await?
+            },
+            res => return res,
+        }
+    }
+}
+
+/// A `UDP_SEND_MSG_SIZE` control message, laid out as `WSA_CMSG_SPACE`
+/// requires.
+#[cfg(all(windows, not(feature = "fuzzing")))]
+#[repr(C)]
+struct SegmentSizeCmsg {
+    hdr: CMSGHDR,
+    segment_size: u32,
+}
+
+#[cfg(all(windows, not(feature = "fuzzing")))]
+const _: () = assert!(
+    mem::offset_of!(SegmentSizeCmsg, segment_size) == wsa_cmsg_len(0) &&
+        mem::size_of::<SegmentSizeCmsg>() ==
+            wsa_cmsg_space(mem::size_of::<u32>())
+);
+
+#[cfg(all(windows, not(feature = "fuzzing")))]
+fn send_segmented(
+    socket: &tokio::net::UdpSocket, to: SocketAddr, send_buf: &[u8],
+    segment_size: usize,
+) -> io::Result<usize> {
+    let addr = SockAddr::from(to);
+    let mut data = WSABUF {
+        len: send_buf.len() as u32,
+        buf: send_buf.as_ptr().cast_mut(),
+    };
+    let mut cmsg = SegmentSizeCmsg {
+        hdr: CMSGHDR {
+            cmsg_len: wsa_cmsg_len(mem::size_of::<u32>()),
+            cmsg_level: IPPROTO_UDP,
+            cmsg_type: UDP_SEND_MSG_SIZE,
+        },
+        segment_size: segment_size as u32,
+    };
+    let msg = WSAMSG {
+        name: addr.as_ptr().cast_mut().cast(),
+        namelen: addr.len(),
+        lpBuffers: &mut data,
+        dwBufferCount: 1,
+        Control: WSABUF {
+            len: mem::size_of::<SegmentSizeCmsg>() as u32,
+            buf: (&mut cmsg as *mut SegmentSizeCmsg).cast(),
+        },
+        dwFlags: 0,
+    };
+
+    let mut sent = 0;
+    // SAFETY: `msg` points to `send_buf` and to locals, all valid for the
+    // lengths given and outliving this call, which completes synchronously
+    // because no OVERLAPPED is passed. Winsock does not write through the
+    // data buffer of a send.
+    let rc = unsafe {
+        WSASendMsg(
+            socket.as_raw_socket() as SOCKET,
+            &msg,
+            0,
+            &mut sent,
+            ptr::null_mut(),
+            None,
+        )
+    };
+
+    match rc {
+        0 => Ok(sent as usize),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(any(
+    not(any(target_os = "linux", apple_fast, windows)),
+    feature = "fuzzing"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_to(
     socket: &tokio::net::UdpSocket, to: SocketAddr, _from: Option<SocketAddr>,
@@ -572,6 +703,63 @@ mod macos_test {
                         .await
                         .expect("timed out waiting for UDP segment")
                         .expect("recv");
+                assert_eq!(&dgram[..len], expected);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test, not(feature = "fuzzing")))]
+mod windows_test {
+    use super::*;
+    use crate::metrics::labels::QuicWriteError;
+    use crate::metrics::DefaultMetrics;
+    use crate::metrics::Metrics;
+    use crate::socket::SocketCapabilities;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+    use tokio::time::Duration;
+
+    #[tokio::test]
+    async fn uso_splits_batch_into_segments() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = receiver.local_addr().unwrap();
+        let unconnected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let connected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        connected.connect(to).await.unwrap();
+
+        let buf: Vec<u8> = (0..2900).map(|i| i as u8).collect();
+        let metrics = DefaultMetrics;
+        for sender in [unconnected, connected] {
+            assert!(
+                SocketCapabilities::apply_all_and_get_compatibility(&sender)
+                    .has_gso
+            );
+
+            let sent = send_to(
+                &sender,
+                to,
+                None,
+                &buf,
+                Some(1200),
+                None,
+                None,
+                metrics.write_errors(QuicWriteError::WouldBlock),
+                metrics.send_to_wouldblock_duration_s(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, buf.len());
+
+            let mut dgram = [0u8; 2048];
+            for expected in buf.chunks(1200) {
+                let (len, _) = timeout(
+                    Duration::from_secs(2),
+                    receiver.recv_from(&mut dgram),
+                )
+                .await
+                .expect("timed out waiting for UDP segment")
+                .unwrap();
                 assert_eq!(&dgram[..len], expected);
             }
         }
