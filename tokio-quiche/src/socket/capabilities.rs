@@ -72,6 +72,18 @@ mod macos_imports {
 #[cfg(apple_fast)]
 use macos_imports::*;
 
+#[cfg(windows)]
+mod windows_imports {
+    pub(super) use crate::socket::windows::get_udp_option;
+    pub use std::os::windows::io::AsRawSocket;
+    pub use std::os::windows::io::AsSocket;
+    pub use windows_sys::Win32::Networking::WinSock::SOCKET;
+    pub use windows_sys::Win32::Networking::WinSock::UDP_SEND_MSG_SIZE;
+}
+
+#[cfg(windows)]
+use windows_imports::*;
+
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct IpMtuDiscoverProbe;
@@ -338,8 +350,8 @@ impl<'s> SocketCapabilitiesBuilder<'s> {
 /// and leaves the socket unchanged.
 #[derive(Debug, Default)]
 pub struct SocketCapabilities {
-    /// Indicates if the socket has `UDP_SEGMENT` enabled, or on macOS, can
-    /// batch sends with `sendmsg_x`.
+    /// Indicates if the socket has `UDP_SEGMENT` enabled, on Windows, supports
+    /// `UDP_SEND_MSG_SIZE`, or on macOS, can batch sends with `sendmsg_x`.
     pub(crate) has_gso: bool,
 
     /// Indicates if the socket has `SO_RXQ_OVFL` set.
@@ -436,6 +448,27 @@ impl SocketCapabilities {
         Self {
             has_gso: connected,
             has_gro: connected,
+            ..Default::default()
+        }
+    }
+
+    /// Detects the supported sockopts and returns indicators of which ones
+    /// are available.
+    ///
+    /// On Windows, this checks for UDP segmentation offload (USO) via
+    /// [`UDP_SEND_MSG_SIZE`](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options).
+    /// The segment size is passed with each send, so the socket is left
+    /// unchanged.
+    #[cfg(windows)]
+    pub fn apply_all_and_get_compatibility<S>(socket: &S) -> Self
+    where
+        S: AsSocket,
+    {
+        let socket = socket.as_socket().as_raw_socket() as SOCKET;
+        let uso = get_udp_option(socket, UDP_SEND_MSG_SIZE);
+
+        Self {
+            has_gso: uso.is_ok(),
             ..Default::default()
         }
     }
