@@ -28,6 +28,8 @@ pub(crate) mod acceptor;
 pub(crate) mod connector;
 #[cfg(apple_fast)]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 use super::connection::ConnectionMap;
 use super::connection::HandshakeInfo;
@@ -181,11 +183,14 @@ where
     #[cfg(target_os = "linux")]
     reusable_cmsg_space: Vec<u8>,
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buf: Vec<u8>,
 
     #[cfg(apple_fast)]
     batch_receiver: Option<macos::BatchReceiver>,
+
+    #[cfg(windows)]
+    uro_receiver: Option<windows::Receiver>,
 
     // We keep the metrics in here, to avoid cloning them each packet
     #[cfg(target_os = "linux")]
@@ -214,6 +219,10 @@ where
             .as_udp_socket()
             .filter(|_| config.has_gro)
             .and_then(macos::BatchReceiver::new);
+
+        #[cfg(windows)]
+        let uro_receiver =
+            socket_rx.as_udp_socket().and_then(windows::Receiver::new);
 
         (
             InboundPacketRouter {
@@ -248,10 +257,12 @@ where
 
                 config,
 
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 buf: Vec::new(),
                 #[cfg(apple_fast)]
                 batch_receiver,
+                #[cfg(windows)]
+                uro_receiver,
                 #[cfg(target_os = "linux")]
                 metrics_handshake_time_seconds: metrics.handshake_time_seconds(labels::QuicHandshakeStage::QueueWaiting),
                 #[cfg(target_os = "linux")]
@@ -461,9 +472,41 @@ where
     fn poll_recv_and_rx_time(
         &mut self, cx: &mut Context<'_>,
     ) -> Poll<io::Result<PollRecvData>> {
-        #[cfg(not(any(target_os = "linux", apple_fast)))]
+        #[cfg(not(any(target_os = "linux", apple_fast, windows)))]
         {
             self.poll_recv_from(cx)
+        }
+
+        #[cfg(windows)]
+        {
+            use tokio::io::Interest;
+
+            use crate::buf_factory::BufFactory;
+
+            let (Some(udp_socket), Some(receiver)) =
+                (self.socket_rx.as_udp_socket(), self.uro_receiver.as_mut())
+            else {
+                return self.poll_recv_from(cx);
+            };
+
+            self.buf.resize(BufFactory::MAX_BUF_SIZE, 0u8);
+            loop {
+                match udp_socket.try_io(Interest::READABLE, || {
+                    receiver.recv(udp_socket, &mut self.buf)
+                }) {
+                    Ok(received) =>
+                        return Poll::Ready(Ok(PollRecvData {
+                            buf: self.buf[..received.len].to_vec(),
+                            src_addr: received.peer,
+                            dst_addr_override: None,
+                            rx_time: None,
+                            gro: received.segment_size.map(|size| size as i32),
+                        })),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock =>
+                        ready!(udp_socket.poll_recv_ready(cx))?,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
         }
 
         #[cfg(apple_fast)]
