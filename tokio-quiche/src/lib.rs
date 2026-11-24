@@ -106,6 +106,10 @@
 //!   durations, including protocol overhead and network delays.
 //! - `tokio-task-metrics`: Scheduling & poll duration histograms for tokio
 //!   tasks.
+//! - `fast-apple-datapath`: Batch UDP sends on macOS with `sendmsg_x` once a
+//!   socket opts in through `Socket::apply_max_capabilities()`. `sendmsg_x` is
+//!   a private Apple system call whose interface may change between macOS
+//!   releases, and the App Store only allows public APIs.
 //!
 //! Other parts of the crate are enabled by separate build flags instead, to be
 //! controlled by the final binary:
