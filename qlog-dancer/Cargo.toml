@@ -55,13 +55,8 @@ table_to_html = { version = "0.11.0", optional = true }
 
 wirefilter-engine = { git = "https://github.com/cloudflare/wirefilter.git", rev="f3116d9f244d10a2d9a37d036cfa7129c5e50d3b", optional = true }
 
-# By default, getrandom doesn't have any source of randomness on wasm32-unknown.
-# This optional dependency allows us to build with `--features getrandom/wasm_js`.
-# This also requires that the backend is set via .cargo/config.toml.
-# For more information see: https://docs.rs/getrandom/#webassembly-support
 [target.'cfg(target_family = "wasm")'.dependencies]
 futures-util = { version = "0.3", features = ["io", "sink"] }
-getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
 plotters-canvas = "0.3"
 serde-wasm-bindgen = "0.6"
