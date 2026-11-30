@@ -61,6 +61,12 @@ impl BoundedConnectionIdSeqSet {
     }
 
     fn insert(&mut self, e: u64) -> Result<bool> {
+        // Inserting an element that is already present does not grow the set,
+        // so it must not fail when the set is full.
+        if self.inner.contains(&e) {
+            return Ok(false);
+        }
+
         if self.inner.len() >= self.capacity {
             return Err(Error::IdLimit);
         }
@@ -1149,5 +1155,32 @@ mod tests {
         // The last SCID cannot be retired.
         assert_eq!(ids.retire_scid(2, &scid3), Err(Error::OutOfIdentifiers));
         assert_eq!(ids.scids.len(), 1);
+    }
+
+    #[test]
+    fn retire_dcid_seq_already_queued_when_full() {
+        let (scid, _) = create_cid_and_reset_token(16);
+        let (dcid, _) = create_cid_and_reset_token(16);
+
+        let mut ids = ConnectionIdentifiers::new(2, &scid, 0, None);
+        ids.set_initial_dcid(dcid, None, Some(0));
+
+        // Fill the retired DCID sequence set up to its capacity.
+        let capacity = 2 * RETIRED_CONN_ID_LIMIT_MULTIPLIER;
+        for seq in 0..capacity {
+            assert_eq!(ids.mark_retire_dcid_seq(seq, true), Ok(()));
+        }
+        assert_eq!(ids.retire_dcid_seqs().len(), capacity as usize);
+
+        // Queuing a sequence number that is already queued (e.g. when a
+        // RETIRE_CONNECTION_ID frame is declared lost) is a no-op.
+        assert_eq!(ids.mark_retire_dcid_seq(3, true), Ok(()));
+        assert_eq!(ids.retire_dcid_seqs().len(), capacity as usize);
+
+        // A new sequence number still hits the limit.
+        assert_eq!(
+            ids.mark_retire_dcid_seq(capacity, true),
+            Err(Error::IdLimit)
+        );
     }
 }
