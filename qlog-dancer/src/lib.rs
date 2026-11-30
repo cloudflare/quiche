@@ -27,12 +27,12 @@
 #![allow(clippy::collapsible_match)]
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use config::AppConfig;
 use datastore::Datastore;
 use datastore::NetlogSession;
 use log::debug;
@@ -43,6 +43,7 @@ use qlog::Qlog;
 
 use serde::ser::Serialize;
 
+#[cfg(feature = "wirefilter")]
 use crate::wirefilter::filter_sqlog_events;
 
 pub type QlogPointu64 = (f64, u64);
@@ -109,7 +110,7 @@ impl PacketType {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum SerializationFormat {
     QlogJson,
     QlogJsonSeq,
@@ -187,8 +188,21 @@ pub struct LogFileParseResult {
     pub data: Vec<LogFileData>,
 }
 
+/// How to parse a log file.
+#[derive(Debug)]
+pub struct ParseOptions {
+    pub file: String,
+    pub log_format: SerializationFormat,
+    pub ignore_acks: bool,
+    pub netlog_filter: HashSet<String>,
+    /// A wirefilter expression that selects the qlog events kept in
+    /// `LogFileData::raw`.
+    #[cfg(feature = "wirefilter")]
+    pub qlog_wirefilter: Option<String>,
+}
+
 pub fn parse_log_file(
-    config: &AppConfig,
+    config: &ParseOptions,
 ) -> Result<LogFileParseResult, Box<dyn Error>> {
     match config.log_format {
         SerializationFormat::QlogJson => {
@@ -244,6 +258,7 @@ pub fn parse_log_file(
             );
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
+            #[cfg(feature = "wirefilter")]
             let events = if let Some(filter) = &config.qlog_wirefilter {
                 filter_sqlog_events(events, filter)
             } else {
@@ -294,7 +309,7 @@ pub fn parse_log_file(
         },
 
         _ => {
-            error!("Unknown log file format for {}", config.filename);
+            error!("Unknown log file format for {}", config.file);
             Err("total fail".into())
         },
     }
@@ -312,7 +327,7 @@ pub fn read_qlog_from_file<P: AsRef<Path>>(
 }
 
 pub fn qlog_seq_reader(
-    config: &AppConfig,
+    config: &ParseOptions,
 ) -> Result<(QlogSeqReader<'static>, LogFileDetails), Box<dyn Error>> {
     let qlog_reader =
         QlogSeqReader::with_file(config.file.clone()).map_err(|e| {
@@ -385,6 +400,7 @@ where
 
 // slight hack: duplicate the previous point so
 // that no misleading line interpolation occurs
+#[cfg(feature = "charts")]
 fn push_interp<X: Clone, Y: Clone>(collection: &mut Vec<(X, Y)>, value: (X, Y)) {
     let prev = collection.last().cloned();
     let new_time = value.0.clone();
@@ -396,6 +412,7 @@ fn push_interp<X: Clone, Y: Clone>(collection: &mut Vec<(X, Y)>, value: (X, Y)) 
     collection.push(value)
 }
 
+#[cfg(feature = "reports")]
 fn create_file_recursive(filename: &str) -> std::io::Result<File> {
     let path = std::path::Path::new(filename);
     if let Some(dir) = path.parent() {
@@ -426,13 +443,18 @@ pub fn category_and_type_from_event<T: Serialize>(ev: &T) -> (String, String) {
     category_and_type_from_name(&name)
 }
 
+#[cfg(feature = "cli")]
 pub mod config;
 pub mod datastore;
+#[cfg(feature = "charts")]
 pub mod plots;
+#[cfg(feature = "reports")]
 pub mod reports;
 pub mod request_stub;
+#[cfg(feature = "charts")]
 pub mod seriesstore;
 pub mod trackers;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "charts", feature = "reports"))]
 pub mod web;
+#[cfg(feature = "wirefilter")]
 pub mod wirefilter;
