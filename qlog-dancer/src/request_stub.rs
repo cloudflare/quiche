@@ -25,6 +25,7 @@
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use qlog::events::http3::HttpHeader;
+#[cfg(feature = "reports")]
 use std::borrow::Cow;
 use std::fmt::Display;
 
@@ -49,6 +50,7 @@ pub const SERVER_TX_FIRST_DATA_TX_LAST_DATA: &str =
 pub const CLIENT_PRI: &str = "Client Priority Header";
 pub const SERVER_PRI: &str = "Server Priority Header";
 
+#[cfg(feature = "reports")]
 const MAX_PATH_LENGTH: usize = 80;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,6 +123,7 @@ pub struct HttpRequestStub {
     pub h2_stream_reset_receive: Option<H2StreamReset>,
 }
 
+#[cfg(feature = "reports")]
 struct ClientDeltaStrings {
     pub discovery_tx_hdr: String,
     pub tx_hdr_rx_hdr: String,
@@ -131,6 +134,7 @@ struct ClientDeltaStrings {
     pub upload_time: String,
 }
 
+#[cfg(feature = "reports")]
 impl Default for ClientDeltaStrings {
     fn default() -> Self {
         let na = NaOption::<u8>::new(None);
@@ -147,6 +151,7 @@ impl Default for ClientDeltaStrings {
     }
 }
 
+#[cfg(feature = "reports")]
 impl HttpRequestStub {
     fn client_deltas(&self) -> ClientDeltaStrings {
         match self.at_client_deltas {
@@ -186,6 +191,7 @@ impl HttpRequestStub {
     }
 }
 
+#[cfg(feature = "reports")]
 impl tabled::Tabled for HttpRequestStub {
     const LENGTH: usize = 28;
 

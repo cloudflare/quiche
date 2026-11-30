@@ -37,8 +37,6 @@ use full_palette::PURPLE_500;
 use plotters::coord::types::RangedCoordf64;
 use plotters::coord::types::RangedCoordu64;
 
-use tabled::Tabled;
-
 use crate::datastore::ApplicationProto;
 use crate::datastore::VantagePoint;
 use crate::plots::colors::*;
@@ -91,7 +89,21 @@ impl Default for SparkPlotsParams {
     }
 }
 
-#[derive(Tabled)]
+impl SparkPlotsParams {
+    /// One spark per row, with its caption beside it. `default()` is a grid
+    /// with captions on top.
+    pub fn vertical() -> Self {
+        Self {
+            sparks_per_row: 1,
+            captions_on_top: false,
+            spark_dimension_x: 600,
+            caption_area_width: 600,
+            label_area_height: 1,
+            ..Default::default()
+        }
+    }
+}
+
 enum SparkCaption {
     UniStream {
         summary: String,
