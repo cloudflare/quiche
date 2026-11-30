@@ -72,7 +72,7 @@ fn run() -> i32 {
         },
     };
 
-    let mut log_file = match parse_log_file(&config) {
+    let mut log_file = match parse_log_file(&config.parse_options()) {
         Ok(v) => v,
 
         Err(e) => {
@@ -81,13 +81,13 @@ fn run() -> i32 {
                 SerializationFormat::QlogJson => {
                     warn!("Failed to parse as qlog: {}, trying sqlog", e);
                     config.log_format = SerializationFormat::QlogJsonSeq;
-                    parse_log_file(&config).unwrap()
+                    parse_log_file(&config.parse_options()).unwrap()
                 },
 
                 SerializationFormat::QlogJsonSeq => {
                     warn!("Failed to parse as sqlog: {}, trying qlog", e);
                     config.log_format = SerializationFormat::QlogJson;
-                    parse_log_file(&config).unwrap()
+                    parse_log_file(&config.parse_options()).unwrap()
                 },
 
                 _ => {
@@ -305,7 +305,7 @@ fn run() -> i32 {
 
     println!();
 
-    report(&log_file, &config);
+    report(&log_file, &config.report_options());
 
     print!("input logs parsed successfully, check output(s)");
 

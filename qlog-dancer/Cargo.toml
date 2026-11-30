@@ -13,20 +13,47 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[features]
+default = ["cli"]
+
+# The command-line tool: option parsing plus every feature below. Without
+# any features, the library parses logs into a `Datastore` and analyses them,
+# with no output of its own.
+cli = [
+    "charts",
+    "compressed",
+    "reports",
+    "wirefilter",
+    "dep:clap",
+    "dep:env_logger",
+]
+
+# PNG and canvas charts.
+charts = ["dep:plotters"]
+
+# Text and HTML reports.
+reports = ["dep:tabled", "dep:table_to_html"]
+
+# Filtering qlog events with wirefilter expressions.
+wirefilter = ["dep:wirefilter-engine"]
+
+# Reading gzip and zstd compressed logs. zstd needs a C toolchain.
+compressed = ["qlog/gzip", "qlog/zstd"]
+
 [dependencies]
-clap = { workspace = true }
-env_logger = { workspace = true }
+clap = { workspace = true, optional = true }
+env_logger = { workspace = true, optional = true }
 log = { workspace = true }
 netlog = { workspace = true }
-plotters = "0.3.4"
-qlog = { workspace = true, features = ["gzip", "zstd"] }
+plotters = { version = "0.3.4", optional = true }
+qlog = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tabled = "0.15.0"
-table_to_html = "0.11.0"
+tabled = { version = "0.15.0", optional = true }
+table_to_html = { version = "0.11.0", optional = true }
 
-wirefilter-engine = { git = "https://github.com/cloudflare/wirefilter.git", rev="f3116d9f244d10a2d9a37d036cfa7129c5e50d3b" }
+wirefilter-engine = { git = "https://github.com/cloudflare/wirefilter.git", rev="f3116d9f244d10a2d9a37d036cfa7129c5e50d3b", optional = true }
 
 # By default, getrandom doesn't have any source of randomness on wasm32-unknown.
 # This optional dependency allows us to build with `--features getrandom/wasm_js`.
@@ -48,6 +75,11 @@ smallvec = { workspace = true }
 
 [lib]
 crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "qlog-dancer"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [package.metadata.cargo-machete]
 ignored = ["wirefilter-engine"]

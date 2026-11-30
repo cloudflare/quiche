@@ -29,10 +29,23 @@
 use events::sqlog_event_list;
 use tabled::settings::Style;
 
-use crate::config::AppConfig;
+use crate::datastore::PrintStatsConfig;
 use crate::LogFileParseResult;
 
-pub fn report(log_file: &LogFileParseResult, config: &AppConfig) {
+/// What the reports print, and where the HTML reports go.
+#[derive(Debug, Default)]
+pub struct ReportOptions {
+    /// The log file's name, which names the HTML report directory.
+    pub filename: String,
+    pub report_text: bool,
+    pub report_omit_upload: bool,
+    pub report_omit_priorities: bool,
+    pub report_text_csv: bool,
+    pub report_html: bool,
+    pub stats_config: PrintStatsConfig,
+}
+
+pub fn report(log_file: &LogFileParseResult, config: &ReportOptions) {
     if config.report_text {
         for data in &log_file.data {
             if let Some(table) = text::request_timing_table(data, config) {

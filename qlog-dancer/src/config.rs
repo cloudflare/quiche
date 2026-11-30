@@ -36,6 +36,8 @@ use crate::plots::colors::DARK_MODE;
 use crate::plots::colors::LIGHT_MODE;
 use crate::plots::stream_sparks::SparkPlotsParams;
 use crate::plots::ClampParams;
+use crate::reports::ReportOptions;
+use crate::ParseOptions;
 use crate::SerializationFormat;
 
 #[derive(Debug)]
@@ -82,6 +84,28 @@ impl AppConfig {
             DARK_MODE
         } else {
             LIGHT_MODE
+        }
+    }
+
+    pub fn parse_options(&self) -> ParseOptions {
+        ParseOptions {
+            file: self.file.clone(),
+            log_format: self.log_format,
+            ignore_acks: self.ignore_acks,
+            netlog_filter: self.netlog_filter.clone(),
+            qlog_wirefilter: self.qlog_wirefilter.clone(),
+        }
+    }
+
+    pub fn report_options(&self) -> ReportOptions {
+        ReportOptions {
+            filename: self.filename.clone(),
+            report_text: self.report_text,
+            report_omit_upload: self.report_omit_upload,
+            report_omit_priorities: self.report_omit_priorities,
+            report_text_csv: self.report_text_csv,
+            report_html: self.report_html,
+            stats_config: self.stats_config.clone(),
         }
     }
 
@@ -295,12 +319,7 @@ impl AppConfig {
                     stream_y_max,
                 },
                 colors: Self::colors(dark_mode),
-                sparks_per_row: 1,
-                captions_on_top: false,
-                spark_dimension_x: 600,
-                caption_area_width: 600,
-                label_area_height: 1,
-                ..Default::default()
+                ..SparkPlotsParams::vertical()
             }
         };
 
