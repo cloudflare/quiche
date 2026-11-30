@@ -33,10 +33,10 @@ use table_to_html::html::HtmlVisitorMut;
 use table_to_html::HtmlTable;
 use tabled::Table;
 
+use super::ReportOptions;
 use crate::create_file_recursive;
 use crate::reports::events::sqlog_event_list;
 use crate::reports::text::request_timing_table;
-use crate::AppConfig;
 use crate::LogFileParseResult;
 use std::io::Write;
 
@@ -142,7 +142,7 @@ fn inject_table_id_class(
     input.to_string().replace("<table>", &replaced)
 }
 
-pub fn overview(log_file: &LogFileParseResult, config: &AppConfig) {
+pub fn overview(log_file: &LogFileParseResult, config: &ReportOptions) {
     let mut h2 = vec![];
     let mut quic = vec![];
 
@@ -201,7 +201,7 @@ pub fn overview(log_file: &LogFileParseResult, config: &AppConfig) {
     .unwrap();
 }
 
-pub fn closures(log_file: &LogFileParseResult, config: &AppConfig) {
+pub fn closures(log_file: &LogFileParseResult, config: &ReportOptions) {
     let mut h2 = vec![];
     let mut quic = vec![];
 
@@ -285,7 +285,7 @@ pub fn closures(log_file: &LogFileParseResult, config: &AppConfig) {
     .unwrap();
 }
 
-pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
+pub fn requests(log_file: &LogFileParseResult, config: &ReportOptions) {
     let filename = format!("{}-reports/requests.html", config.filename);
 
     let mut file = create_file_recursive(&filename).unwrap();
@@ -406,7 +406,7 @@ pub fn event_list_html_from_sqlog(events: &[qlog::reader::Event]) -> String {
     )
 }
 
-pub fn event_list(log_file: &LogFileParseResult, config: &AppConfig) {
+pub fn event_list(log_file: &LogFileParseResult, config: &ReportOptions) {
     let filename = format!("{}-reports/event-list.html", config.filename);
     let mut file = create_file_recursive(&filename).unwrap();
 
