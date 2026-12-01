@@ -267,6 +267,9 @@ void quiche_config_enable_hystart(quiche_config *config, bool v);
 // Configures whether to enable pacing (enabled by default).
 void quiche_config_enable_pacing(quiche_config *config, bool v);
 
+// Configures whether to mark sent packets with ECN and check the path.
+void quiche_config_enable_ecn(quiche_config *config, bool v);
+
 // Configures whether to enable the CUBIC idle restart fix (enabled by default).
 void quiche_config_set_enable_cubic_idle_restart_fix(quiche_config *config,
                                                      bool v);
@@ -393,6 +396,12 @@ typedef struct {
 ssize_t quiche_conn_recv(quiche_conn *conn, uint8_t *buf, size_t buf_len,
                          const quiche_recv_info *info);
 
+// Same as quiche_conn_recv(), but with the ECN bits of the received packet
+// (0 to 3). Pass a value above 3 when the ECN bits are not known.
+ssize_t quiche_conn_recv_with_ecn(quiche_conn *conn, uint8_t *buf,
+                                  size_t buf_len, const quiche_recv_info *info,
+                                  uint8_t ecn);
+
 typedef struct {
     // The local address the packet should be sent from.
     struct sockaddr_storage from;
@@ -409,6 +418,12 @@ typedef struct {
 // Writes a single QUIC packet to be sent to the peer.
 ssize_t quiche_conn_send(quiche_conn *conn, uint8_t *out, size_t out_len,
                          quiche_send_info *out_info);
+
+// Same as quiche_conn_send(), and also returns in "out_ecn" the ECN bits
+// (0 to 3) to set on the outgoing packet.
+ssize_t quiche_conn_send_with_ecn(quiche_conn *conn, uint8_t *out,
+                                  size_t out_len, quiche_send_info *out_info,
+                                  uint8_t *out_ecn);
 
 // Returns the size of the send quantum, in bytes.
 size_t quiche_conn_send_quantum(const quiche_conn *conn);

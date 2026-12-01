@@ -890,6 +890,14 @@ impl RecoveryOps for GRecovery {
         })
     }
 
+    // ECN is only used with CUBIC, which never runs on gcongestion (BBR2) for
+    // now
+    fn newly_acked_ect0(&self) -> u64 {
+        0
+    }
+
+    fn on_ecn_ce_event(&mut self, _now: Instant) {}
+
     fn on_loss_detection_timeout(
         &mut self, handshake_status: HandshakeStatus, now: Instant,
         trace_id: &str,
