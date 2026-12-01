@@ -3493,7 +3493,16 @@ impl<F: BufFactory> Connection<F> {
             });
         }
 
-        if !self.is_server && !self.got_peer_conn_id {
+        // A client Initial packet that contains only PADDING frames carries no
+        // meaningful data from the server, so it must not be used to lock onto
+        // the peer's source connection ID nor to record the packet number (see
+        // GH #2860). Detect that case up-front so the connection ID handling
+        // below can be deferred until a non-padding Initial arrives.
+        let is_padding_only_initial = hdr.ty == Type::Initial &&
+            !self.is_server &&
+            payload.as_ref().iter().all(|&b| b == 0x00);
+
+        if !self.is_server && !self.got_peer_conn_id && !is_padding_only_initial {
             if self.odcid.is_none() {
                 self.odcid = Some(self.destination_id().into_owned());
             }
@@ -3792,19 +3801,26 @@ impl<F: BufFactory> Connection<F> {
 
         // We only record the time of arrival of the largest packet number
         // that still needs to be acked, to be used for ACK delay calculation.
-        if self.pkt_num_spaces[epoch].recv_pkt_need_ack.last() < Some(pn) {
-            self.pkt_num_spaces[epoch].largest_rx_pkt_time = now;
+        //
+        // A client Initial packet that contains only PADDING frames must not
+        // record its packet number either, otherwise a later Initial with a
+        // smaller (but still unused) packet number would be spuriously
+        // rejected as a duplicate (see GH #2860).
+        if !is_padding_only_initial {
+            if self.pkt_num_spaces[epoch].recv_pkt_need_ack.last() < Some(pn) {
+                self.pkt_num_spaces[epoch].largest_rx_pkt_time = now;
+            }
+
+            self.pkt_num_spaces[epoch].recv_pkt_num.insert(pn);
+
+            self.pkt_num_spaces[epoch].recv_pkt_need_ack.push_item(pn);
+
+            self.pkt_num_spaces[epoch].ack_elicited =
+                cmp::max(self.pkt_num_spaces[epoch].ack_elicited, ack_elicited);
+
+            self.pkt_num_spaces[epoch].largest_rx_pkt_num =
+                cmp::max(self.pkt_num_spaces[epoch].largest_rx_pkt_num, pn);
         }
-
-        self.pkt_num_spaces[epoch].recv_pkt_num.insert(pn);
-
-        self.pkt_num_spaces[epoch].recv_pkt_need_ack.push_item(pn);
-
-        self.pkt_num_spaces[epoch].ack_elicited =
-            cmp::max(self.pkt_num_spaces[epoch].ack_elicited, ack_elicited);
-
-        self.pkt_num_spaces[epoch].largest_rx_pkt_num =
-            cmp::max(self.pkt_num_spaces[epoch].largest_rx_pkt_num, pn);
 
         if !probing {
             self.pkt_num_spaces[epoch].largest_rx_non_probing_pkt_num = cmp::max(
