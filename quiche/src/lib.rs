@@ -460,7 +460,12 @@ const MAX_AMPLIFICATION_FACTOR: usize = 3;
 // The maximum number of tracked packet number ranges that need to be acked.
 //
 // This represents more or less how many ack blocks can fit in a typical packet.
-const MAX_ACK_RANGES: usize = 68;
+//
+// This is also used as the cap on the number of ranges accepted when parsing an
+// inbound ACK frame, so that a peer cannot force unbounded allocation and work
+// from a single datagram (see RFC 9000 section 19.3, which allows receivers to
+// truncate ACK frames).
+pub(crate) const MAX_ACK_RANGES: usize = 68;
 
 // The highest possible stream ID allowed.
 const MAX_STREAM_ID: u64 = 1 << 60;

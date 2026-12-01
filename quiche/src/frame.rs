@@ -1273,6 +1273,14 @@ fn parse_ack_frame(ty: u64, b: &mut octets::Octets) -> Result<Frame> {
 
     ranges.insert(smallest_ack..largest_ack + 1);
 
+    // Cap the number of ranges accepted from an inbound ACK frame to the same
+    // bound used for outbound ACK tracking. Without this, a peer can send a
+    // single datagram with tens of thousands of ranges, forcing ~O(n) BTreeMap
+    // operations and heap allocation per packet. RFC 9000 section 19.3 permits
+    // receivers to truncate ACK frames, so dropping excess ranges is
+    // protocol-safe.
+    let block_count = std::cmp::min(block_count, crate::MAX_ACK_RANGES as u64);
+
     for _i in 0..block_count {
         let gap = b.get_varint()?;
 
