@@ -10401,7 +10401,9 @@ fn update_max_datagram_size(
     // Before handshake
     let recovery = &pipe.server.paths.get_active().unwrap().recovery;
     assert_eq!(recovery.max_datagram_size(), 1500);
-    assert_eq!(recovery.cwnd(), 10 * 1500);
+    // The initial window is capped at min(10 * 1500, max(14720, 2 * 1500))
+    // = 14720 bytes per RFC 9002 §7.2.
+    assert_eq!(recovery.cwnd(), 14_720);
 
     // Deliver the client's first flight, carrying its transport parameters.
     let flight = test_utils::emit_flight(&mut pipe.client).unwrap();

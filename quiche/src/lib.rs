@@ -498,7 +498,43 @@ const CONNECTION_WINDOW_FACTOR: f64 = 1.5;
 const MAX_PROBING_TIMEOUTS: usize = 3;
 
 // The default initial congestion window size in terms of packet count.
-const DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 10;
+pub(crate) const DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 10;
+
+// The byte cap on the initial congestion window from RFC 9002 §7.2.
+//
+// https://www.rfc-editor.org/rfc/rfc9002.html#section-7.2
+const MINIMUM_INITIAL_CONGESTION_WINDOW_BYTES: usize = 14_720;
+
+/// Returns the initial congestion window in bytes for the given max datagram
+/// size and initial packet count, following RFC 9002 §7.2:
+///
+/// ```text
+/// initial_window = min(initial_congestion_window_packets * max_datagram_size,
+///                      max(14720, 2 * max_datagram_size))
+/// ```
+///
+/// The byte cap only applies to the default packet count. When the user
+/// configures a custom packet count we honour it verbatim (that value is an
+/// explicit override), matching the historical behaviour.
+///
+/// https://www.rfc-editor.org/rfc/rfc9002.html#section-7.2
+pub(crate) fn initial_congestion_window_bytes(
+    max_datagram_size: usize, initial_congestion_window_packets: usize,
+) -> usize {
+    let window = initial_congestion_window_packets * max_datagram_size;
+
+    if initial_congestion_window_packets ==
+        DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS
+    {
+        let cap = cmp::max(
+            MINIMUM_INITIAL_CONGESTION_WINDOW_BYTES,
+            2 * max_datagram_size,
+        );
+        window.min(cap)
+    } else {
+        window
+    }
+}
 
 /// The default number of sent packets that can be tracked for loss detection
 /// before the connection is closed.

@@ -943,11 +943,16 @@ impl RecoveryOps for LegacyRecovery {
         // Congestion Window is updated only when it's not updated already.
         // Update cwnd if it hasn't been updated yet.
         if self.cwnd() ==
-            self.max_datagram_size *
-                self.congestion.initial_congestion_window_packets
+            crate::initial_congestion_window_bytes(
+                self.max_datagram_size,
+                self.congestion.initial_congestion_window_packets,
+            )
         {
-            self.congestion.congestion_window = new_max_datagram_size *
-                self.congestion.initial_congestion_window_packets;
+            self.congestion.congestion_window =
+                crate::initial_congestion_window_bytes(
+                    new_max_datagram_size,
+                    self.congestion.initial_congestion_window_packets,
+                );
         }
 
         self.max_datagram_size = new_max_datagram_size;

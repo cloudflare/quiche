@@ -459,6 +459,10 @@ pub(crate) struct BBRv2 {
     has_non_app_limited_sample: bool,
     last_quiescence_start: Option<Instant>,
     params: Params,
+
+    /// The configured initial congestion window in packets, kept so the byte
+    /// cap can be recomputed if the max datagram size changes.
+    initial_congestion_window_packets: usize,
 }
 
 struct BBRv2CongestionEvent {
@@ -523,7 +527,9 @@ impl BBRv2 {
         max_segment_size: usize, smoothed_rtt: Duration,
         custom_bbr_params: Option<&BbrParams>,
     ) -> Self {
-        let cwnd = initial_congestion_window * max_segment_size;
+        let cwnd = crate::initial_congestion_window_bytes(
+            max_segment_size, initial_congestion_window,
+        );
 
         let params = if let Some(custom_bbr_settings) = custom_bbr_params {
             DEFAULT_PARAMS.with_overrides(custom_bbr_settings)
@@ -543,12 +549,13 @@ impl BBRv2 {
                 lo: min_cwnd,
                 hi: max_congestion_window * max_segment_size,
             },
-            initial_cwnd: initial_congestion_window * max_segment_size,
+            initial_cwnd: cwnd,
             last_sample_is_app_limited: false,
             has_non_app_limited_sample: false,
             last_quiescence_start: None,
             mss: max_segment_size,
             params,
+            initial_congestion_window_packets: initial_congestion_window,
         }
     }
 
@@ -798,14 +805,34 @@ impl CongestionControl for BBRv2 {
     }
 
     fn update_mss(&mut self, new_mss: usize) {
+        // Capture whether cwnd was sitting at the (old) initial window before
+        // we rescale it, so we can snap it to the new byte-capped initial
+        // window below per RFC 9002 §7.2.
+        let was_at_initial_window = self.cwnd == self.initial_cwnd;
+
         self.cwnd_limits.hi = (self.cwnd_limits.hi as u64 * new_mss as u64 /
             self.mss as u64) as usize;
         self.cwnd_limits.lo = (self.cwnd_limits.lo as u64 * new_mss as u64 /
             self.mss as u64) as usize;
         self.cwnd =
             (self.cwnd as u64 * new_mss as u64 / self.mss as u64) as usize;
-        self.initial_cwnd = (self.initial_cwnd as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
+
+        // Recompute the byte-capped initial window for the new MSS per
+        // RFC 9002 §7.2. When the MSS decreased to complete the handshake,
+        // the congestion window SHOULD be set to the new initial window.
+        let new_initial_cwnd = crate::initial_congestion_window_bytes(
+            new_mss,
+            self.initial_congestion_window_packets,
+        );
+
+        // If cwnd was still at the initial window, snap it to the new
+        // (byte-capped) initial window rather than the scaled value, so the
+        // cap is honoured.
+        if was_at_initial_window {
+            self.cwnd = new_initial_cwnd;
+        }
+        self.initial_cwnd = new_initial_cwnd;
+
         if self.params.scale_pacing_rate_by_mss {
             self.pacing_rate =
                 self.pacing_rate * (new_mss as f64 / self.mss as f64);
