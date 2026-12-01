@@ -156,6 +156,11 @@ fn main() {
         .set_cc_algorithm_name(&conn_args.cc_algorithm)
         .unwrap();
 
+    if conn_args.enable_ecn {
+        config.enable_ecn(true);
+        enable_ecn_reporting(&socket);
+    }
+
     if conn_args.disable_hystart {
         config.enable_hystart(false);
     }
@@ -212,7 +217,7 @@ fn main() {
                 break 'read;
             }
 
-            let (len, from) = match socket.recv_from(&mut buf) {
+            let (len, from, ecn) = match recv_from_with_ecn(&socket, &mut buf) {
                 Ok(v) => v,
 
                 Err(e) => {
@@ -425,7 +430,7 @@ fn main() {
             };
 
             // Process potentially coalesced packets.
-            let read = match client.conn.recv(pkt_buf, recv_info) {
+            let read = match client.conn.recv_with_ecn(pkt_buf, recv_info, ecn) {
                 Ok(v) => v,
 
                 Err(e) => {
@@ -558,10 +563,15 @@ fn main() {
             let mut total_write = 0;
             let mut dst_info = None;
 
+            // Packets from `batch_start` are sent together with `batch_ecn`.
+            let mut batch_start = 0;
+            let mut batch_ecn = quiche::EcnCodepoint::NotEct;
+            let mut would_block = false;
+
             while total_write < max_send_burst {
-                let (write, send_info) = match client
+                let (write, send_info, ecn) = match client
                     .conn
-                    .send(&mut out[total_write..max_send_burst])
+                    .send_with_ecn(&mut out[total_write..max_send_burst])
                 {
                     Ok(v) => v,
 
@@ -578,6 +588,31 @@ fn main() {
                     },
                 };
 
+                // One send call carries one ECN mark. When the mark changes,
+                // send the packets written so far first.
+                if total_write > batch_start && ecn != batch_ecn {
+                    if let Err(e) = send_to(
+                        &socket,
+                        &out[batch_start..total_write],
+                        &dst_info.take().unwrap(),
+                        client.max_datagram_size,
+                        pacing,
+                        enable_gso,
+                        batch_ecn,
+                    ) {
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            trace!("send() would block");
+                            would_block = true;
+                            break;
+                        }
+
+                        panic!("send_to() failed: {e:?}");
+                    }
+
+                    batch_start = total_write;
+                }
+
+                batch_ecn = ecn;
                 total_write += write;
 
                 // Use the first packet time to send, not the last.
@@ -589,17 +624,22 @@ fn main() {
                 }
             }
 
-            if total_write == 0 || dst_info.is_none() {
+            if would_block {
+                break;
+            }
+
+            if total_write == batch_start || dst_info.is_none() {
                 continue;
             }
 
             if let Err(e) = send_to(
                 &socket,
-                &out[..total_write],
+                &out[batch_start..total_write],
                 &dst_info.unwrap(),
                 client.max_datagram_size,
                 pacing,
                 enable_gso,
+                batch_ecn,
             ) {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     trace!("send() would block");
