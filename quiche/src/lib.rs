@@ -6019,8 +6019,13 @@ impl<F: BufFactory> Connection<F> {
             q.add_event_data_with_instant(ev_data, now).ok();
         });
 
-        if priority_key.incremental && readable {
-            // Shuffle the incremental stream to the back of the queue.
+        if priority_key.incremental && readable &&
+            state != stream::StreamState::Collectable
+        {
+            // Shuffle the incremental stream to the back of the queue. A
+            // stream that was just collected (e.g. a zero-capacity read of an
+            // already-complete stream) no longer exists in the streams map, so
+            // it must not be re-inserted into the readable queue.
             self.streams.remove_readable(&priority_key);
             self.streams.insert_readable(&priority_key);
         }
