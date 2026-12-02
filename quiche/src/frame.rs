@@ -1269,6 +1269,26 @@ fn parse_ack_frame(ty: u64, b: &mut octets::Octets) -> Result<Frame> {
 
     let mut smallest_ack = largest_ack - ack_block;
 
+    // Bound the number of ACK ranges we retain from a single inbound frame
+    // (issue #2902). Left unbounded, a peer can pack tens of thousands of
+    // ranges into one packet and make us build an equally large range set.
+    //
+    // RFC 9000, Section 13.2.3 has receivers limit the ACK ranges they track
+    // "to avoid resource exhaustion", so a conformant peer caps what it sends
+    // (quiche bounds its own outbound set at MAX_ACK_RANGES, see packet.rs). A
+    // frame carrying more ranges is either from a non-conformant peer or
+    // crafted, so we keep only the most recent MAX_ACK_RANGES ranges. Those
+    // always include the largest acknowledged -- the only value RTT estimation
+    // and the "acked a packet we never sent" check rely on -- and cover far
+    // more reordering than loss detection tolerates, so discarding older ranges
+    // can at most make us spuriously retransmit already-lost packets, the same
+    // trade-off quiche accepts when it bounds the outbound set.
+    //
+    // The limit is enforced by stopping inserts (see below) rather than by
+    // giving the set a bounded capacity: a capacity-bounded set evicts and
+    // reinserts on every surplus range, which measures slower on a large frame
+    // than leaving the set unbounded. Stopping inserts also keeps the common
+    // path (frames within the limit) identical to before this change.
     let mut ranges = ranges::RangeSet::default();
 
     ranges.insert(smallest_ack..largest_ack + 1);
@@ -1289,7 +1309,11 @@ fn parse_ack_frame(ty: u64, b: &mut octets::Octets) -> Result<Frame> {
 
         smallest_ack = largest_ack - ack_block;
 
-        ranges.insert(smallest_ack..largest_ack + 1);
+        // Every range is still read and validated above, so a malformed frame
+        // is always rejected, but we stop inserting once the limit is reached.
+        if ranges.len() < crate::MAX_ACK_RANGES {
+            ranges.insert(smallest_ack..largest_ack + 1);
+        }
     }
 
     let ecn_counts = if first & 0x01 != 0 {
@@ -1543,6 +1567,157 @@ mod tests {
 
         let mut b = octets::Octets::with_slice(&d);
         assert!(Frame::from_bytes(&mut b, packet::Type::Handshake).is_ok());
+    }
+
+    // Encodes an ACK frame on the wire that acknowledges `blocks + 1` disjoint
+    // single-packet ranges, each separated from the next by a one-packet gap.
+    // This is the densest legal encoding (two bytes per extra range) and lets a
+    // test pack a very large number of ACK ranges into a small buffer, like a
+    // peer trying to maximise the work done while parsing a single packet.
+    fn craft_ack_frame(blocks: u64, ecn: bool) -> Vec<u8> {
+        let largest_ack = 2 * (blocks + 1);
+
+        let mut d = vec![0; blocks as usize * 2 + 64];
+
+        let len = {
+            let mut b = octets::OctetsMut::with_slice(&mut d);
+
+            b.put_varint(if ecn { 0x03 } else { 0x02 }).unwrap();
+            b.put_varint(largest_ack).unwrap();
+            b.put_varint(0).unwrap(); // ack_delay
+            b.put_varint(blocks).unwrap(); // ack block count
+            b.put_varint(0).unwrap(); // first ack block
+
+            for _ in 0..blocks {
+                b.put_varint(0).unwrap(); // gap
+                b.put_varint(0).unwrap(); // ack block
+            }
+
+            if ecn {
+                b.put_varint(10).unwrap();
+                b.put_varint(20).unwrap();
+                b.put_varint(30).unwrap();
+            }
+
+            b.off()
+        };
+
+        d.truncate(len);
+        d
+    }
+
+    fn parse_ack(d: &[u8]) -> (ranges::RangeSet, Option<EcnCounts>) {
+        let mut b = octets::Octets::with_slice(d);
+
+        match Frame::from_bytes(&mut b, packet::Type::Short).unwrap() {
+            Frame::ACK {
+                ranges, ecn_counts, ..
+            } => (ranges, ecn_counts),
+
+            f => panic!("expected ACK frame, got {f:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_inbound_under_limit_kept_verbatim() {
+        // A frame with fewer ranges than the cap is retained unchanged.
+        let (ranges, _) = parse_ack(&craft_ack_frame(3, false));
+
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(ranges.first(), Some(2));
+        assert_eq!(ranges.last(), Some(8));
+    }
+
+    #[test]
+    fn ack_inbound_at_limit_kept_verbatim() {
+        // A frame with exactly MAX_ACK_RANGES ranges drops nothing.
+        let cap = crate::MAX_ACK_RANGES as u64;
+        let (ranges, _) = parse_ack(&craft_ack_frame(cap - 1, false));
+
+        assert_eq!(ranges.len(), cap as usize);
+        assert_eq!(ranges.first(), Some(2));
+        assert_eq!(ranges.last(), Some(2 * cap));
+    }
+
+    #[test]
+    fn ack_inbound_over_limit_keeps_most_recent() {
+        // Issue #2902: before this fix a frame like this retained one range per
+        // block (e.g. 30_001 ranges from a single 60 KB packet). The inbound
+        // set is now bounded to MAX_ACK_RANGES, keeping the most recent ranges,
+        // which always include the largest acknowledged.
+        let cap = crate::MAX_ACK_RANGES as u64;
+        let blocks = 200;
+        let largest = 2 * (blocks + 1);
+
+        let (ranges, _) = parse_ack(&craft_ack_frame(blocks, false));
+
+        assert_eq!(ranges.len(), cap as usize);
+        assert_eq!(ranges.last(), Some(largest));
+        // The retained ranges are the contiguous most-recent window, not the
+        // oldest ones: smallest retained == largest - 2 * (cap - 1).
+        assert_eq!(ranges.first(), Some(largest - 2 * (cap - 1)));
+    }
+
+    #[test]
+    fn ack_inbound_over_limit_with_ecn() {
+        // ECN counts come after every ACK range on the wire, so they are only
+        // parsed correctly if the parser keeps consuming (but not inserting)
+        // ranges past the cap.
+        let blocks = 200;
+        let (ranges, ecn_counts) = parse_ack(&craft_ack_frame(blocks, true));
+
+        assert_eq!(ranges.len(), crate::MAX_ACK_RANGES);
+        assert_eq!(ranges.last(), Some(2 * (blocks + 1)));
+        assert_eq!(
+            ecn_counts,
+            Some(EcnCounts {
+                ect0_count: 10,
+                ect1_count: 20,
+                ecn_ce_count: 30,
+            })
+        );
+    }
+
+    #[test]
+    fn ack_inbound_malformed_tail_still_rejected() {
+        // A range *past* the cap that underflows must still fail the frame:
+        // ranges are validated even when they are no longer inserted.
+        let blocks = crate::MAX_ACK_RANGES as u64 + 50;
+        let largest = 2 * (blocks + 1);
+
+        let mut d = vec![0; blocks as usize * 2 + 64];
+
+        let len = {
+            let mut b = octets::OctetsMut::with_slice(&mut d);
+
+            b.put_varint(0x02).unwrap();
+            b.put_varint(largest).unwrap();
+            b.put_varint(0).unwrap(); // ack_delay
+            b.put_varint(blocks).unwrap(); // ack block count
+            b.put_varint(0).unwrap(); // first ack block
+
+            for i in 0..blocks {
+                if i == blocks - 1 {
+                    // Final range: a gap larger than the remaining packet
+                    // number space, which must be rejected.
+                    b.put_varint(u64::from(u32::MAX)).unwrap();
+                    b.put_varint(0).unwrap();
+                } else {
+                    b.put_varint(0).unwrap();
+                    b.put_varint(0).unwrap();
+                }
+            }
+
+            b.off()
+        };
+
+        d.truncate(len);
+
+        let mut b = octets::Octets::with_slice(&d);
+        assert_eq!(
+            Frame::from_bytes(&mut b, packet::Type::Short),
+            Err(Error::InvalidFrame)
+        );
     }
 
     #[test]
