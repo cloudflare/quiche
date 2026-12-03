@@ -20,11 +20,9 @@ A new file, `src/clock.rs`, implements the clock abstraction using a `Clock` str
 
 - `now()` – Returns the current time according to the selected clock mode.
 - `set_simulated_time_us(time_us)` – Enables simulated-clock mode and updates the simulated time in microseconds.
-- `since_simulated_epoch(time)` – Converts an `Instant` into an offset from the simulated epoch when simulated time is enabled.
+- `since_simulated_epoch(time)` – Converts an `Instant` into a duration from the simulated epoch when simulated time is enabled.
 
-A single process-wide clock instance is shared across all QUICHE connections. Once simulated-clock mode is enabled, it cannot be switched back to the real system clock. Therefore, the first call to `set_simulated_time_us()` should happen before creating any QUICHE connection.
-
-QUICHE requires time to move forward monotonically. Updates smaller than the current simulated time are ignored.
+A single process-wide clock instance is shared across all QUICHE connections. Once simulated-clock mode is enabled, it cannot be switched back to the real system clock. Atomic `fetch_max()` ensures that simulated time never moves backwards.
 
 ### Module registration
 
@@ -55,16 +53,9 @@ void quiche_set_simulated_time_us(uint64_t time_us);
 
 This allows external applications to update QUICHE's internal clock through its C interface.
 
-The function should be called:
-- Before creating any QUICHE connection, to enable simulated-clock mode.
-- Whenever the external simulator's clock advances.
-- Before calling QUICHE APIs that depend on the current time, such as `quiche_conn_recv()`, `quiche_conn_send()`, and `quiche_conn_on_timeout()`.
-
-Simulated time applies to every connection in the process and must never move backwards.
-
 ### Replacing direct system-clock access
 
-Existing production-code calls to `Instant::now()` are replaced with the new clock abstraction so that internal QUICHE operations use the configurable clock.
+Existing production-code calls to `Instant::now()` are replaced with the clock abstraction so that internal QUICHE operations use the configurable clock.
 
 For the source revision used in this implementation, **19 replacements across 8 Rust files** were made.
 
@@ -75,14 +66,6 @@ grep -rn "Instant::now()" . --include="*.rs"
 ```
 
 Inspect the results before applying replacements, since line numbers and source locations may differ between revisions.
-
-### Pacing timestamp conversion
-
-The `std_time_to_c()` function in `src/ffi.rs` is updated to report `quiche_send_info.at` in the simulated-time timeline when simulated time is enabled.
-
-This is important because QUICHE uses pacing timestamps to indicate when packets should be sent. Without this conversion, the timestamps would remain tied to the real system clock and would not correspond to the simulator's timeline.
-
-The conversion currently applies to platforms using `timespec`. On macOS, iOS, and Windows, the existing implementation returns zero, so this simulated-time pacing conversion is currently limited to supported Unix-like platforms such as Linux.
 
 ## 3. Using This Repository
 
@@ -112,7 +95,9 @@ cargo build --release --features ffi
 
 The build produces the QUICHE libraries in the workspace's `target/release/` directory.
 
-## 5. Run Clock Tests
+Compiler warnings may appear; the important check is that the build completes successfully.
+
+## 5. Run Clock Unit Tests
 
 From the `quiche/` crate directory:
 
@@ -120,12 +105,7 @@ From the `quiche/` crate directory:
 cargo test --lib clock::tests
 ```
 
-This runs the unit tests covering:
-- Real-time clock operation by default.
-- Simulated-time updates.
-- Monotonicity of simulated time.
-
-The tests use independent `Clock` instances to avoid interference when tests run in parallel.
+This runs the unit tests covering default real-clock operation, simulated-time updates, and monotonicity.
 
 ## 6. Verify the Exported C Function
 
@@ -152,10 +132,10 @@ The `T` indicates that the function is defined in the library's text section. It
 
 The shared library can be inspected using `nm -D` to verify dynamically exported symbols.
 
-## 8. Scope and Future Considerations
+## 8. Scope
 
 This repository covers the QUICHE-side simulated-clock implementation only.
 
 The ns-3 wrapper, simulator event scheduling, and network topology configuration are maintained separately.
 
-**Time resolution:** The current API uses microseconds (`quiche_set_simulated_time_us`). Nanosecond-level simulated-time support has not been implemented. Supporting nanoseconds through an API such as `quiche_set_simulated_time_ns()` could be considered in a future change, particularly for high-speed simulations where sub-microsecond pacing precision is important.
+**Time resolution:** The current implementation uses microseconds for simulated-time updates. Nanosecond-level precision is not supported yet and may be considered as a future enhancement.
