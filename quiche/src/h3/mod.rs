@@ -3210,7 +3210,7 @@ impl Connection {
                 if !self.is_server && id % 4 != 0 {
                     conn.close(
                         true,
-                        Error::FrameUnexpected.to_wire(),
+                        Error::IdError.to_wire(),
                         b"GOAWAY received with ID of non-request stream",
                     )?;
 
@@ -5034,6 +5034,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(s.poll_client(), Err(Error::IdError));
+        assert_eq!(
+            s.pipe.client.local_error(),
+            Some(&crate::ConnectionError {
+                is_app: true,
+                error_code: WireErrorCode::IdError as u64,
+                reason: b"GOAWAY received with ID of non-request stream".to_vec(),
+            })
+        );
     }
 
     #[test]
