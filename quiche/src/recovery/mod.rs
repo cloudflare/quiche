@@ -50,7 +50,7 @@ pub use gcongestion::BbrParams;
 pub use gcongestion::BbrRttJumpDetector;
 
 // Loss Recovery
-const INITIAL_PACKET_THRESHOLD: u64 = 3;
+pub(crate) const INITIAL_PACKET_THRESHOLD: u64 = 3;
 
 const MAX_PACKET_THRESHOLD: u64 = 20;
 
