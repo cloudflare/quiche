@@ -253,6 +253,8 @@ pub struct WriterConfig {
 #[derive(Default)]
 pub(crate) struct WriteState {
     conn_established: bool,
+    // A receive can produce a flight later, after an async TLS callback.
+    handshake_flight_pending: bool,
     bytes_written: usize,
     segment_size: usize,
     num_pkts: usize,
@@ -457,6 +459,10 @@ where
 
                 self.write_state.has_pending_data &= can_release;
 
+                if did_recv && !qconn.is_established() {
+                    self.write_state.handshake_flight_pending = true;
+                }
+
                 while self.write_state.has_pending_data &&
                     packets_sent < CHECK_INCOMING_QUEUE_RATIO
                 {
@@ -629,6 +635,11 @@ where
             None
         };
 
+        let handshake_bytes_before = self
+            .write_state
+            .handshake_flight_pending
+            .then(|| qconn.stats().handshake_sent_bytes);
+
         let buffer_write_outcome = loop {
             let outcome = self.write_packet_to_buffer(
                 qconn,
@@ -719,6 +730,23 @@ where
         };
 
         self.write_state.conn_established = qconn.is_established();
+
+        // A failed gather can advance the byte counter even if the batch is
+        // never sent.
+        let count_flight = !self.write_state.conn_established &&
+            buffer_write_outcome.is_ok() &&
+            handshake_bytes_before.is_some_and(|before| {
+                qconn.stats().handshake_sent_bytes > before
+            });
+
+        if count_flight {
+            self.audit_log_stats.increment_handshake_flights();
+        }
+
+        if count_flight || self.write_state.conn_established {
+            self.write_state.handshake_flight_pending = false;
+        }
+
         self.write_state.tx_time = tx_time;
         self.write_state.segment_size =
             segment_size.unwrap_or(self.write_state.bytes_written);

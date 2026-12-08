@@ -1497,6 +1497,9 @@ where
     /// Total number of bytes sent over the connection.
     sent_bytes: u64,
 
+    /// Total number of new CRYPTO bytes counted toward handshake flights.
+    handshake_sent_bytes: u64,
+
     /// Total number of bytes received over the connection.
     recv_bytes: u64,
 
@@ -2169,6 +2172,7 @@ impl<F: BufFactory> Connection<F> {
             dgram_sent_count: 0,
             dgram_recv_count: 0,
             sent_bytes: 0,
+            handshake_sent_bytes: 0,
             recv_bytes: 0,
             acked_bytes: 0,
             lost_bytes: 0,
@@ -4598,6 +4602,7 @@ impl<F: BufFactory> Connection<F> {
         let mut in_flight = false;
         let mut is_pmtud_probe = false;
         let mut has_data = false;
+        let mut new_crypto_bytes = 0;
         let mut stream_data_skipped = false;
 
         // Whether a PING frame must explicitly elicit an ACK when no other
@@ -5157,10 +5162,10 @@ impl<F: BufFactory> Connection<F> {
                     b.split_at(hdr_off + hdr_len)?;
 
                 // Write stream data into the packet buffer.
-                let (len, _) = crypto_ctx
-                    .crypto_stream
-                    .send
-                    .emit(&mut crypto_payload.as_mut()[..max_len])?;
+                let send = &mut crypto_ctx.crypto_stream.send;
+                let prev_emit_off = send.emit_off();
+                let (len, _) =
+                    send.emit(&mut crypto_payload.as_mut()[..max_len])?;
 
                 // Encode the frame's header.
                 //
@@ -5188,6 +5193,10 @@ impl<F: BufFactory> Connection<F> {
                     ack_eliciting = true;
                     in_flight = true;
                     has_data = true;
+
+                    // Retransmissions do not advance the highest emitted
+                    // offset.
+                    new_crypto_bytes = send.emit_off() - prev_emit_off;
                 }
             }
         }
@@ -5624,6 +5633,22 @@ impl<F: BufFactory> Connection<F> {
         self.sent_bytes += written as u64;
         path.sent_count += 1;
         path.sent_bytes += written as u64;
+
+        if new_crypto_bytes > 0 {
+            // HelloRetryRequest counts as an Initial-only flight. Once TLS
+            // installs Handshake write keys, count only Handshake CRYPTO
+            // so ServerHello does not count separately during async signing.
+            let handshake = &self.crypto_ctx[packet::Epoch::Handshake];
+            let flight_epoch = if handshake.crypto_seal.is_some() {
+                packet::Epoch::Handshake
+            } else {
+                packet::Epoch::Initial
+            };
+
+            if epoch == flight_epoch {
+                self.handshake_sent_bytes += new_crypto_bytes;
+            }
+        }
 
         if self.dgram_send_queue.byte_size() > path.recovery.cwnd_available() {
             path.recovery.update_app_limited(false);
@@ -8014,6 +8039,7 @@ impl<F: BufFactory> Connection<F> {
             spurious_lost: self.spurious_lost_count,
             retrans: self.retrans_count,
             sent_bytes: self.sent_bytes,
+            handshake_sent_bytes: self.handshake_sent_bytes,
             recv_bytes: self.recv_bytes,
             acked_bytes: self.acked_bytes,
             lost_bytes: self.lost_bytes,
@@ -9642,6 +9668,10 @@ pub struct Stats {
 
     /// The number of sent bytes.
     pub sent_bytes: u64,
+
+    /// The number of CRYPTO bytes sent for the first time in Handshake
+    /// packets or in Initial packets before Handshake write keys exist.
+    pub handshake_sent_bytes: u64,
 
     /// The number of received bytes.
     pub recv_bytes: u64,
