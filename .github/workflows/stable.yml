@@ -117,7 +117,7 @@ jobs:
         run: cargo test --verbose --all-targets ${{ env.DEFAULT_OPTIONS }}
 
       - name: Run tokio-quiche fast Apple datapath tests
-        run: cargo test --verbose -p tokio-quiche --lib --features fast-apple-datapath macos
+        run: cargo test --verbose -p tokio-quiche --lib --features fast-apple-datapath
 
       - name: Build C examples
         run: |
