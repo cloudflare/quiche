@@ -624,6 +624,11 @@ impl<F: BufFactory> SendBuf<F> {
         self.off
     }
 
+    /// Returns the offset of the next byte to send for the first time.
+    pub(crate) fn emit_off(&self) -> u64 {
+        self.emit_off
+    }
+
     /// Returns the lowest offset of data buffered.
     pub fn off_front(&self) -> u64 {
         let mut pos = self.pos;

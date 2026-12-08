@@ -9170,6 +9170,8 @@ fn dont_coalesce_probes(
     let (len, _) = pipe.client.send(&mut buf).unwrap();
     assert_eq!(len, 1200);
     assert_eq!(pipe.client.path_stats().next().unwrap().total_pto_count, 0);
+    let handshake_sent_bytes = pipe.client.stats().handshake_sent_bytes;
+    assert!(handshake_sent_bytes > 0);
 
     // Wait for PTO to expire.
     let timer = pipe.client.timeout().unwrap();
@@ -9192,6 +9194,9 @@ fn dont_coalesce_probes(
     // Client sends PTO probe.
     let (len, _) = pipe.client.send(&mut buf).unwrap();
     assert_eq!(len, 1200);
+    let stats = pipe.client.stats();
+    assert_eq!(stats.retrans, 1);
+    assert_eq!(stats.handshake_sent_bytes, handshake_sent_bytes);
     assert_eq!(
         pipe.client
             .paths
