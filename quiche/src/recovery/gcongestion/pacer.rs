@@ -77,6 +77,7 @@ pub struct Pacer {
     /// Indicates whether pacing throttles the sending. If true, make up for
     /// lost time.
     pacing_limited: bool,
+    burst_tokens_cleared_by_loss: bool,
 }
 
 impl Pacer {
@@ -95,6 +96,7 @@ impl Pacer {
             initial_burst_size: INITIAL_UNPACED_BURST,
             lumpy_tokens: 0,
             pacing_limited: false,
+            burst_tokens_cleared_by_loss: false,
         }
     }
 
@@ -141,7 +143,10 @@ impl Pacer {
         }
 
         // If in recovery, the connection is not coming out of quiescence.
-        if bytes_in_flight == 0 && !is_in_recovery {
+        if bytes_in_flight == 0 &&
+            !is_in_recovery &&
+            !self.burst_tokens_cleared_by_loss
+        {
             // When leaving quiescence, replenish burst tokens up to one bulk
             // write without exceeding the current CWND in packets.
             self.burst_tokens = self
@@ -217,7 +222,8 @@ impl Pacer {
             return;
         }
 
-        if !lost_packets.is_empty() {
+        self.burst_tokens_cleared_by_loss = !lost_packets.is_empty();
+        if self.burst_tokens_cleared_by_loss {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
         }
@@ -387,6 +393,66 @@ mod tests {
         );
 
         assert_eq!(pacer.burst_tokens, 0);
+    }
+
+    fn lose_entire_flight(pacer: &mut Pacer, rtt_stats: &RttStats) {
+        let lost: Vec<Lost> = (0..INITIAL_UNPACED_BURST as u64)
+            .map(|packet_number| Lost {
+                packet_number,
+                bytes_lost: PACKET_SIZE,
+            })
+            .collect();
+
+        pacer.on_congestion_event(
+            false,
+            INITIAL_UNPACED_BURST * PACKET_SIZE,
+            0,
+            Instant::now(),
+            &[],
+            &lost,
+            INITIAL_UNPACED_BURST as u64,
+            rtt_stats,
+            &mut RecoveryStats::default(),
+        );
+
+        assert!(!pacer.sender.is_in_recovery());
+    }
+
+    #[test]
+    fn loss_of_entire_flight_does_not_restore_initial_burst_tokens() {
+        let (mut pacer, rtt_stats) = new_pacer();
+        consume_initial_burst(&mut pacer, &rtt_stats);
+        lose_entire_flight(&mut pacer, &rtt_stats);
+
+        pacer.on_packet_sent(
+            Instant::now(),
+            0,
+            INITIAL_UNPACED_BURST as u64,
+            PACKET_SIZE,
+            true,
+            &rtt_stats,
+        );
+
+        assert_eq!(pacer.burst_tokens, 0);
+    }
+
+    #[test]
+    fn idle_restart_after_loss_recovery_restores_initial_burst_tokens() {
+        let (mut pacer, rtt_stats) = new_pacer();
+        consume_initial_burst(&mut pacer, &rtt_stats);
+        lose_entire_flight(&mut pacer, &rtt_stats);
+        enter_quiescence(&mut pacer, &rtt_stats);
+
+        pacer.on_packet_sent(
+            Instant::now(),
+            0,
+            INITIAL_UNPACED_BURST as u64,
+            PACKET_SIZE,
+            true,
+            &rtt_stats,
+        );
+
+        assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST - 1);
     }
 
     #[test]
