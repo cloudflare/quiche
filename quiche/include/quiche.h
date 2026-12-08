@@ -180,6 +180,10 @@ void quiche_config_grease(quiche_config *config, bool v);
 // Configures whether to do path MTU discovery.
 void quiche_config_discover_pmtu(quiche_config *config, bool v);
 
+// Configures the maximum number of PMTUD probe attempts before treating a size
+// as failed.
+void quiche_config_set_pmtud_max_probes(quiche_config *config, uint8_t max_probes);
+
 // Enables logging of secrets.
 void quiche_config_log_keys(quiche_config *config);
 
