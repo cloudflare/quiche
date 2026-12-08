@@ -24,11 +24,12 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-//! Batched UDP sends on macOS.
+//! Batched UDP sends and receives on macOS.
 //!
-//! `sendmsg_x` sends several datagrams on a connected socket in one system
-//! call. libSystem exports it, but the SDK declares neither it nor
-//! `struct msghdr_x`; both come from XNU's `bsd/sys/socket_private.h`.
+//! `sendmsg_x` and `recvmsg_x` send or receive several datagrams on a
+//! connected socket in one system call. libSystem exports them, but the SDK
+//! declares neither them nor `struct msghdr_x`; all come from XNU's
+//! `bsd/sys/socket_private.h`.
 
 use std::io;
 use std::net::UdpSocket;
@@ -36,9 +37,9 @@ use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::ptr;
 
-/// Most datagrams one [`send_batch`] call sends, the batch size
-/// `datagram-socket` uses for `sendmmsg` on Linux.
-const MAX_BATCH: usize = 16;
+/// Most datagrams one [`send_batch`] or [`recv_batch`] call carries, the
+/// batch size `datagram-socket` uses for `sendmmsg` and `recvmmsg` on Linux.
+pub(crate) const MAX_BATCH: usize = 16;
 
 /// `struct msghdr_x` from XNU's `bsd/sys/socket_private.h`.
 #[repr(C)]
@@ -74,6 +75,10 @@ extern "C" {
     fn sendmsg_x(
         s: libc::c_int, msgp: *const MsghdrX, cnt: libc::c_uint,
         flags: libc::c_int,
+    ) -> libc::ssize_t;
+
+    fn recvmsg_x(
+        s: libc::c_int, msgp: *mut MsghdrX, cnt: libc::c_uint, flags: libc::c_int,
     ) -> libc::ssize_t;
 }
 
@@ -124,4 +129,58 @@ pub(crate) fn send_batch(
     }
 
     Err(io::Error::last_os_error())
+}
+
+/// Receives datagrams from the connected `socket` with one `recvmsg_x`
+/// call, datagram `i` into the `i`th `slot_size` bytes of `slots` and its
+/// length into `lens[i]`.
+///
+/// # Returns
+/// The number of datagrams received, at most [`MAX_BATCH`]. A datagram
+/// larger than `slot_size` is truncated, as `recv(2)` truncates it.
+///
+/// # Errors
+/// The error `recvmsg_x` returned, such as [`io::ErrorKind::WouldBlock`].
+pub(crate) fn recv_batch(
+    socket: BorrowedFd<'_>, slots: &mut [u8], slot_size: usize,
+    lens: &mut [usize],
+) -> io::Result<usize> {
+    let mut iovs = [libc::iovec {
+        iov_base: ptr::null_mut(),
+        iov_len: 0,
+    }; MAX_BATCH];
+    let mut count = 0;
+    for (iov, slot) in iovs
+        .iter_mut()
+        .zip(slots.chunks_exact_mut(slot_size))
+        .take(lens.len())
+    {
+        iov.iov_base = slot.as_mut_ptr().cast();
+        iov.iov_len = slot.len();
+        count += 1;
+    }
+
+    let mut hdrs: [MsghdrX; MAX_BATCH] =
+        std::array::from_fn(|i| MsghdrX::for_iov(&mut iovs[i]));
+
+    // SAFETY: the first `count` headers each point at one entry of `iovs`,
+    // which points at a distinct slot of `slots`. All outlive the call, and
+    // `recvmsg_x` writes at most `iov_len` bytes into each slot.
+    let received = unsafe {
+        recvmsg_x(
+            socket.as_raw_fd(),
+            hdrs.as_mut_ptr(),
+            count as libc::c_uint,
+            0,
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let received = received as usize;
+    for (len, hdr) in lens.iter_mut().zip(&hdrs[..received]) {
+        *len = hdr.msg_datalen;
+    }
+    Ok(received)
 }

@@ -26,6 +26,8 @@
 
 pub(crate) mod acceptor;
 pub(crate) mod connector;
+#[cfg(apple_fast)]
+mod macos;
 
 use super::connection::ConnectionMap;
 use super::connection::HandshakeInfo;
@@ -182,6 +184,9 @@ where
     #[cfg(target_os = "linux")]
     buf: Vec<u8>,
 
+    #[cfg(apple_fast)]
+    batch_receiver: Option<macos::BatchReceiver>,
+
     // We keep the metrics in here, to avoid cloning them each packet
     #[cfg(target_os = "linux")]
     metrics_handshake_time_seconds: TimeHistogram,
@@ -203,6 +208,12 @@ where
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let (accept_sink, accept_stream) = mpsc::channel(config.listen_backlog);
         let (conn_map_cmd_tx, conn_map_cmd_rx) = mpsc::unbounded_channel();
+
+        #[cfg(apple_fast)]
+        let batch_receiver = socket_rx
+            .as_udp_socket()
+            .filter(|_| config.has_gro)
+            .and_then(macos::BatchReceiver::new);
 
         (
             InboundPacketRouter {
@@ -239,6 +250,8 @@ where
 
                 #[cfg(target_os = "linux")]
                 buf: Vec::new(),
+                #[cfg(apple_fast)]
+                batch_receiver,
                 #[cfg(target_os = "linux")]
                 metrics_handshake_time_seconds: metrics.handshake_time_seconds(labels::QuicHandshakeStage::QueueWaiting),
                 #[cfg(target_os = "linux")]
@@ -448,8 +461,19 @@ where
     fn poll_recv_and_rx_time(
         &mut self, cx: &mut Context<'_>,
     ) -> Poll<io::Result<PollRecvData>> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", apple_fast)))]
         {
+            self.poll_recv_from(cx)
+        }
+
+        #[cfg(apple_fast)]
+        {
+            if let (Some(udp_socket), Some(receiver)) =
+                (self.socket_rx.as_udp_socket(), self.batch_receiver.as_mut())
+            {
+                return receiver.poll_next(udp_socket, cx);
+            }
+
             self.poll_recv_from(cx)
         }
 
@@ -1399,5 +1423,101 @@ mod tests {
         let dst_addr = packet.dst_addr_override.unwrap();
         assert_eq!(dst_addr.ip().to_canonical(), destination.ip());
         assert_eq!(dst_addr.port(), destination.port());
+    }
+
+    /// A connected router receives a batch with `recvmsg_x` and hands out
+    /// each datagram on its own, and an unconnected one doesn't batch.
+    #[cfg(apple_fast)]
+    #[tokio::test]
+    async fn router_receives_datagrams_with_recvmsg_x() {
+        use std::os::fd::AsRawFd;
+
+        /// `SO_NUMRCVPKT` from the SDK's `sys/socket.h`, missing from `libc`.
+        const SO_NUMRCVPKT: libc::c_int = 0x1112;
+
+        fn router(
+            socket: UdpSocket,
+        ) -> InboundPacketRouter<
+            UdpSocket,
+            Arc<UdpSocket>,
+            DefaultMetrics,
+            NoopInitialHandler,
+        > {
+            let capabilities =
+                SocketCapabilities::apply_all_and_get_compatibility(&socket);
+            let socket = Arc::new(socket);
+            let local_addr = socket.local_addr().expect("local addr");
+            let config = Config::new(&ConnectionParams::default(), capabilities)
+                .expect("config");
+
+            InboundPacketRouter::new(
+                config,
+                Arc::clone(&socket),
+                socket,
+                local_addr,
+                NoopInitialHandler,
+                DefaultMetrics,
+            )
+            .0
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let peer_addr = peer.local_addr().expect("local addr");
+        let connected = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        connected.connect(peer_addr).await.expect("connect");
+        let fd = connected.as_raw_fd();
+        let mut connected = router(connected);
+        let unconnected = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        assert!(connected.batch_receiver.is_some());
+        assert!(router(unconnected).batch_receiver.is_none());
+
+        let dgrams: Vec<Vec<u8>> = [1200, 1200, 1200, 800, 1200, 1200, 1300]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| vec![i as u8; len])
+            .collect();
+        for dgram in &dgrams {
+            peer.send_to(dgram, connected.local_addr)
+                .await
+                .expect("send");
+        }
+
+        // Queue every datagram so one `recvmsg_x` call receives them all.
+        let queued = || {
+            let mut count: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&count) as libc::socklen_t;
+            // SAFETY: `count` and `len` describe a live `c_int`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    SO_NUMRCVPKT,
+                    std::ptr::from_mut(&mut count).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "SO_NUMRCVPKT: {}", io::Error::last_os_error());
+            count as usize
+        };
+        time::timeout(Duration::from_secs(5), async {
+            while queued() < dgrams.len() {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for datagrams to queue");
+
+        for expected in &dgrams {
+            let packet = time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| connected.poll_recv_and_rx_time(cx)),
+            )
+            .await
+            .expect("timed out receiving")
+            .expect("recv");
+            assert_eq!(&packet.buf, expected);
+            assert_eq!(packet.src_addr, peer_addr);
+            assert_eq!(packet.gro, None);
+        }
     }
 }
