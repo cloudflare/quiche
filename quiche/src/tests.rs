@@ -310,6 +310,31 @@ fn version_negotiation() {
 }
 
 #[test]
+fn system_ca_certs_are_loaded_lazily() {
+    // Creating a config doesn't load the system CA certificates...
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert!(config.tls_ctx.ca_certs_pending());
+
+    // ...nor does creating a connection with a TLS handshake provided by the
+    // application, as that doesn't use the config's TLS context.
+    let tls = config.tls_ctx.new_handshake().unwrap();
+    let scid = ConnectionId::from_ref(&[0xba; 16]);
+    let local = "127.0.0.1:1234".parse().unwrap();
+    let peer = "127.0.0.1:4321".parse().unwrap();
+    let _conn = Connection::<DefaultBufFactory>::with_tls(
+        &scid, None, None, local, peer, &config, tls, false,
+    )
+    .unwrap();
+    assert!(config.tls_ctx.ca_certs_pending());
+
+    // They're loaded, once, before quiche creates a handshake from the config.
+    let _conn = connect(None, &scid, local, peer, &mut config).unwrap();
+    assert!(!config.tls_ctx.ca_certs_pending());
+    let _conn = connect(None, &scid, local, peer, &mut config).unwrap();
+    assert!(!config.tls_ctx.ca_certs_pending());
+}
+
+#[test]
 fn verify_custom_root() {
     let mut config = Config::new(PROTOCOL_VERSION).unwrap();
     config.verify_peer(true);
