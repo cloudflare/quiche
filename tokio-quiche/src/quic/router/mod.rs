@@ -110,9 +110,19 @@ mod listener_stage_timer {
     }
 }
 
+/// Where the bytes of a [`PollRecvData`] are.
+#[derive(Debug)]
+enum RecvBuf {
+    /// The first `len` bytes of the router's reusable receive buffer.
+    #[cfg(any(target_os = "linux", windows))]
+    Reused(usize),
+    /// A buffer of their own, holding a single datagram.
+    Owned(Vec<u8>),
+}
+
 #[derive(Debug)]
 struct PollRecvData {
-    buf: Vec<u8>,
+    buf: RecvBuf,
     // The packet's source, e.g., the peer's address
     src_addr: SocketAddr,
     // The packet's original destination. If the original destination is
@@ -273,6 +283,35 @@ where
             },
             accept_stream,
         )
+    }
+
+    /// Routes each run of consecutive datagrams in `buf` that share a DCID as
+    /// its own [`Incoming`], copying every byte of `buf` once. `template`
+    /// supplies everything but the run's bytes, and its `gro` gives the size of
+    /// the datagrams in `buf`.
+    #[cfg(any(target_os = "linux", windows, test))]
+    fn route_batch(&mut self, buf: &[u8], template: &Incoming) -> io::Result<()> {
+        let segment = template
+            .gro
+            .and_then(|gro| usize::try_from(gro).ok())
+            .filter(|&gro| gro > 0);
+
+        let mut res = Ok(());
+        let mut rest = buf;
+        loop {
+            let (run, tail) = rest.split_at(same_dcid_len(rest, segment));
+            let single = segment.is_some_and(|segment| run.len() <= segment);
+            res = res.and(self.on_incoming(Incoming {
+                buf: run.to_vec(),
+                gro: template.gro.filter(|_| !single),
+                ..*template
+            }));
+
+            if tail.is_empty() {
+                return res;
+            }
+            rest = tail;
+        }
     }
 
     fn on_incoming(&mut self, mut incoming: Incoming) -> io::Result<()> {
@@ -459,7 +498,7 @@ where
             buf.set_len(n);
         }
         Poll::Ready(Ok(PollRecvData {
-            buf,
+            buf: RecvBuf::Owned(buf),
             src_addr: addr,
             rx_time: None,
             gro: None,
@@ -496,7 +535,7 @@ where
                 }) {
                     Ok(received) =>
                         return Poll::Ready(Ok(PollRecvData {
-                            buf: self.buf[..received.len].to_vec(),
+                            buf: RecvBuf::Reused(received.len),
                             src_addr: received.peer,
                             dst_addr_override: None,
                             rx_time: None,
@@ -554,10 +593,7 @@ where
                     .map_err(|x| x.into())
                 }) {
                     Ok(r) => {
-                        let filled_buf =
-                            r.iovs().next().map(Vec::from).unwrap_or_default();
-                        // Verify that the `recvmsg` slices total `r.bytes`.
-                        debug_assert_eq!(r.bytes, filled_buf.len());
+                        let filled_buf = RecvBuf::Reused(r.bytes);
 
                         let address = match r.address {
                             Some(inner) => inner,
@@ -747,15 +783,26 @@ where
             self.local_addr
         };
 
-        let res = self.on_incoming(Incoming {
+        let incoming = Incoming {
             peer_addr,
             local_addr: send_from,
-            buf,
+            buf: Vec::new(),
             rx_time,
             gro,
             #[cfg(target_os = "linux")]
             so_mark_data,
-        });
+        };
+
+        let res = match buf {
+            RecvBuf::Owned(buf) => self.on_incoming(Incoming { buf, ..incoming }),
+            #[cfg(any(target_os = "linux", windows))]
+            RecvBuf::Reused(len) => {
+                let recv_buf = std::mem::take(&mut self.buf);
+                let res = self.route_batch(&recv_buf[..len], &incoming);
+                self.buf = recv_buf;
+                res
+            },
+        };
 
         // Only error handling below - if `on_incoming` was successful,
         // we return here
@@ -828,6 +875,36 @@ fn short_dcid(buf: &[u8]) -> Option<ConnectionId<'_>> {
     } else {
         None
     }
+}
+
+/// The DCID the router routes `dgram` by, without allocating.
+#[cfg(any(target_os = "linux", windows, test))]
+fn dgram_dcid(dgram: &[u8]) -> Option<ConnectionId<'_>> {
+    short_dcid(dgram).or_else(|| {
+        let len = usize::from(*dgram.get(5)?);
+        dgram.get(6..6 + len).map(ConnectionId::from_ref)
+    })
+}
+
+/// The length of the leading datagrams of `buf` that share the first one's
+/// DCID, where `buf` holds datagrams of `segment` bytes, or is a single
+/// datagram if `segment` is `None`.
+#[cfg(any(target_os = "linux", windows, test))]
+fn same_dcid_len(buf: &[u8], segment: Option<usize>) -> usize {
+    let Some(segment) = segment else {
+        return buf.len();
+    };
+    let mut dgrams = buf.chunks(segment);
+    let Some(first) = dgrams.next() else {
+        return 0;
+    };
+
+    let dcid = dgram_dcid(first);
+    first.len() +
+        dgrams
+            .take_while(|dgram| dgram_dcid(dgram) == dcid)
+            .map(<[u8]>::len)
+            .sum::<usize>()
 }
 
 /// Converts an [`Instant`] to a [`SystemTime`], based on the current delta
@@ -1351,6 +1428,79 @@ mod tests {
         assert!(ipr.conn_map_cmd_rx.is_empty());
     }
 
+    #[test]
+    fn test_gro_batch_routed_per_dcid() {
+        let tls_cert_settings = TlsCertificatePaths {
+            cert: TEST_CERT_FILE,
+            private_key: TEST_KEY_FILE,
+            kind: crate::settings::CertificateKind::X509,
+        };
+        let params = ConnectionParams::new_server(
+            QuicSettings::default(),
+            tls_cert_settings,
+            Hooks::default(),
+        );
+        let config = Config::new(&params, SocketCapabilities::default()).unwrap();
+        let local_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+
+        let (mut ipr, _accept_stream) = InboundPacketRouter::new(
+            config,
+            Arc::new(NoopDatagramSender),
+            AlwaysReadyReceiver,
+            local_addr,
+            NoopInitialHandler,
+            DefaultMetrics,
+        );
+
+        let cid_a = SimpleConnectionIdGenerator.new_connection_id();
+        let cid_b = SimpleConnectionIdGenerator.new_connection_id();
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        ipr.conns.insert((&cid_a).into(), tx_a);
+        ipr.conns.insert((&cid_b).into(), tx_b);
+
+        const SEGMENT_SIZE: usize = 32;
+        let dgram = |cid: &ConnectionId, payload: u8, len: usize| {
+            let mut dgram = vec![0x40];
+            dgram.extend_from_slice(cid);
+            dgram.resize(len, payload);
+            dgram
+        };
+        let a1 = dgram(&cid_a, 1, SEGMENT_SIZE);
+        let b1 = dgram(&cid_b, 2, SEGMENT_SIZE);
+        let b2 = dgram(&cid_b, 3, SEGMENT_SIZE);
+        let a2 = dgram(&cid_a, 4, SEGMENT_SIZE - 5);
+        let template = Incoming {
+            peer_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 4433),
+            local_addr,
+            rx_time: None,
+            buf: Vec::new(),
+            gro: Some(SEGMENT_SIZE as i32),
+            #[cfg(target_os = "linux")]
+            so_mark_data: None,
+        };
+
+        ipr.route_batch(&[&a1[..], &b1, &b2, &a2].concat(), &template)
+            .unwrap();
+
+        let got = rx_b.try_recv().expect("b1 and b2 routed to B");
+        assert_eq!(got.buf, [b1, b2].concat());
+        assert_eq!(got.gro, Some(SEGMENT_SIZE as i32));
+        for want in [&a1, &a2] {
+            let got = rx_a.try_recv().expect("a1 and a2 routed to A");
+            assert_eq!(&got.buf, want);
+            assert_eq!(got.gro, None);
+        }
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        let single = [&a1[..], &a1, &a2].concat();
+        ipr.route_batch(&single, &template).unwrap();
+        let got = rx_a.try_recv().expect("single-DCID batch routed to A");
+        assert_eq!(got.buf, single);
+        assert_eq!(got.gro, Some(SEGMENT_SIZE as i32));
+    }
+
     #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
     #[rstest::rstest]
     #[case::ipv4("0.0.0.0:0", "127.0.0.1:0")]
@@ -1458,7 +1608,10 @@ mod tests {
         .expect("timed out receiving the GRO datagram")
         .unwrap();
 
-        assert_eq!(packet.buf, payload);
+        let RecvBuf::Reused(len) = packet.buf else {
+            panic!("recvmsg did not read into the reused buffer");
+        };
+        assert_eq!(router.buf[..len], payload);
         assert_eq!(packet.gro, Some(i32::from(SEGMENT_SIZE)));
         assert!(router.udp_drop_count > 0, "receive queue did not overflow");
         assert!(packet.rx_time.is_some());
@@ -1558,7 +1711,8 @@ mod tests {
             .await
             .expect("timed out receiving")
             .expect("recv");
-            assert_eq!(&packet.buf, expected);
+            let RecvBuf::Owned(buf) = &packet.buf;
+            assert_eq!(buf, expected);
             assert_eq!(packet.src_addr, peer_addr);
             assert_eq!(packet.gro, None);
         }

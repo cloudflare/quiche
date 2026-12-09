@@ -38,6 +38,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use super::PollRecvData;
+use super::RecvBuf;
 use crate::socket::macos;
 use crate::socket::macos::MAX_BATCH;
 
@@ -115,7 +116,7 @@ impl BatchReceiver {
         let len = self.lens[self.handed_out];
         self.handed_out += 1;
         Some(PollRecvData {
-            buf: self.slots[start..start + len].to_vec(),
+            buf: RecvBuf::Owned(self.slots[start..start + len].to_vec()),
             src_addr: self.peer,
             dst_addr_override: None,
             rx_time: None,
