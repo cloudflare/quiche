@@ -2149,9 +2149,6 @@ mod tests {
             ..Default::default()
         });
 
-        #[cfg(not(feature = "internal"))]
-        let _ = time_sent_set_to_now;
-
         let mut r = Recovery::new(&cfg);
 
         let mut now = Instant::now();
@@ -2446,63 +2443,48 @@ mod tests {
         assert_eq!(r.rtt(), expected_srtt);
 
         if pacing_enabled {
-            for pkt_num in 13..23 {
-                let p = Sent {
-                    pkt_num,
-                    frames: smallvec![],
-                    time_sent: now,
-                    time_acked: None,
-                    time_lost: None,
-                    size: 1,
-                    ack_eliciting: true,
-                    in_flight: true,
-                    delivered: 0,
-                    delivered_time: now,
-                    first_sent_time: now,
-                    is_app_limited: false,
-                    tx_in_flight: 0,
-                    lost: 0,
-                    has_data: true,
-                    is_pmtud_probe: false,
-                };
-
+            for pkt_num in 13..=23 {
                 r.on_packet_sent(
-                    p,
+                    test_utils::helper_packet_sent(pkt_num, now, 1200),
                     packet::Epoch::Application,
                     HandshakeStatus::default(),
                     now,
                     "",
                 );
-                assert_eq!(r.get_packet_send_time(now), now);
-                assert_eq!(r.get_next_release_time().allow_burst, pkt_num < 22);
+                assert_eq!(r.get_packet_send_time(now) > now, pkt_num >= 23);
             }
 
-            let p = Sent {
-                pkt_num: 23,
-                frames: smallvec![],
-                time_sent: now,
-                time_acked: None,
-                time_lost: None,
-                size: 1,
-                ack_eliciting: true,
-                in_flight: true,
-                delivered: 0,
-                delivered_time: now,
-                first_sent_time: now,
-                is_app_limited: false,
-                tx_in_flight: 0,
-                lost: 0,
-                has_data: true,
-                is_pmtud_probe: false,
-            };
+            let pacing_delay = r.get_packet_send_time(now) - now;
             r.on_packet_sent(
-                p,
+                test_utils::helper_packet_sent(24, now, 1200),
                 packet::Epoch::Application,
                 HandshakeStatus::default(),
                 now,
                 "",
             );
-            assert!(r.get_packet_send_time(now) > now);
+
+            now += reduced_rtt;
+
+            let mut acked = RangeSet::default();
+            acked.insert(13..25);
+            r.on_ack_received(
+                &acked,
+                0,
+                packet::Epoch::Application,
+                HandshakeStatus::default(),
+                now,
+                None,
+                "",
+            )
+            .unwrap();
+
+            let expected_min_rtt =
+                if !time_sent_set_to_now && cfg!(feature = "internal") {
+                    reduced_rtt - pacing_delay
+                } else {
+                    reduced_rtt
+                };
+            assert_eq!(r.min_rtt(), Some(expected_min_rtt));
         }
     }
 
