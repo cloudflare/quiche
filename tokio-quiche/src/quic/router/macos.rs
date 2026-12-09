@@ -33,6 +33,7 @@ use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
 
+use bytes::BytesMut;
 use datagram_socket::MAX_DATAGRAM_SIZE;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -115,7 +116,7 @@ impl BatchReceiver {
         let len = self.lens[self.handed_out];
         self.handed_out += 1;
         Some(PollRecvData {
-            buf: self.slots[start..start + len].to_vec(),
+            buf: BytesMut::from(&self.slots[start..start + len]),
             src_addr: self.peer,
             dst_addr_override: None,
             rx_time: None,

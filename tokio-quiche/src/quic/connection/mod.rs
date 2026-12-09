@@ -37,6 +37,7 @@ pub(crate) use self::map::CidOwned;
 pub(crate) use self::map::ConnectionMap;
 
 use boring::ssl::SslRef;
+use bytes::BytesMut;
 use datagram_socket::AsSocketStats;
 use datagram_socket::DatagramSocketSend;
 use datagram_socket::MaybeConnectedSocket;
@@ -200,7 +201,7 @@ pub struct Incoming {
     /// Used for the `perf-quic-listener-metrics` feature.
     pub rx_time: Option<SystemTime>,
     /// The packet's contents.
-    pub buf: Vec<u8>,
+    pub buf: BytesMut,
     /// If set, then `buf` is a GRO buffer containing multiple packets.
     /// Each individual packet has a size of `gso` (except for the last one).
     pub gro: Option<i32>,
