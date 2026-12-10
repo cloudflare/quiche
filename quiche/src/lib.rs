@@ -5493,7 +5493,18 @@ impl<F: BufFactory> Connection<F> {
         // as Initial always requires padding.
         //
         // 2) this is a probing packet towards an unvalidated peer address.
-        if (has_initial || !path.validated()) &&
+        // RFC 9000 Sections 8.2.1 and 8.2.2 only require expanding
+        // datagrams that carry a PATH_CHALLENGE or PATH_RESPONSE frame,
+        // so other packets on an unvalidated path are not padded.
+        let probing = frames.iter().any(|f| {
+            matches!(
+                f,
+                frame::Frame::PathChallenge { .. } |
+                    frame::Frame::PathResponse { .. }
+            )
+        });
+
+        if (has_initial || (!path.validated() && probing)) &&
             pkt_type == Type::Short &&
             left >= 1
         {
