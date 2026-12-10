@@ -207,10 +207,10 @@ impl Pacer {
             return;
         }
 
-        if !lost_packets.is_empty() {
+        if lost_packets.iter().any(|lost| lost.bytes_lost > 0) {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
-        } else if bytes_in_flight == 0 {
+        } else if prior_in_flight > 0 && bytes_in_flight == 0 {
             // When entering quiescence, replenish burst tokens up to one bulk
             // write without exceeding the current CWND in packets.
             self.burst_tokens = self
@@ -339,6 +339,20 @@ mod tests {
             &rtt_stats,
             &mut RecoveryStats::default(),
         );
+
+        pacer.on_congestion_event(
+            false,
+            0,
+            0,
+            now,
+            &[],
+            &[],
+            burst,
+            &rtt_stats,
+            &mut RecoveryStats::default(),
+        );
+        assert_eq!(pacer.burst_tokens, 0);
+
         pacer.on_packet_sent(now, 0, burst, PACKET_SIZE, true, &rtt_stats);
         assert_eq!(pacer.burst_tokens, 0);
 
@@ -351,15 +365,20 @@ mod tests {
                 pkt_num: burst,
                 time_sent: now,
             }],
-            &[],
-            burst + 1,
+            &[Lost {
+                packet_number: burst + 1,
+                bytes_lost: 0,
+            }],
+            burst + 2,
             &rtt_stats,
             &mut RecoveryStats::default(),
         );
+        assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST);
+
         pacer.on_packet_sent(
             now + initial_rtt,
             0,
-            burst + 1,
+            burst + 2,
             PACKET_SIZE,
             true,
             &rtt_stats,
