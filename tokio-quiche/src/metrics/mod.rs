@@ -58,6 +58,14 @@ pub trait Metrics: Send + Sync + Clone + Unpin + 'static {
     /// WouldBlock and are retried in a loop.
     fn send_to_wouldblock_duration_s(&self) -> TimeHistogram;
 
+    /// Number of connections that stopped using UDP segmentation offload
+    /// because a segmented send failed with `EIO`.
+    ///
+    /// The default returns a counter that isn't registered anywhere.
+    fn gso_fallback_count(&self) -> Counter {
+        Counter::default()
+    }
+
     /// Number of mid-handshake flush operations that were skipped due to future
     /// cancellation.
     fn skipped_mid_handshake_flush_count(&self) -> Counter;
@@ -163,6 +171,10 @@ impl Metrics for DefaultMetrics {
 
     fn send_to_wouldblock_duration_s(&self) -> TimeHistogram {
         quic::send_to_wouldblock_duration_s()
+    }
+
+    fn gso_fallback_count(&self) -> Counter {
+        quic::gso_fallback_count()
     }
 
     fn skipped_mid_handshake_flush_count(&self) -> Counter {
@@ -284,6 +296,10 @@ pub(crate) mod quic {
     /// WouldBlock and are retried in a loop.
     #[ctor = HistogramBuilder { buckets: &[1E-6, 1E-5, 1E-4, 1E-3, 5E-3, 1E-2, 2E-2, 4E-2, 8E-2, 16E-2, 1.0], }]
     pub fn send_to_wouldblock_duration_s() -> TimeHistogram;
+
+    /// Number of connections that stopped using UDP segmentation offload
+    /// because a segmented send failed with `EIO`.
+    pub fn gso_fallback_count() -> Counter;
 
     /// Number of mid-handshake flush operations that were skipped due to future
     /// cancellation.

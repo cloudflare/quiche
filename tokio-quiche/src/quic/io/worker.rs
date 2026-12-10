@@ -892,24 +892,19 @@ where
             let from = from.filter(|_| self.cfg.with_pktinfo);
 
             let dscp = self.dscp_handle.as_ref().and_then(DscpHandle::get);
-            // Don't bypass the socket wrapper when DSCP cannot be applied.
-            let needs_dscp_cmsg =
+            let tx_time = self.write_state.tx_time;
+            // Don't bypass the socket wrapper when control messages cannot be
+            // applied.
+            let needs_cmsg =
                 cfg!(all(target_os = "linux", not(feature = "fuzzing"))) &&
-                    dscp.is_some();
+                    (dscp.is_some() || from.is_some() || tx_time.is_some());
 
-            let send_res = if let (Some(udp_socket), true) = (
-                self.socket.as_udp_socket(),
-                self.cfg.with_gso || needs_dscp_cmsg,
-            ) {
-                // Only UDP supports GSO and per-packet DSCP control messages.
-                let (segment_size, tx_time) = if self.cfg.with_gso {
-                    (
-                        Some(self.write_state.segment_size),
-                        self.write_state.tx_time,
-                    )
-                } else {
-                    (None, None)
-                };
+            let send_res = if let (Some(udp_socket), true) =
+                (self.socket.as_udp_socket(), self.cfg.with_gso || needs_cmsg)
+            {
+                // Only UDP supports GSO and per-packet control messages.
+                let segment_size =
+                    self.cfg.with_gso.then_some(self.write_state.segment_size);
                 send_to(
                     udp_socket,
                     to,
@@ -925,6 +920,35 @@ where
                 .await
             } else {
                 self.socket.send_to(current_send_buf, to).await
+            };
+
+            // Routes that can't segment, such as those without checksum
+            // offload before Linux 6.11 or through IPsec, fail every segmented
+            // send with EIO. The kernel sent nothing, so resend unsegmented.
+            #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+            let send_res = match (send_res, self.socket.as_udp_socket()) {
+                (Err(e), Some(udp_socket))
+                    if self.cfg.with_gso &&
+                        e.raw_os_error() == Some(libc::EIO) =>
+                {
+                    log::debug!("UDP segmentation failed with EIO, sending one datagram per call"; "peer_addr" => to);
+                    self.cfg.with_gso = false;
+                    self.metrics.gso_fallback_count().inc();
+                    send_unsegmented(
+                        udp_socket,
+                        to,
+                        from,
+                        current_send_buf,
+                        self.write_state.segment_size,
+                        tx_time,
+                        dscp,
+                        self.metrics
+                            .write_errors(labels::QuicWriteError::WouldBlock),
+                        self.metrics.send_to_wouldblock_duration_s(),
+                    )
+                    .await
+                },
+                (res, _) => res,
             };
 
             #[cfg(feature = "perf-quic-listener-metrics")]
