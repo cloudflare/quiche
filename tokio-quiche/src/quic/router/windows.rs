@@ -407,7 +407,7 @@ mod tests {
             sender.send_to(&payload, router.local_addr).await.unwrap();
 
             let packet = recv(router).await.unwrap();
-            assert_eq!(packet.buf, payload);
+            assert_eq!(received(router, &packet), payload);
             assert_eq!(packet.src_addr, sender.local_addr().unwrap());
             assert_eq!(packet.gro, None);
         }
@@ -420,7 +420,8 @@ mod tests {
 
             let dropped = recv(&mut v4).await.unwrap_err();
             assert_eq!(dropped.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(recv(&mut v4).await.unwrap().buf, [1; 100]);
+            let packet = recv(&mut v4).await.unwrap();
+            assert_eq!(received(&v4, &packet), [1; 100]);
         }
         assert_eq!(coalesced_size(&v4), 0);
         assert_ne!(coalesced_size(&v6), 0);
@@ -464,6 +465,16 @@ mod tests {
         )
         .await
         .expect("timed out receiving")
+    }
+
+    /// The bytes of `packet`, which `router` received into its reused buffer.
+    fn received<'r>(
+        router: &'r TestRouter, packet: &super::super::PollRecvData,
+    ) -> &'r [u8] {
+        let super::super::RecvBuf::Reused(len) = packet.buf else {
+            panic!("URO receive did not read into the reused buffer");
+        };
+        &router.buf[..len]
     }
 
     fn coalesced_size(router: &TestRouter) -> u32 {
