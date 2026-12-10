@@ -82,7 +82,7 @@ async fn echo() {
 
 #[tokio::test]
 async fn e2e() {
-    let (url, hook, _) = start_server();
+    let (url, hook, mut audit_stats_rx) = start_server();
     let url = format!("{url}/1");
 
     let res = request(url, 1).await.unwrap();
@@ -93,6 +93,12 @@ async fn e2e() {
     let resps = res_map.get(&1).unwrap();
     assert_eq!(resps.len(), 1);
     assert!(hook.was_called());
+
+    let audit_stats = timeout(Duration::from_secs(5), audit_stats_rx.recv())
+        .await
+        .expect("waiting for audit stats timed out")
+        .expect("audit stats not received");
+    assert_eq!(audit_stats.handshake_flights(), 1);
 }
 
 #[tokio::test]

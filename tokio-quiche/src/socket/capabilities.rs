@@ -63,6 +63,41 @@ mod linux_imports {
 #[cfg(target_os = "linux")]
 use linux_imports::*;
 
+#[cfg(apple_fast)]
+mod macos_imports {
+    pub(super) use crate::socket::macos;
+    pub(super) use std::os::fd::AsFd;
+}
+
+#[cfg(apple_fast)]
+use macos_imports::*;
+
+#[cfg(windows)]
+mod windows_imports {
+    pub(super) use crate::socket::windows::get_udp_option;
+    pub(super) use crate::socket::windows::set_max_coalesced_size;
+    pub use std::os::windows::io::AsRawSocket;
+    pub use std::os::windows::io::AsSocket;
+    pub use windows_sys::Win32::Networking::WinSock::SOCKET;
+    pub use windows_sys::Win32::Networking::WinSock::UDP_SEND_MSG_SIZE;
+}
+
+#[cfg(windows)]
+use windows_imports::*;
+
+/// Largest coalesced receive a socket opted into UDP receive offload (URO)
+/// asks Windows for: the largest UDP payload, which is what msquic asks for.
+/// A receive buffer of
+/// [`BufFactory::MAX_BUF_SIZE`](crate::buf_factory::BufFactory::MAX_BUF_SIZE)
+/// holds it.
+#[cfg(windows)]
+const MAX_COALESCED_SIZE: u32 = u16::MAX as u32 - 8;
+
+#[cfg(windows)]
+const _: () = assert!(
+    crate::buf_factory::BufFactory::MAX_BUF_SIZE >= MAX_COALESCED_SIZE as usize
+);
+
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct IpMtuDiscoverProbe;
@@ -324,10 +359,13 @@ impl<'s> SocketCapabilitiesBuilder<'s> {
 ///
 /// As a shortcut, you may call `apply_all_and_get_compatibility` to apply the
 /// maxmimum set of capabilities supported by this crate. The result will
-/// indicate which options were actually enabled.
+/// indicate which options were actually enabled. On macOS, with the
+/// `fast-apple-datapath` feature, it only detects batched UDP system calls
+/// and leaves the socket unchanged.
 #[derive(Debug, Default)]
 pub struct SocketCapabilities {
-    /// Indicates if the socket has `UDP_SEGMENT` enabled.
+    /// Indicates if the socket has `UDP_SEGMENT` enabled, on Windows, supports
+    /// `UDP_SEND_MSG_SIZE`, or on macOS, can batch sends with `sendmsg_x`.
     pub(crate) has_gso: bool,
 
     /// Indicates if the socket has `SO_RXQ_OVFL` set.
@@ -346,8 +384,9 @@ pub struct SocketCapabilities {
     )]
     pub(crate) has_rxtime: bool,
 
-    /// Indicates if the socket has `UDP_GRO` enabled.
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    /// Indicates if the socket has `UDP_GRO` enabled, on Windows,
+    /// `UDP_RECV_MAX_COALESCED_SIZE` set, or on macOS, can batch receives with
+    /// `recvmsg_x`.
     pub(crate) has_gro: bool,
 
     /// Indicates if the socket has `IP_PKTINFO` set.
@@ -407,5 +446,50 @@ impl SocketCapabilities {
             let _ = b.ipv6_recvorigdstaddr();
         }
         b.finish()
+    }
+
+    /// Detects the supported capabilities and returns indicators of which
+    /// ones are available.
+    ///
+    /// On macOS, a connected socket can batch sends with `sendmsg_x` and
+    /// receives with `recvmsg_x`. The socket is left unchanged.
+    #[cfg(apple_fast)]
+    pub fn apply_all_and_get_compatibility<S>(socket: &S) -> Self
+    where
+        S: AsFd,
+    {
+        let connected = macos::is_connected(socket.as_fd());
+
+        Self {
+            has_gso: connected,
+            has_gro: connected,
+            ..Default::default()
+        }
+    }
+
+    /// Tries to enable all supported sockopts and returns indicators
+    /// of which settings were successfully applied.
+    ///
+    /// On Windows, this checks for UDP segmentation offload (USO) via
+    /// [`UDP_SEND_MSG_SIZE`](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options),
+    /// whose segment size is passed with each send, and enables UDP receive
+    /// offload (URO) by setting `UDP_RECV_MAX_COALESCED_SIZE`. Only
+    /// tokio-quiche's packet router splits the coalesced receives, so a socket
+    /// with URO must not be read any other way.
+    #[cfg(windows)]
+    pub fn apply_all_and_get_compatibility<S>(socket: &S) -> Self
+    where
+        S: AsSocket,
+    {
+        let socket = socket.as_socket().as_raw_socket() as SOCKET;
+        let uso = get_udp_option(socket, UDP_SEND_MSG_SIZE);
+
+        let uro = set_max_coalesced_size(socket, MAX_COALESCED_SIZE);
+
+        Self {
+            has_gso: uso.is_ok(),
+            has_gro: uro.is_ok(),
+            ..Default::default()
+        }
     }
 }

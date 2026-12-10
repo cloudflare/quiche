@@ -29,6 +29,10 @@
 mod capabilities;
 mod connected;
 mod listener;
+#[cfg(apple_fast)]
+pub(crate) mod macos;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub use self::capabilities::SocketCapabilities;
 #[cfg(target_os = "linux")]
