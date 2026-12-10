@@ -139,15 +139,6 @@ impl Pacer {
             return;
         }
 
-        // If in recovery, the connection is not coming out of quiescence.
-        if bytes_in_flight == 0 && !self.sender.is_in_recovery() {
-            // When leaving quiescence, replenish burst tokens up to one bulk
-            // write without exceeding the current CWND in packets.
-            self.burst_tokens = self
-                .initial_burst_size
-                .min(self.sender.get_congestion_window_in_packets());
-        }
-
         if self.burst_tokens > 0 {
             self.burst_tokens -= 1;
             self.ideal_next_packet_send_time = ReleaseTime::Immediate;
@@ -216,9 +207,16 @@ impl Pacer {
             return;
         }
 
-        if !lost_packets.is_empty() {
+        if lost_packets.iter().any(|lost| lost.bytes_lost > 0) {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
+        } else if prior_in_flight > 0 && bytes_in_flight == 0 {
+            // When entering quiescence, replenish burst tokens up to one bulk
+            // write without exceeding the current CWND in packets.
+            self.burst_tokens = self
+                .initial_burst_size
+                .min(self.sender.get_congestion_window_in_packets());
+            self.ideal_next_packet_send_time = ReleaseTime::Immediate;
         }
 
         if let Some(max_pacing_rate) = self.max_pacing_rate {
@@ -293,5 +291,98 @@ impl Pacer {
     #[cfg(any(test, feature = "qlog"))]
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         !self.pacing_limited && self.sender.is_cwnd_limited(bytes_in_flight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn burst_tokens_refill_when_flight_drains_without_loss() {
+        const PACKET_SIZE: usize = 1200;
+
+        let now = Instant::now();
+        let initial_rtt = Duration::from_millis(100);
+        let rtt_stats = RttStats::new(initial_rtt, Duration::from_millis(25));
+        let sender = BBRv2::new(20, 10000, PACKET_SIZE, initial_rtt, None);
+        let mut pacer = Pacer::new(true, sender, None);
+
+        let burst = INITIAL_UNPACED_BURST as u64;
+        for pkt_num in 0..burst {
+            pacer.on_packet_sent(
+                now,
+                pkt_num as usize * PACKET_SIZE,
+                pkt_num,
+                PACKET_SIZE,
+                true,
+                &rtt_stats,
+            );
+        }
+        assert_eq!(pacer.burst_tokens, 0);
+
+        let lost: Vec<Lost> = (0..burst)
+            .map(|packet_number| Lost {
+                packet_number,
+                bytes_lost: PACKET_SIZE,
+            })
+            .collect();
+        pacer.on_congestion_event(
+            false,
+            INITIAL_UNPACED_BURST * PACKET_SIZE,
+            0,
+            now,
+            &[],
+            &lost,
+            burst,
+            &rtt_stats,
+            &mut RecoveryStats::default(),
+        );
+
+        pacer.on_congestion_event(
+            false,
+            0,
+            0,
+            now,
+            &[],
+            &[],
+            burst,
+            &rtt_stats,
+            &mut RecoveryStats::default(),
+        );
+        assert_eq!(pacer.burst_tokens, 0);
+
+        pacer.on_packet_sent(now, 0, burst, PACKET_SIZE, true, &rtt_stats);
+        assert_eq!(pacer.burst_tokens, 0);
+
+        pacer.on_congestion_event(
+            true,
+            PACKET_SIZE,
+            0,
+            now + initial_rtt,
+            &[Acked {
+                pkt_num: burst,
+                time_sent: now,
+            }],
+            &[Lost {
+                packet_number: burst + 1,
+                bytes_lost: 0,
+            }],
+            burst + 2,
+            &rtt_stats,
+            &mut RecoveryStats::default(),
+        );
+        assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST);
+
+        pacer.on_packet_sent(
+            now + initial_rtt,
+            0,
+            burst + 2,
+            PACKET_SIZE,
+            true,
+            &rtt_stats,
+        );
+        assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST - 1);
     }
 }
