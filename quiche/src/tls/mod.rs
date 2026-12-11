@@ -129,7 +129,18 @@ pub static QUICHE_EX_DATA_INDEX: LazyLock<c_int> = LazyLock::new(|| unsafe {
     SSL_get_ex_new_index(0, ptr::null(), ptr::null(), ptr::null(), ptr::null())
 });
 
-pub struct Context(NonNull<SSL_CTX>);
+pub struct Context {
+    ptr: NonNull<SSL_CTX>,
+
+    /// Whether the system CA certificates still need to be loaded into the
+    /// context's certificate store.
+    ///
+    /// Loading them is expensive (the whole system CA bundle is parsed and
+    /// kept in memory), and is only needed once a handshake is created from
+    /// this context, so it's deferred until then. See
+    /// [`Context::ensure_ca_certs_loaded()`].
+    ca_certs_pending: bool,
+}
 
 impl Context {
     // Note: some vendor-specific methods are implemented in the boringssl
@@ -139,11 +150,12 @@ impl Context {
             let ctx_raw =
                 NonNull::new(SSL_CTX_new(TLS_method())).ok_or(Error::TlsFail)?;
 
-            let mut ctx = Context(ctx_raw);
+            let mut ctx = Context {
+                ptr: ctx_raw,
+                ca_certs_pending: true,
+            };
 
             ctx.set_session_callback();
-
-            ctx.load_ca_certs()?;
 
             Ok(ctx)
         }
@@ -158,10 +170,38 @@ impl Context {
         let ctx_raw = NonNull::new(ssl_ctx_builder.build().into_ptr() as _)
             .ok_or(Error::TlsFail)?;
 
-        let mut ctx = Context(ctx_raw);
+        // The caller is in charge of configuring the certificate store of
+        // its own context, so don't add the system CA certificates to it.
+        let mut ctx = Context {
+            ptr: ctx_raw,
+            ca_certs_pending: false,
+        };
         ctx.set_session_callback();
 
         Ok(ctx)
+    }
+
+    /// Loads the system CA certificates into the context, unless that was
+    /// already done (or isn't wanted, for contexts created from a
+    /// user-provided `SslContextBuilder`).
+    ///
+    /// This is deferred from [`Context::new()`] because it's costly: on
+    /// systems with a CA bundle file (e.g. `/etc/ssl/cert.pem`) every call
+    /// parses the whole bundle, and the result is kept alive as long as the
+    /// context. Applications that bring their own TLS handshake (e.g. through
+    /// `quiche_conn_new_with_tls()`) never need it.
+    pub fn ensure_ca_certs_loaded(&mut self) -> Result<()> {
+        if self.ca_certs_pending {
+            self.load_ca_certs()?;
+            self.ca_certs_pending = false;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn ca_certs_pending(&self) -> bool {
+        self.ca_certs_pending
     }
 
     pub fn new_handshake(&mut self) -> Result<Handshake> {
@@ -349,7 +389,7 @@ impl Context {
     }
 
     fn as_mut_ptr(&mut self) -> *mut SSL_CTX {
-        self.0.as_ptr()
+        self.ptr.as_ptr()
     }
 }
 

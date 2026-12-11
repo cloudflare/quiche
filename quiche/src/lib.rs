@@ -2040,6 +2040,12 @@ impl<F: BufFactory> Connection<F> {
         client_dcid: Option<&ConnectionId>, local: SocketAddr, peer: SocketAddr,
         config: &mut Config, is_server: bool,
     ) -> Result<Connection<F>> {
+        // Only needed when quiche creates the TLS handshake from the config's
+        // own context. Not done in `Config::new()` so that applications
+        // providing their own `SSL` (`Connection::with_tls()`) don't pay for
+        // it.
+        config.tls_ctx.ensure_ca_certs_loaded()?;
+
         let tls = config.tls_ctx.new_handshake()?;
         Connection::with_tls(
             scid,
