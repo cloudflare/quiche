@@ -264,6 +264,8 @@ impl From<EventType> for EventImportance {
 
             EventType::Http3EventType(Http3EventType::ParametersSet) =>
                 EventImportance::Base,
+            EventType::Http3EventType(Http3EventType::ParametersRestored) =>
+                EventImportance::Base,
             EventType::Http3EventType(Http3EventType::StreamTypeSet) =>
                 EventImportance::Base,
             EventType::Http3EventType(Http3EventType::PriorityUpdated) =>
@@ -696,3 +698,27 @@ pub struct TupleEndpointInfo {
 
 pub mod http3;
 pub mod quic;
+
+#[cfg(test)]
+mod tests {
+
+    use super::http3;
+    use super::EventData;
+    use super::EventImportance;
+    use super::EventType;
+
+    #[test]
+    fn http3_parameters_restored() {
+        let ev = EventData::Http3ParametersRestored(http3::ParametersRestored {
+            max_field_section_size: None,
+            max_table_capacity: None,
+            blocked_streams_count: None,
+            extended_connect: None,
+            h3_datagram: None,
+        });
+        assert!(matches!(
+            EventImportance::from(EventType::from(&ev)),
+            EventImportance::Base
+        ));
+    }
+}
