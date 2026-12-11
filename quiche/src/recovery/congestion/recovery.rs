@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use std::collections::VecDeque;
 
+use super::CongestionEventCause;
 use super::RecoveryConfig;
 use super::Sent;
 
@@ -196,6 +197,7 @@ impl RecoveryEpoch {
                         delivered_time: unacked.delivered_time,
                         first_sent_time: unacked.first_sent_time,
                         is_app_limited: unacked.is_app_limited,
+                        ecn: unacked.ecn,
                     });
 
                     trace!("{} packet newly acked {}", trace_id, unacked.pkt_num);
@@ -420,6 +422,12 @@ pub struct LegacyRecovery {
 
     /// A resusable list of acks.
     newly_acked: Vec<Acked>,
+
+    /// Number of ECT(0) packets newly acked by the last ACK frame.
+    newly_acked_ect0: u64,
+
+    /// Send time of the largest packet newly acked by the last ACK frame.
+    newly_acked_largest_time_sent: Option<Instant>,
 }
 
 impl LegacyRecovery {
@@ -459,6 +467,10 @@ impl LegacyRecovery {
             congestion: Congestion::from_config(recovery_config),
 
             newly_acked: Vec::new(),
+
+            newly_acked_ect0: 0,
+
+            newly_acked_largest_time_sent: None,
         }
     }
 
@@ -581,7 +593,8 @@ impl LegacyRecovery {
                 &mut self.congestion,
                 self.bytes_in_flight.get(),
                 loss.lost_bytes,
-                &pkt,
+                pkt.time_sent,
+                CongestionEventCause::Loss,
                 now,
             );
 
@@ -724,10 +737,22 @@ impl RecoveryOps for LegacyRecovery {
             self.time_thresh = PACKET_REORDER_TIME_THRESHOLD;
         }
 
-        // Undo congestion window update.
-        if has_in_flight_spurious_loss {
+        // Undo congestion window update, but never a cut caused by CE.
+        if has_in_flight_spurious_loss &&
+            self.congestion.last_congestion_event_cause() !=
+                Some(CongestionEventCause::Ecn)
+        {
             (self.congestion.cc_ops.rollback)(&mut self.congestion);
         }
+
+        self.newly_acked_ect0 = self
+            .newly_acked
+            .iter()
+            .filter(|a| a.ecn == crate::EcnCodepoint::Ect0)
+            .count() as u64;
+
+        self.newly_acked_largest_time_sent =
+            self.newly_acked.last().map(|a| a.time_sent);
 
         if self.newly_acked.is_empty() {
             return Ok(OnAckReceivedOutcome::default());
@@ -783,6 +808,29 @@ impl RecoveryOps for LegacyRecovery {
             acked_bytes,
             spurious_losses,
         })
+    }
+
+    fn newly_acked_ect0(&self) -> u64 {
+        self.newly_acked_ect0
+    }
+
+    fn on_ecn_ce_event(&mut self, now: Instant) {
+        let Some(time_sent) = self.newly_acked_largest_time_sent else {
+            return;
+        };
+
+        if !self.congestion.in_congestion_recovery(time_sent) {
+            (self.congestion.cc_ops.checkpoint)(&mut self.congestion);
+        }
+
+        (self.congestion.cc_ops.congestion_event)(
+            &mut self.congestion,
+            self.bytes_in_flight.get(),
+            0,
+            time_sent,
+            CongestionEventCause::Ecn,
+            now,
+        );
     }
 
     fn on_loss_detection_timeout(
@@ -1178,6 +1226,9 @@ pub struct Acked {
     pub first_sent_time: Instant,
 
     pub is_app_limited: bool,
+
+    /// The ECN codepoint the packet was sent with.
+    pub ecn: crate::EcnCodepoint,
 }
 
 #[cfg(test)]

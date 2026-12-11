@@ -36,6 +36,16 @@ use crate::recovery::CongestionControlAlgorithm;
 use crate::StartupExit;
 use crate::StartupExitReason;
 
+/// What caused a congestion event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CongestionEventCause {
+    /// A packet was lost.
+    Loss,
+
+    /// The peer reported a new CE mark, and the ECN counts were valid.
+    Ecn,
+}
+
 pub struct SsThresh {
     // Current slow start threshold.  Defaults to usize::MAX which
     // indicates we're still in the initial slow start phase.
@@ -182,6 +192,13 @@ impl Congestion {
         }
     }
 
+    /// What caused the current congestion event, if any. Only set by CUBIC.
+    pub(crate) fn last_congestion_event_cause(
+        &self,
+    ) -> Option<CongestionEventCause> {
+        self.cubic_state.last_event_cause
+    }
+
     /// The most recent data delivery rate estimate.
     pub(crate) fn delivery_rate(&self) -> Bandwidth {
         self.delivery_rate.sample_delivery_rate()
@@ -276,7 +293,8 @@ pub(crate) struct CongestionControlOps {
         r: &mut Congestion,
         bytes_in_flight: usize,
         lost_bytes: usize,
-        largest_lost_packet: &Sent,
+        time_sent: Instant,
+        cause: CongestionEventCause,
         now: Instant,
     ),
 
@@ -303,7 +321,7 @@ static CONGESTION_WINDOW_UNCHECKED: CongestionControlOps = CongestionControlOps 
     on_packets_acked: |congestion, _, _, _, _| {
         reset_unchecked_congestion_window(congestion)
     },
-    congestion_event: |congestion, _, _, _, _| {
+    congestion_event: |congestion, _, _, _, _, _| {
         reset_unchecked_congestion_window(congestion)
     },
     checkpoint: reset_unchecked_congestion_window,
@@ -390,7 +408,12 @@ mod tests {
                 let now = Instant::now();
                 let packet = test_utils::helper_packet_sent(0, now, 1_200);
                 (congestion.cc_ops.congestion_event)(
-                    congestion, 1_200, 1_200, &packet, now,
+                    congestion,
+                    1_200,
+                    1_200,
+                    packet.time_sent,
+                    CongestionEventCause::Loss,
+                    now,
                 );
             },
             |congestion| (congestion.cc_ops.checkpoint)(congestion),

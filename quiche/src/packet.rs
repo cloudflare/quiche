@@ -32,11 +32,13 @@ use std::ops::RangeInclusive;
 
 use std::time::Instant;
 
+use crate::EcnCodepoint;
 use crate::Error;
 use crate::Result;
 use crate::DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS;
 
 use crate::crypto;
+use crate::frame;
 use crate::rand;
 use crate::ranges;
 use crate::recovery;
@@ -882,6 +884,10 @@ pub struct PktNumSpace {
 
     /// Track if a received packet is ack eliciting.
     pub ack_elicited: bool,
+
+    /// ECN marks counted on received packets, sent back in ACK frames.
+    /// `None` until a packet arrives with known ECN bits (RFC 9000 13.4.1).
+    pub ecn_counts: Option<frame::EcnCounts>,
 }
 
 impl PktNumSpace {
@@ -894,6 +900,7 @@ impl PktNumSpace {
             recv_pkt_need_ack: ranges::RangeSet::new(crate::MAX_ACK_RANGES),
             recv_pkt_num: PktNumWindow::default(),
             ack_elicited: false,
+            ecn_counts: None,
         }
     }
 
@@ -909,6 +916,23 @@ impl PktNumSpace {
         // Track the largest packet number sent
         self.largest_tx_pkt_num =
             self.largest_tx_pkt_num.max(Some(sent_pkt.pkt_num));
+    }
+
+    /// Counts the ECN mark of a newly received packet. `None` means the ECN
+    /// bits are not known, so nothing is counted.
+    pub fn record_ecn(&mut self, ecn: Option<EcnCodepoint>) {
+        let Some(ecn) = ecn else {
+            return;
+        };
+
+        let counts = self.ecn_counts.get_or_insert_with(Default::default);
+
+        match ecn {
+            EcnCodepoint::NotEct => (),
+            EcnCodepoint::Ect0 => counts.ect0_count += 1,
+            EcnCodepoint::Ect1 => counts.ect1_count += 1,
+            EcnCodepoint::Ce => counts.ecn_ce_count += 1,
+        }
     }
 }
 

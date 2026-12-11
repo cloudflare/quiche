@@ -516,6 +516,21 @@ const LEGACY_APP_LIMITED_BYTE_THRESHOLD: usize = 12;
 // The send capacity factor.
 const TX_CAP_FACTOR: f64 = 1.0;
 
+/// The ECN bits of the IP header (RFC 3168), with the same values as the
+/// two ECN bits on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EcnCodepoint {
+    /// Not ECN-Capable Transport.
+    NotEct = 0,
+    /// ECN-Capable Transport, codepoint 1.
+    Ect1   = 1,
+    /// ECN-Capable Transport, codepoint 0.
+    Ect0   = 2,
+    /// Congestion Experienced.
+    Ce     = 3,
+}
+
 /// Ancillary information about incoming packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecvInfo {
@@ -602,6 +617,9 @@ pub struct Config {
     /// Send rate limit in Mbps
     max_pacing_rate: Option<u64>,
 
+    /// Whether to mark sent packets with ECT(0).
+    enable_ecn: bool,
+
     tx_cap_factor: f64,
 
     dgram_recv_max_queue_len: usize,
@@ -682,6 +700,8 @@ impl Config {
             hystart: true,
             pacing: true,
             max_pacing_rate: None,
+
+            enable_ecn: false,
 
             tx_cap_factor: TX_CAP_FACTOR,
 
@@ -1242,6 +1262,19 @@ impl Config {
         self.max_pacing_rate = Some(v);
     }
 
+    /// Configures whether to mark sent packets with ECN (RFC 9000 13.4).
+    ///
+    /// The path is tested first, and marking stops if the path does not
+    /// carry the marks. Only used with CUBIC and Reno, and only while the
+    /// connection has one path. Use
+    /// [`send_with_ecn()`](Connection::send_with_ecn) to get the mark to set
+    /// on each datagram.
+    ///
+    /// The default value is `false`.
+    pub fn enable_ecn(&mut self, v: bool) {
+        self.enable_ecn = v;
+    }
+
     /// Configures whether to enable receiving DATAGRAM frames.
     ///
     /// When enabled, the `max_datagram_frame_size` transport parameter is set
@@ -1541,7 +1574,7 @@ where
     draining_timer: Option<Instant>,
 
     /// List of raw packets that were received before they could be decrypted.
-    undecryptable_pkts: VecDeque<(Vec<u8>, RecvInfo)>,
+    undecryptable_pkts: VecDeque<(Vec<u8>, RecvInfo, Option<EcnCodepoint>)>,
 
     /// The negotiated ALPN protocol.
     alpn: Vec<u8>,
@@ -1667,6 +1700,9 @@ where
     /// The number of tracked sent packets after which the connection is
     /// closed.
     max_outstanding_sent_packets: Option<NonZeroUsize>,
+
+    /// ECN sender state (`None` when ECN is off).
+    ecn_sender: Option<ecn::EcnSender>,
 }
 
 /// Creates a new server-side connection.
@@ -2294,6 +2330,14 @@ impl<F: BufFactory> Connection<F> {
             max_amplification_factor: config.max_amplification_factor,
 
             max_outstanding_sent_packets: config.max_outstanding_sent_packets,
+
+            ecn_sender: (config.enable_ecn &&
+                matches!(
+                    config.cc_algorithm,
+                    CongestionControlAlgorithm::CUBIC |
+                        CongestionControlAlgorithm::Reno
+                ))
+            .then(ecn::EcnSender::new),
         };
         if let Some(retry_cids) = retry_cids {
             conn.local_transport_params
@@ -2918,6 +2962,17 @@ impl<F: BufFactory> Connection<F> {
     /// # Ok::<(), quiche::Error>(())
     /// ```
     pub fn recv(&mut self, buf: &mut [u8], info: RecvInfo) -> Result<usize> {
+        self.recv_with_ecn(buf, info, None)
+    }
+
+    /// Same as [`recv()`](Self::recv), but with the ECN bits of the received
+    /// datagram.
+    ///
+    /// The ECN marks are counted and sent back to the peer in ACK frames.
+    /// Pass `None` when the ECN bits could not be read.
+    pub fn recv_with_ecn(
+        &mut self, buf: &mut [u8], info: RecvInfo, ecn: Option<EcnCodepoint>,
+    ) -> Result<usize> {
         let len = buf.len();
 
         if len == 0 {
@@ -2964,6 +3019,7 @@ impl<F: BufFactory> Connection<F> {
                 &mut buf[len - left..len],
                 &info,
                 recv_pid,
+                ecn,
             ) {
                 Ok(v) => v,
 
@@ -3006,9 +3062,10 @@ impl<F: BufFactory> Connection<F> {
             .crypto_0rtt_open
             .is_some()
         {
-            while let Some((mut pkt, info)) = self.undecryptable_pkts.pop_front()
+            while let Some((mut pkt, info, ecn)) =
+                self.undecryptable_pkts.pop_front()
             {
-                if let Err(e) = self.recv(&mut pkt, info) {
+                if let Err(e) = self.recv_with_ecn(&mut pkt, info, ecn) {
                     self.undecryptable_pkts.clear();
 
                     return Err(e);
@@ -3059,6 +3116,7 @@ impl<F: BufFactory> Connection<F> {
     /// [`Done`]: enum.Error.html#variant.Done
     fn recv_single(
         &mut self, buf: &mut [u8], info: &RecvInfo, recv_pid: Option<usize>,
+        ecn: Option<EcnCodepoint>,
     ) -> Result<usize> {
         let now = Instant::now();
 
@@ -3330,7 +3388,7 @@ impl<F: BufFactory> Connection<F> {
                     let pkt_len = b.off() + payload_len;
                     let pkt = (b.buf()[..pkt_len]).to_vec();
 
-                    self.undecryptable_pkts.push_back((pkt, *info));
+                    self.undecryptable_pkts.push_back((pkt, *info, ecn));
                     return Ok(pkt_len);
                 }
 
@@ -3809,6 +3867,7 @@ impl<F: BufFactory> Connection<F> {
         }
 
         self.pkt_num_spaces[epoch].recv_pkt_num.insert(pn);
+        self.pkt_num_spaces[epoch].record_ecn(ecn);
 
         self.pkt_num_spaces[epoch].recv_pkt_need_ack.push_item(pn);
 
@@ -3929,6 +3988,14 @@ impl<F: BufFactory> Connection<F> {
         self.send_on_path(out, None, None)
     }
 
+    /// Same as [`send()`](Self::send), and also returns the ECN bits to set
+    /// on the datagram (see [`Config::enable_ecn()`]).
+    pub fn send_with_ecn(
+        &mut self, out: &mut [u8],
+    ) -> Result<(usize, SendInfo, EcnCodepoint)> {
+        self.send_on_path_with_ecn(out, None, None)
+    }
+
     /// Writes a single QUIC packet to be sent to the peer from the specified
     /// local address `from` to the destination address `to`.
     ///
@@ -4016,6 +4083,16 @@ impl<F: BufFactory> Connection<F> {
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>,
     ) -> Result<(usize, SendInfo)> {
+        let (written, info, _ecn) = self.send_on_path_with_ecn(out, from, to)?;
+        Ok((written, info))
+    }
+
+    /// Same as [`send_on_path()`](Self::send_on_path), and also returns the
+    /// ECN bits to set on the datagram (see [`Config::enable_ecn()`]).
+    pub fn send_on_path_with_ecn(
+        &mut self, out: &mut [u8], from: Option<SocketAddr>,
+        to: Option<SocketAddr>,
+    ) -> Result<(usize, SendInfo, EcnCodepoint)> {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -4086,6 +4163,17 @@ impl<F: BufFactory> Connection<F> {
             left = cmp::min(left, send_path.max_send_bytes);
         }
 
+        // ECN is only used while the connection has one path. Once a second
+        // path shows up, it stays off.
+        // TODO: keep the ECN state per path instead.
+        if self.paths.len() > 1 {
+            self.ecn_sender = None;
+        }
+
+        // One codepoint for the whole datagram, hence all coalesced packets
+        // get the same mark.
+        let ecn = self.ecn_codepoint();
+
         // Generate coalesced packets.
         while left > 0 {
             let (ty, written) = match self.send_single(
@@ -4135,6 +4223,11 @@ impl<F: BufFactory> Connection<F> {
             return Err(Error::Done);
         }
 
+        // A datagram is being sent; count it as marked.
+        if let Some(sender) = self.ecn_sender.as_mut() {
+            sender.commit_sent();
+        }
+
         if has_initial && left > 0 && done < MIN_CLIENT_INITIAL_LEN {
             let pad_len = cmp::min(left, MIN_CLIENT_INITIAL_LEN - done);
 
@@ -4154,7 +4247,14 @@ impl<F: BufFactory> Connection<F> {
             at: send_path.recovery.get_packet_send_time(now),
         };
 
-        Ok((done, info))
+        Ok((done, info, ecn))
+    }
+
+    /// The ECN codepoint to put on the next datagram.
+    fn ecn_codepoint(&self) -> EcnCodepoint {
+        self.ecn_sender
+            .as_ref()
+            .map_or(EcnCodepoint::NotEct, |s| s.current_codepoint())
     }
 
     fn send_single(
@@ -4223,6 +4323,7 @@ impl<F: BufFactory> Connection<F> {
         now: Instant, pkt_type: Type, bypass_cwnd: bool,
     ) -> Result<(Type, usize)> {
         let is_closing = self.local_error.is_some();
+        let ecn = self.ecn_codepoint();
 
         let out_len = out.len();
 
@@ -4677,7 +4778,7 @@ impl<F: BufFactory> Connection<F> {
             let frame = frame::Frame::ACK {
                 ack_delay,
                 ranges: pkt_space.recv_pkt_need_ack.clone(),
-                ecn_counts: None, // sending ECN is not supported at this time
+                ecn_counts: pkt_space.ecn_counts.clone(),
             };
 
             // When a PING frame needs to be sent, avoid sending the ACK if
@@ -5617,6 +5718,7 @@ impl<F: BufFactory> Connection<F> {
             lost: 0,
             has_data: sent_pkt_has_data,
             is_pmtud_probe,
+            ecn,
         };
 
         if in_flight && is_app_limited {
@@ -8553,7 +8655,10 @@ impl<F: BufFactory> Connection<F> {
             frame::Frame::Ping { .. } => (),
 
             frame::Frame::ACK {
-                ranges, ack_delay, ..
+                ranges,
+                ack_delay,
+                ecn_counts,
+                ..
             } => {
                 let ack_delay = ack_delay
                     .checked_mul(2_u64.pow(
@@ -8576,6 +8681,14 @@ impl<F: BufFactory> Connection<F> {
                     "ACK frames should always have at least one ack range",
                 );
 
+                // ECN is only used while the connection has one path.
+                if self.paths.len() > 1 {
+                    self.ecn_sender = None;
+                }
+
+                // An ACK without ECN counts is checked as all zero.
+                let ecn_counts = ecn_counts.unwrap_or_default();
+
                 for (_, p) in self.paths.iter_mut() {
                     if self.pkt_num_spaces[epoch]
                         .largest_tx_pkt_num
@@ -8592,6 +8705,9 @@ impl<F: BufFactory> Connection<F> {
                         p.recovery.delivery_rate_update_app_limited(true);
                     }
 
+                    let largest_acked_before =
+                        p.recovery.get_largest_acked_on_epoch(epoch);
+
                     let OnAckReceivedOutcome {
                         lost_packets,
                         lost_bytes,
@@ -8607,9 +8723,25 @@ impl<F: BufFactory> Connection<F> {
                         &self.trace_id,
                     )?;
 
-                    let skip_pn = self.pkt_num_manager.skip_pn();
                     let largest_acked =
                         p.recovery.get_largest_acked_on_epoch(epoch);
+
+                    // Only check ECN counts when the ACK raises the largest
+                    // acked packet number, so a reordered ACK can't fail
+                    // validation (RFC 9000 Section 13.4.2.1).
+                    if let Some(ecn_sender) = self.ecn_sender.as_mut() {
+                        if largest_acked > largest_acked_before &&
+                            ecn_sender.validate(
+                                epoch,
+                                &ecn_counts,
+                                p.recovery.newly_acked_ect0(),
+                            )
+                        {
+                            p.recovery.on_ecn_ce_event(now);
+                        }
+                    }
+
+                    let skip_pn = self.pkt_num_manager.skip_pn();
 
                     // A higher ACK validates `skip_pn`.
                     if let Some((largest_acked, skip_pn)) =
@@ -9900,6 +10032,7 @@ mod buffers;
 mod cid;
 mod crypto;
 mod dgram;
+mod ecn;
 mod error;
 #[cfg(feature = "ffi")]
 mod ffi;

@@ -14973,3 +14973,193 @@ fn server_qlog() {
         panic!("expected Qlog event");
     }
 }
+
+/// Returns the ECN counts of the first ACK frame in a client packet.
+fn ack_ecn_counts(
+    pipe: &mut test_utils::Pipe, buf: &mut [u8],
+) -> Option<frame::EcnCounts> {
+    let frames = test_utils::decode_pkt(&mut pipe.client, buf).unwrap();
+
+    frames
+        .iter()
+        .find_map(|f| match f {
+            frame::Frame::ACK { ecn_counts, .. } => Some(ecn_counts.clone()),
+            _ => None,
+        })
+        .expect("no ACK frame")
+}
+
+#[rstest]
+fn ecn_ce_mark_is_counted_once(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let len =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+
+    // The same packet arrives twice, as a network duplicate would.
+    let mut copy = buf;
+    assert_eq!(
+        pipe.server_recv_with_ecn(&mut buf[..len], EcnCodepoint::Ce),
+        Ok(len)
+    );
+    assert_eq!(
+        pipe.server_recv_with_ecn(&mut copy[..len], EcnCodepoint::Ce),
+        Ok(len)
+    );
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+
+    let ce_once = frame::EcnCounts {
+        ect0_count: 0,
+        ect1_count: 0,
+        ecn_ce_count: 1,
+    };
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), Some(ce_once));
+}
+
+#[rstest]
+fn ecn_counts_not_sent_without_ecn_bits(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // Plain recv() does not know the ECN bits, so ACKs carry no counts.
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), None);
+}
+
+/// Creates a pipe where the client marks its packets with ECN.
+fn ecn_client_pipe(cc_algorithm_name: &str) -> test_utils::Pipe {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert!(pipe.client.ecn_sender.is_some());
+
+    // The handshake uses plain recv(), so the server sent no ECN counts and
+    // the check failed. Start again with a new ECN sender.
+    pipe.client.ecn_sender = Some(ecn::EcnSender::new());
+
+    pipe
+}
+
+/// Sends a client packet that arrives with `ecn`, and the server's ACK back.
+fn ecn_round_trip(pipe: &mut test_utils::Pipe, ecn: EcnCodepoint) {
+    let mut buf = [0; 65535];
+
+    let (len, _, sent_ecn) = pipe.client.send_with_ecn(&mut buf).unwrap();
+    assert_eq!(sent_ecn, EcnCodepoint::Ect0);
+
+    pipe.server_recv_with_ecn(&mut buf[..len], ecn).unwrap();
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    pipe.client_recv(&mut buf[..len]).unwrap();
+}
+
+#[rstest]
+fn ecn_sender_capable_when_marks_arrive(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut pipe = ecn_client_pipe(cc_algorithm_name);
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::Ect0);
+
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+}
+
+#[rstest]
+fn ecn_sender_stops_when_marks_are_cleared(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+    let mut pipe = ecn_client_pipe(cc_algorithm_name);
+
+    // The network clears the mark, so the server sees Not-ECT.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::NotEct);
+
+    assert!(pipe.client.ecn_sender.unwrap().is_failed());
+
+    assert_eq!(pipe.client.stream_send(8, b"world", true), Ok(5));
+    let (_, _, ecn) = pipe.client.send_with_ecn(&mut buf).unwrap();
+    assert_eq!(ecn, EcnCodepoint::NotEct);
+}
+
+#[rstest]
+fn ecn_ce_mark_reduces_cwnd(#[values("cubic", "reno")] cc_algorithm_name: &str) {
+    let mut pipe = ecn_client_pipe(cc_algorithm_name);
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    // The network marks the packet CE.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::Ce);
+
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+    assert!(pipe.client.paths.get_active().unwrap().recovery.cwnd() < cwnd);
+}
+
+#[test]
+fn ecn_reordered_ack_does_not_fail() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_server_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // See `ecn_client_pipe()`.
+    pipe.server.ecn_sender = Some(ecn::EcnSender::new());
+
+    // The server sends three marked packets.
+    let first = pipe.server.next_pkt_num;
+    for i in 0..3 {
+        assert_eq!(pipe.server.stream_send(1 + 4 * i, b"a", true), Ok(1));
+        pipe.server.send_with_ecn(&mut buf).unwrap();
+    }
+
+    let ack = |pkts: std::ops::Range<u64>, ect0_count| {
+        let mut ranges = ranges::RangeSet::default();
+        ranges.insert(pkts);
+
+        [frame::Frame::ACK {
+            ack_delay: 0,
+            ranges,
+            ecn_counts: Some(frame::EcnCounts {
+                ect0_count,
+                ect1_count: 0,
+                ecn_ce_count: 0,
+            }),
+        }]
+    };
+
+    // The newer ACK arrives first: the third packet, all 3 marks counted.
+    let frames = ack(first + 2..first + 3, 3);
+    pipe.send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+
+    // The older ACK arrives late with a lower count. It does not raise the
+    // largest acked packet, so it must not fail the check.
+    let frames = ack(first..first + 2, 2);
+    pipe.send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+}

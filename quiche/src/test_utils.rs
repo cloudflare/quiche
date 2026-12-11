@@ -386,6 +386,18 @@ impl<F: BufFactory> Pipe<F> {
         self.server.recv(buf, info)
     }
 
+    pub fn server_recv_with_ecn(
+        &mut self, buf: &mut [u8], ecn: EcnCodepoint,
+    ) -> Result<usize> {
+        let client_path = &self.client.paths.get_active().unwrap();
+        let info = RecvInfo {
+            to: client_path.peer_addr(),
+            from: client_path.local_addr(),
+        };
+
+        self.server.recv_with_ecn(buf, info, Some(ecn))
+    }
+
     pub fn send_pkt_to_server(
         &mut self, pkt_type: Type, frames: &[frame::Frame], buf: &mut [u8],
     ) -> Result<usize> {
@@ -651,6 +663,7 @@ pub fn helper_packet_sent(pkt_num: u64, now: Instant, size: usize) -> Sent {
         lost: 0,
         has_data: true,
         is_pmtud_probe: false,
+        ecn: EcnCodepoint::NotEct,
     }
 }
 
