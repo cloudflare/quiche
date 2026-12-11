@@ -146,6 +146,18 @@ const char *quiche_version(void);
 int quiche_enable_debug_logging(void (*cb)(const char *line, void *argp),
                                 void *argp);
 
+// Switches quiche to simulated time, driven by an external simulator such as
+// ns-3, and sets it to |time_us| microseconds since the simulated epoch. The
+// first call fixes the epoch.
+//
+// Simulated time applies to every connection in the process and can't be
+// turned off. Make the first call before creating any connection, then call
+// it again whenever the simulator's clock advances, before any quiche API
+// that depends on the current time (quiche_conn_recv(), quiche_conn_send(),
+// quiche_conn_on_timeout(), and so on). Time must not move backward, so a
+// value smaller than the current one is ignored.
+void quiche_set_simulated_time_us(uint64_t time_us);
+
 // Stores configuration shared between multiple connections.
 typedef struct quiche_config quiche_config;
 

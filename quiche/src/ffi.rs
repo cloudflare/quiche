@@ -124,6 +124,15 @@ impl log::Log for Logger {
     fn flush(&self) {}
 }
 
+/// Sets the simulated clock time in microseconds.
+///
+/// This allows external applications, such as network simulators,
+/// to control quiche's clock.
+#[no_mangle]
+pub extern "C" fn quiche_set_simulated_time_us(time_us: u64) {
+    clock::set_simulated_time_us(time_us);
+}
+
 #[no_mangle]
 pub extern "C" fn quiche_enable_debug_logging(
     cb: extern "C" fn(line: *const u8, argp: *mut c_void), argp: *mut c_void,
@@ -2216,6 +2225,14 @@ fn std_addr_to_c(addr: &SocketAddr, out: &mut sockaddr_storage) -> socklen_t {
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 fn std_time_to_c(time: &Instant, out: &mut timespec) {
+    // With simulated time, report timestamps in the simulator's timeline.
+    if let Some(since_epoch) = clock::since_simulated_epoch(*time) {
+        out.tv_sec = since_epoch.as_secs() as libc::time_t;
+        out.tv_nsec = since_epoch.subsec_nanos() as libc::c_long;
+        return;
+    }
+
+    // Original real-time conversion.
     const INSTANT_ZERO: Instant =
         unsafe { std::mem::transmute(std::time::UNIX_EPOCH) };
 

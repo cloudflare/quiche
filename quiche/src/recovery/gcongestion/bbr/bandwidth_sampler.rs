@@ -495,8 +495,8 @@ impl BandwidthSampler {
             total_bytes_lost: 0,
             total_bytes_neutered: 0,
             total_bytes_sent_at_last_acked_packet: 0,
-            last_acked_packet_sent_time: Instant::now(),
-            last_acked_packet_ack_time: Instant::now(),
+            last_acked_packet_sent_time: crate::clock::now(),
+            last_acked_packet_ack_time: crate::clock::now(),
             is_app_limited: true,
             connection_state_map: ConnectionStateMap::default(),
             max_ack_height_tracker: MaxAckHeightTracker::new(
@@ -905,7 +905,7 @@ mod bandwidth_sampler_tests {
                 sampler_app_limited_at_start: sampler.is_app_limited(),
                 sampler,
                 bytes_in_flight: 0,
-                clock: Instant::now(),
+                clock: crate::clock::now(),
                 max_bandwidth: Bandwidth::zero(),
                 est_bandwidth_upper_bound: Bandwidth::infinite(),
                 round_trip_count: 0,
@@ -1795,7 +1795,7 @@ mod max_ack_height_tracker_tests {
                 MaxAckHeightTracker::new(10, overestimate_avoidance);
             tracker.ack_aggregation_bandwidth_threshold = 1.8;
             tracker.start_new_aggregation_epoch_after_full_round = true;
-            let start = Instant::now();
+            let start = crate::clock::now();
             TestTracker {
                 tracker,
                 start,
