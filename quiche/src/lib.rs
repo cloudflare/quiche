@@ -4063,23 +4063,6 @@ impl<F: BufFactory> Connection<F> {
 
         let send_path = self.paths.get_mut(send_pid)?;
 
-        // Increase the maximum datagram size for a PMTUD probe.
-        if let Some(pmtud) = send_path.pmtud.as_mut() {
-            if pmtud.should_probe() {
-                let size = if self.handshake_confirmed || self.handshake_completed
-                {
-                    pmtud.get_probe_size()
-                } else {
-                    pmtud.get_current_mtu()
-                };
-
-                send_path.recovery.pmtud_update_max_datagram_size(size);
-
-                left =
-                    cmp::min(out.len(), send_path.recovery.max_datagram_size());
-            }
-        }
-
         // Limit data sent by the server based on the amount of data received
         // from the client before its address is validated.
         if !send_path.verified_peer_address && self.is_server {
@@ -4410,11 +4393,12 @@ impl<F: BufFactory> Connection<F> {
                                 pmtud.failed_probe(failed_probe);
                                 let new_pmtu = pmtud.get_current_mtu();
 
+                                p.recovery
+                                    .pmtud_update_max_datagram_size(new_pmtu);
+
                                 if let Some(event) = path::pmtu_event(
                                     local, peer, old_pmtu, new_pmtu,
                                 ) {
-                                    p.recovery
-                                        .pmtud_update_max_datagram_size(new_pmtu);
                                     path_events.push_back(event);
                                 }
                             }
@@ -5807,10 +5791,15 @@ impl<F: BufFactory> Connection<F> {
     /// Applications can, for example, use it in conjunction with segmentation
     /// offloading mechanisms as the maximum limit for outgoing aggregates of
     /// multiple packets.
+    ///
+    /// While path MTU discovery is probing, this is at least the probe size,
+    /// so that a [`send()`] buffer of this size can carry the probe.
+    ///
+    /// [`send()`]: struct.Connection.html#method.send
     #[inline]
     pub fn send_quantum(&self) -> usize {
         match self.paths.get_active() {
-            Ok(p) => p.recovery.send_quantum(),
+            Ok(p) => cmp::max(p.recovery.send_quantum(), self.pmtud_probe_size()),
             _ => 0,
         }
     }
@@ -6886,6 +6875,9 @@ impl<F: BufFactory> Connection<F> {
     /// (as configured with [`set_max_send_udp_payload_size()`]), as well as
     /// the transport parameter advertised by the remote peer.
     ///
+    /// While path MTU discovery is probing, this is at least the probe size,
+    /// so that a [`send()`] buffer of this size can carry the probe.
+    ///
     /// Note that this value can change during the lifetime of the connection,
     /// but should remain stable across consecutive calls to [`send()`].
     ///
@@ -6893,6 +6885,23 @@ impl<F: BufFactory> Connection<F> {
     ///     struct.Config.html#method.set_max_send_udp_payload_size
     /// [`send()`]: struct.Connection.html#method.send
     pub fn max_send_udp_payload_size(&self) -> usize {
+        cmp::max(self.max_datagram_size(), self.pmtud_probe_size())
+    }
+
+    /// Returns the size of the PMTUD probe on the active path while PMTUD is
+    /// probing, or 0 otherwise.
+    fn pmtud_probe_size(&self) -> usize {
+        self.paths
+            .get_active()
+            .ok()
+            .and_then(|p| p.pmtud.as_ref())
+            .filter(|pmtud| self.is_established() && pmtud.get_pmtu().is_none())
+            .map_or(0, |pmtud| pmtud.get_probe_size())
+    }
+
+    /// Returns the maximum size of egress UDP payloads, excluding PMTUD
+    /// probes.
+    fn max_datagram_size(&self) -> usize {
         let max_datagram_size = self
             .paths
             .get_active()
@@ -7184,7 +7193,7 @@ impl<F: BufFactory> Connection<F> {
             Some(peer_frame_len) => {
                 let dcid = self.destination_id();
                 // Start from the maximum packet size...
-                let mut max_len = self.max_send_udp_payload_size();
+                let mut max_len = self.max_datagram_size();
                 // ...subtract the Short packet header overhead...
                 // (1 byte of pkt_len + len of dcid)
                 max_len = max_len.saturating_sub(1 + dcid.len());
@@ -8215,7 +8224,7 @@ impl<F: BufFactory> Connection<F> {
                     .pmtud
                     .as_mut()
                     .expect("PMTUD existence verified above")
-                    .get_probe_size()
+                    .get_current_mtu()
                     .min(max_udp_payload_size),
             );
         } else {
