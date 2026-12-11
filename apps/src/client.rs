@@ -229,22 +229,32 @@ pub fn connect(
         scid,
     );
 
-    let (write, send_info) = conn.send(&mut out).expect("initial send failed");
+    // Send the whole initial flight before waiting for the server, as the
+    // ClientHello might not fit in a single packet.
+    loop {
+        let (write, send_info) = match conn.send(&mut out) {
+            Ok(v) => v,
 
-    while let Err(e) = socket.send_to(&out[..write], send_info.to) {
-        if e.kind() == std::io::ErrorKind::WouldBlock {
-            trace!(
-                "{} -> {}: send() would block",
-                socket.local_addr().unwrap(),
-                send_info.to
-            );
-            continue;
+            Err(quiche::Error::Done) => break,
+
+            Err(e) => panic!("initial send failed: {e:?}"),
+        };
+
+        while let Err(e) = socket.send_to(&out[..write], send_info.to) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                trace!(
+                    "{} -> {}: send() would block",
+                    socket.local_addr().unwrap(),
+                    send_info.to
+                );
+                continue;
+            }
+
+            return Err(ClientError::Other(format!("send() failed: {e:?}")));
         }
 
-        return Err(ClientError::Other(format!("send() failed: {e:?}")));
+        trace!("written {write}");
     }
-
-    trace!("written {write}");
 
     let app_data_start = std::time::Instant::now();
 
