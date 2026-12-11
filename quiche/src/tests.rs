@@ -11936,6 +11936,78 @@ fn failed_path_validation(
 }
 
 #[rstest]
+fn lost_probe_on_verified_path_with_drained_amplification_budget(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_local(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+    // The client migrates and the server verifies the new address.
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.migrate(client_addr_2, server_addr), Ok(1));
+    assert_eq!(pipe.client.stream_send(0, b"request", true), Ok(7));
+    assert_eq!(pipe.advance(), Ok(()));
+    while pipe.server.path_event_next().is_some() {}
+
+    let pid = pipe
+        .server
+        .paths
+        .path_id_from_addrs(&(server_addr, client_addr_2))
+        .unwrap();
+    assert!(pipe.server.paths.get(pid).unwrap().verified_peer_address);
+    assert!(pipe.server.paths.get(pid).unwrap().active());
+
+    // The server sends far more than 3x what it received on the path. Its
+    // address is verified, so this is allowed, but the amplification budget
+    // keeps being debited and drains.
+    let data = [0; 5_000];
+    for _ in 0..20 {
+        if pipe.server.paths.get(pid).unwrap().max_send_bytes < MIN_PROBING_SIZE {
+            break;
+        }
+        assert!(pipe.server.stream_send(0, &data, false).is_ok());
+        assert_eq!(pipe.advance(), Ok(()));
+    }
+    assert!(
+        pipe.server.paths.get(pid).unwrap().max_send_bytes < MIN_PROBING_SIZE
+    );
+
+    // A PATH_CHALLENGE on the verified, active path is lost.
+    assert!(pipe.server.probe_path(server_addr, client_addr_2).is_ok());
+    test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    let probe_instant = pipe
+        .server
+        .paths
+        .get(pid)
+        .unwrap()
+        .recovery
+        .loss_detection_timer()
+        .unwrap();
+    let timer = probe_instant.duration_since(Instant::now());
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.server.on_timeout();
+
+    // A single lost probe on a verified path must not fail it: the
+    // amplification budget only matters while the address is unverified.
+    assert_eq!(pipe.server.path_event_next(), None);
+    assert!(pipe.server.paths.get(pid).unwrap().active());
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr_2),
+        Ok(true)
+    );
+}
+
+#[rstest]
 fn client_discard_unknown_address(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
