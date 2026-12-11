@@ -17,6 +17,9 @@
 //!
 //! [RFC 8899]: https://datatracker.ietf.org/doc/html/rfc8899
 
+use std::time::Duration;
+use std::time::Instant;
+
 /// Maximum number of probe attempts before treating a size as failed.
 /// https://datatracker.ietf.org/doc/html/rfc8899#section-5.1.2
 pub(crate) const MAX_PROBES_DEFAULT: u8 = 3;
@@ -54,13 +57,26 @@ pub struct Pmtud {
     /// The maximum number of failed probe attempts before treating a size as
     /// failed.
     max_probes: u8,
+
+    /// How long to stay on the discovered PMTU before re-entering the Search
+    /// Phase. [`None`] disables periodic re-probing.
+    raise_interval: Option<Duration>,
+
+    /// When set, the instant at which the Search Phase should be re-entered.
+    /// Armed once a PMTU is found; cleared while searching.
+    raise_deadline: Option<Instant>,
 }
 
 impl Pmtud {
     /// Creates new PMTUD instance.
     ///
     /// If `max_probes` is 0, uses the default value of [`MAX_PROBES_DEFAULT`].
-    pub fn new(maximum_supported_mtu: usize, max_probes: u8) -> Self {
+    /// `raise_interval` of [`None`] disables periodic re-probing once a PMTU is
+    /// found.
+    pub fn new(
+        maximum_supported_mtu: usize, max_probes: u8,
+        raise_interval: Option<Duration>,
+    ) -> Self {
         let max_probes = if max_probes == 0 {
             warn!(
                 "max_probes is 0, using default value {}",
@@ -75,6 +91,7 @@ impl Pmtud {
             maximum_supported_mtu,
             probe_size: maximum_supported_mtu,
             max_probes,
+            raise_interval,
             ..Default::default()
         }
     }
@@ -181,6 +198,33 @@ impl Pmtud {
         self.largest_successful_probe_size
     }
 
+    /// Returns the instant at which the Search Phase should be re-entered, if a
+    /// raise timer is currently armed.
+    pub fn raise_timer(&self) -> Option<Instant> {
+        self.raise_deadline
+    }
+
+    /// Arms the raise timer once a PMTU has been found.
+    ///
+    /// A no-op while searching, if the timer is already armed, or if periodic
+    /// re-probing is disabled.
+    pub fn arm_raise_timer(&mut self, now: Instant) {
+        if self.pmtu.is_some() && self.raise_deadline.is_none() {
+            self.raise_deadline = self
+                .raise_interval
+                .and_then(|interval| now.checked_add(interval));
+        }
+    }
+
+    /// Re-enters the Search Phase if the raise timer has expired.
+    ///
+    /// A no-op if the timer is unarmed or has not yet elapsed.
+    pub fn on_raise_timeout(&mut self, now: Instant) {
+        if self.raise_deadline.is_some_and(|deadline| now >= deadline) {
+            self.enter_search_phase();
+        }
+    }
+
     /// Records a failed probe
     pub fn failed_probe(&mut self, probe_size: usize) {
         // Treat errant probes as if they failed at the minimum supported MTU
@@ -217,11 +261,19 @@ impl Pmtud {
     // Resets PMTUD internals such that PMTUD will be recalculated
     // on the next opportunity
     fn restart_pmtud(&mut self) {
+        self.largest_successful_probe_size = None;
+        self.enter_search_phase();
+    }
+
+    // Re-enters the Search Phase, retaining the largest confirmed probe size so
+    // ordinary traffic keeps flowing at the current PLPMTU while a larger size
+    // is probed.
+    fn enter_search_phase(&mut self) {
         self.set_probe_size(self.maximum_supported_mtu);
         self.smallest_failed_probe_size = None;
-        self.largest_successful_probe_size = None;
         self.pmtu = None;
         self.probe_failure_count = 0;
+        self.raise_deadline = None;
     }
 
     // Checks that a probe of PMTU size can be ack'd by enabling
@@ -233,6 +285,7 @@ impl Pmtud {
             self.pmtu = None;
             self.probe_failure_count = 0;
             self.largest_successful_probe_size = None;
+            self.raise_deadline = None;
         }
     }
 
@@ -263,7 +316,7 @@ mod tests {
 
     #[test]
     fn pmtud_initial_state() {
-        let pmtud = Pmtud::new(1350, 1);
+        let pmtud = Pmtud::new(1350, 1, None);
         assert_eq!(pmtud.get_current_mtu(), 1200);
         assert_eq!(pmtud.get_probe_size(), 1350);
         assert!(pmtud.should_probe());
@@ -271,20 +324,20 @@ mod tests {
 
     #[test]
     fn pmtud_max_probes_zero_uses_default() {
-        let pmtud = Pmtud::new(1500, 0);
+        let pmtud = Pmtud::new(1500, 0, None);
         assert_eq!(pmtud.max_probes, MAX_PROBES_DEFAULT);
     }
 
     #[test]
     fn pmtud_max_probes_set_to_provided_value() {
-        let pmtud = Pmtud::new(1500, 5);
+        let pmtud = Pmtud::new(1500, 5, None);
         assert_eq!(pmtud.max_probes, 5);
         assert_ne!(pmtud.max_probes, MAX_PROBES_DEFAULT);
     }
 
     #[test]
     fn pmtud_binary_search_algorithm() {
-        let mut pmtud = Pmtud::new(1500, 1);
+        let mut pmtud = Pmtud::new(1500, 1, None);
 
         // Set initial probe size to 1500
         assert_eq!(pmtud.get_probe_size(), 1500);
@@ -330,12 +383,14 @@ mod tests {
 
     #[test]
     fn pmtud_successful_probe() {
-        let mut pmtud = Pmtud::new(1400, 1);
+        let mut pmtud = Pmtud::new(1400, 1, None);
 
         // Simulate successful probe
         pmtud.successful_probe(1400);
+        pmtud.arm_raise_timer(Instant::now());
 
         assert_eq!(pmtud.get_current_mtu(), 1400);
+        assert_eq!(pmtud.raise_timer(), None);
     }
 
     /// Test case for resetting the PMTUD state.
@@ -345,7 +400,7 @@ mod tests {
     /// to verify the PMTU discovery process.
     #[test]
     fn test_pmtud_reset() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud.successful_probe(1350);
         assert_eq!(pmtud.pmtu, Some(1350));
         assert!(!pmtud.should_probe());
@@ -360,7 +415,7 @@ mod tests {
     /// Test case for receiving a probe outside the defined supported MTU range.
     #[test]
     fn test_pmtud_errant_probe() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud.successful_probe(1500);
         // Even though we've received a probe larger than supported
         // maximum MTU, the PMTU should still respect the configured maximum
@@ -383,7 +438,7 @@ mod tests {
     /// when the PMTU is equal to the minimum supported MTU.
     #[test]
     fn test_pmtu_equal_to_min_supported_mtu() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud_test_runner(&mut pmtud, 1200);
     }
 
@@ -393,7 +448,7 @@ mod tests {
     /// when the PMTU is greater than the minimum supported MTU.
     #[test]
     fn test_pmtu_greater_than_min_supported_mtu() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud_test_runner(&mut pmtud, 1500);
     }
 
@@ -403,7 +458,7 @@ mod tests {
     /// the case when the PMTU is less than the minimum supported MTU.
     #[test]
     fn test_pmtu_less_than_min_supported_mtu() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud_test_runner(&mut pmtud, 1100);
     }
 
@@ -414,7 +469,7 @@ mod tests {
     /// validation probe.
     #[test]
     fn test_pmtu_revalidation() {
-        let mut pmtud = Pmtud::new(1350, 1);
+        let mut pmtud = Pmtud::new(1350, 1, None);
         pmtud.set_probe_size(1350);
         pmtud.successful_probe(1350);
 
@@ -428,7 +483,7 @@ mod tests {
 
     #[test]
     fn pmtud_revalidation_tolerates_random_packet_loss() {
-        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT);
+        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT, None);
 
         pmtud.successful_probe(1500);
         assert_eq!(pmtud.get_pmtu(), Some(1500));
@@ -453,7 +508,7 @@ mod tests {
     /// PMTUD should binary search down, not restart.
     #[test]
     fn pmtud_revalidation_failure_binary_searches_not_restarts() {
-        let mut pmtud = Pmtud::new(1500, 1);
+        let mut pmtud = Pmtud::new(1500, 1, None);
 
         pmtud.successful_probe(1500);
         assert_eq!(pmtud.get_pmtu(), Some(1500));
@@ -472,7 +527,7 @@ mod tests {
 
     #[test]
     fn pmtud_tolerates_initial_packet_loss() {
-        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT);
+        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT, None);
 
         pmtud.failed_probe(1500);
         assert_eq!(pmtud.probe_failure_count, 1);
@@ -489,7 +544,7 @@ mod tests {
 
     #[test]
     fn pmtud_confirms_failure_after_max_probes() {
-        let mut pmtud = Pmtud::new(1500, 1);
+        let mut pmtud = Pmtud::new(1500, 1, None);
 
         pmtud.failed_probe(1500);
 
@@ -501,7 +556,7 @@ mod tests {
 
     #[test]
     fn pmtud_binary_search_no_slowdown() {
-        let mut pmtud = Pmtud::new(1500, 2);
+        let mut pmtud = Pmtud::new(1500, 2, None);
 
         fail_probe_max_times(&mut pmtud, 1500);
         assert!(pmtud.pmtu.is_none());
@@ -528,7 +583,7 @@ mod tests {
     /// 3. Algorithm converges to the correct MTU of 1337
     #[test]
     fn pmtud_convergence_with_intermittent_loss() {
-        let mut pmtud = Pmtud::new(1500, 3);
+        let mut pmtud = Pmtud::new(1500, 3, None);
         let target_mtu = 1337;
 
         while pmtud.get_pmtu().is_none() {
@@ -562,7 +617,7 @@ mod tests {
 
     #[test]
     fn pmtud_failure_at_min_plpmtu() {
-        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT);
+        let mut pmtud = Pmtud::new(1500, MAX_PROBES_DEFAULT, None);
 
         pmtud.failed_probe(100);
         pmtud.failed_probe(100);
@@ -573,7 +628,7 @@ mod tests {
 
     #[test]
     fn pmtud_in_flight_cleared_on_all_outcomes() {
-        let mut pmtud = Pmtud::new(1500, 1);
+        let mut pmtud = Pmtud::new(1500, 1, None);
 
         pmtud.set_in_flight(true);
         assert!(pmtud.in_flight);
@@ -589,7 +644,7 @@ mod tests {
 
     #[test]
     fn pmtud_update_probe_size_initial_state() {
-        let mut pmtud = Pmtud::new(1500, 1);
+        let mut pmtud = Pmtud::new(1500, 1, None);
 
         // Manually set probe_size to something else to verify update_probe_size
         // resets it
@@ -600,6 +655,66 @@ mod tests {
         pmtud.update_probe_size();
 
         assert_eq!(pmtud.probe_size, 1500);
+    }
+
+    #[test]
+    fn pmtud_raise_timer_lifecycle() {
+        let interval = Duration::from_secs(600);
+        let mut pmtud = Pmtud::new(1400, 1, Some(interval));
+        let now = Instant::now();
+        pmtud.arm_raise_timer(now);
+        assert_eq!(pmtud.raise_timer(), None);
+
+        pmtud.successful_probe(1400);
+        pmtud.arm_raise_timer(now);
+        assert_eq!(pmtud.get_pmtu(), Some(1400));
+        assert_eq!(pmtud.raise_timer(), Some(now + interval));
+
+        pmtud.arm_raise_timer(now + Duration::from_secs(1));
+        pmtud.on_raise_timeout(now + interval - Duration::from_secs(1));
+        assert_eq!(pmtud.get_pmtu(), Some(1400));
+        assert_eq!(pmtud.raise_timer(), Some(now + interval));
+        assert!(!pmtud.should_probe());
+
+        pmtud.on_raise_timeout(now + interval);
+        assert_eq!(pmtud.get_pmtu(), None);
+        assert_eq!(pmtud.raise_timer(), None);
+        assert_eq!(pmtud.get_probe_size(), 1400);
+        assert!(pmtud.should_probe());
+
+        let later = now + interval;
+        pmtud.successful_probe(1400);
+        pmtud.arm_raise_timer(later);
+        assert_eq!(pmtud.get_pmtu(), Some(1400));
+        assert_eq!(pmtud.raise_timer(), Some(later + interval));
+    }
+
+    #[test]
+    fn pmtud_raise_search_keeps_serving_confirmed_mtu() {
+        let interval = Duration::from_secs(600);
+        let mut pmtud = Pmtud::new(1500, 1, Some(interval));
+
+        // Confirm a PMTU below the maximum, leaving headroom to probe upward.
+        pmtud_test_runner(&mut pmtud, 1400);
+        pmtud.arm_raise_timer(Instant::now());
+        assert_eq!(pmtud.get_pmtu(), Some(1400));
+        assert_eq!(pmtud.get_current_mtu(), 1400);
+
+        let deadline = pmtud.raise_timer().expect("raise timer armed");
+        pmtud.on_raise_timeout(deadline);
+
+        assert!(pmtud.should_probe());
+        assert_eq!(pmtud.get_pmtu(), None);
+        assert_eq!(pmtud.get_current_mtu(), 1400);
+
+        while pmtud.get_probe_size() > 1400 {
+            assert_eq!(pmtud.get_current_mtu(), 1400);
+            let probe_size = pmtud.get_probe_size();
+            fail_probe_max_times(&mut pmtud, probe_size);
+        }
+
+        assert!(!pmtud.should_probe());
+        assert_eq!(pmtud.get_pmtu(), Some(1400));
     }
 
     // Test utilities
