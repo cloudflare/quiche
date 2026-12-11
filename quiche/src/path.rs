@@ -525,6 +525,7 @@ impl Path {
         self.migrated_away |= is_server && self.active;
         self.state = PathState::Failed;
         self.active = false;
+        self.verified_peer_address = false;
     }
 
     #[inline]
