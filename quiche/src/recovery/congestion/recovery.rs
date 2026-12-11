@@ -106,6 +106,10 @@ struct AckedDetectionResult {
     spurious_pkt_thresh: Option<u64>,
     has_ack_eliciting: bool,
     has_in_flight_spurious_loss: bool,
+    // Spurious losses of packets whose loss counted towards a congestion
+    // event (that is, not PMTUD probes) and was detected at or after
+    // `counted_since`.
+    counted_spurious_losses: usize,
 }
 
 struct LossDetectionResult {
@@ -120,7 +124,7 @@ impl RecoveryEpoch {
     fn detect_and_remove_acked_packets(
         &mut self, now: Instant, peer_sent_ack_ranges: &RangeSet,
         newly_acked: &mut Vec<Acked>, rtt_stats: &RttStats, skip_pn: Option<u64>,
-        trace_id: &str,
+        counted_since: Option<Instant>, trace_id: &str,
     ) -> Result<AckedDetectionResult> {
         newly_acked.clear();
 
@@ -129,6 +133,7 @@ impl RecoveryEpoch {
         let mut spurious_pkt_thresh = None;
         let mut has_ack_eliciting = false;
         let mut has_in_flight_spurious_loss = false;
+        let mut counted_spurious_losses = 0;
 
         let largest_ack_received = peer_sent_ack_ranges
             .last()
@@ -177,8 +182,18 @@ impl RecoveryEpoch {
                         .get_or_insert(largest_acked - unacked.pkt_num + 1);
                     unacked.time_acked = Some(now);
 
-                    if unacked.in_flight {
-                        has_in_flight_spurious_loss = true;
+                    // The loss of a PMTUD probe is not a congestion event,
+                    // so its late acknowledgment does not take one back.
+                    if !unacked.is_pmtud_probe {
+                        if unacked.in_flight {
+                            has_in_flight_spurious_loss = true;
+                        }
+
+                        if counted_since.is_some() &&
+                            unacked.time_lost >= counted_since
+                        {
+                            counted_spurious_losses += 1;
+                        }
                     }
                 } else {
                     if unacked.in_flight {
@@ -217,6 +232,7 @@ impl RecoveryEpoch {
             spurious_pkt_thresh,
             has_ack_eliciting,
             has_in_flight_spurious_loss,
+            counted_spurious_losses,
         })
     }
 
@@ -397,6 +413,16 @@ pub struct LegacyRecovery {
 
     lost_spurious_count: usize,
 
+    /// When the congestion controller last saved its state ahead of a
+    /// congestion window reduction.
+    checkpoint_time: Option<Instant>,
+
+    /// Packets declared lost since `checkpoint_time`.
+    lost_since_checkpoint: usize,
+
+    /// Of those, the packets that were acknowledged after all.
+    spurious_since_checkpoint: usize,
+
     pkt_thresh: u64,
 
     time_thresh: f64,
@@ -437,6 +463,12 @@ impl LegacyRecovery {
             ),
 
             lost_spurious_count: 0,
+
+            checkpoint_time: None,
+
+            lost_since_checkpoint: 0,
+
+            spurious_since_checkpoint: 0,
 
             pkt_thresh: INITIAL_PACKET_THRESHOLD,
 
@@ -575,6 +607,10 @@ impl LegacyRecovery {
         if let Some(pkt) = loss.largest_lost_pkt {
             if !self.congestion.in_congestion_recovery(pkt.time_sent) {
                 (self.congestion.cc_ops.checkpoint)(&mut self.congestion);
+
+                self.checkpoint_time = Some(now);
+                self.lost_since_checkpoint = 0;
+                self.spurious_since_checkpoint = 0;
             }
 
             (self.congestion.cc_ops.congestion_event)(
@@ -596,6 +632,7 @@ impl LegacyRecovery {
             .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
 
         self.congestion.lost_count += loss.lost_packets;
+        self.lost_since_checkpoint += loss.lost_packets;
 
         (loss.lost_packets, loss.lost_bytes)
     }
@@ -708,12 +745,14 @@ impl RecoveryOps for LegacyRecovery {
             spurious_pkt_thresh,
             has_ack_eliciting,
             has_in_flight_spurious_loss,
+            counted_spurious_losses,
         } = self.epochs[epoch].detect_and_remove_acked_packets(
             now,
             peer_sent_ack_ranges,
             &mut self.newly_acked,
             &self.rtt_stats,
             skip_pn,
+            self.checkpoint_time,
             trace_id,
         )?;
 
@@ -724,8 +763,15 @@ impl RecoveryOps for LegacyRecovery {
             self.time_thresh = PACKET_REORDER_TIME_THRESHOLD;
         }
 
-        // Undo congestion window update.
-        if has_in_flight_spurious_loss {
+        self.spurious_since_checkpoint += counted_spurious_losses;
+
+        // Undo congestion window update, but only once every loss counted
+        // since the state was saved has turned out to be spurious: a
+        // reordered packet does not take back the real losses that came with
+        // it.
+        if has_in_flight_spurious_loss &&
+            self.spurious_since_checkpoint >= self.lost_since_checkpoint
+        {
             (self.congestion.cc_ops.rollback)(&mut self.congestion);
         }
 
