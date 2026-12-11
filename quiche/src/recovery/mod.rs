@@ -3261,9 +3261,6 @@ mod tests {
         // Verify lost_count never increased (PTO doesn't trigger CC)
         assert_eq!(r.lost_count(), 0);
     }
-    /// RFC 9002, Section 6.2.1: a client that is not yet certain the server
-    /// finished validating its address does not reset the PTO backoff when it
-    /// receives acknowledgements in Initial packets.
     #[rstest]
     fn pto_backoff_kept_until_peer_validated_address(
         #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
@@ -3292,8 +3289,7 @@ mod tests {
         r.on_loss_detection_timeout(unvalidated, now, "");
         assert_eq!(r.pto_count(), 1);
 
-        // The Initial packet is acknowledged, but the server has not yet
-        // validated the client's address.
+        // An Initial ACK before address validation keeps the backoff.
         let mut acked = RangeSet::default();
         acked.insert(0..1);
         r.on_ack_received(
