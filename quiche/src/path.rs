@@ -508,6 +508,11 @@ impl Path {
             if self.max_challenge_size >= crate::MIN_CLIENT_INITIAL_LEN {
                 // Path MTU is sufficient for QUIC traffic.
                 self.promote_to(PathState::Validated);
+
+                // Challenges still in flight must not time out on the
+                // validated path.
+                self.in_flight_challenges.clear();
+
                 return true;
             }
 
@@ -534,17 +539,46 @@ impl Path {
 
     pub fn on_loss_detection_timeout(
         &mut self, handshake_status: HandshakeStatus, now: Instant,
-        is_server: bool, trace_id: &str,
+        trace_id: &str,
     ) -> OnLossDetectionTimeoutOutcome {
-        let outcome = self.recovery.on_loss_detection_timeout(
-            handshake_status,
-            now,
-            trace_id,
-        );
+        // Track PTO timeout event
+        self.total_pto_count += 1;
+
+        self.recovery
+            .on_loss_detection_timeout(handshake_status, now, trace_id)
+    }
+
+    /// Returns how long a PATH_CHALLENGE can stay unanswered.
+    ///
+    /// It is the larger of the PTO of the active path and of this path, as
+    /// recommended by RFC 9000 Section 8.2.4, and backs off with every lost
+    /// probe, like an Initial packet would (RFC 9000 Section 8.2.1).
+    fn challenge_timeout(&self, current_pto: Duration) -> Duration {
+        std::cmp::max(current_pto, self.recovery.pto()) *
+            2_u32.pow(self.probing_lost as u32)
+    }
+
+    /// Returns when the oldest PATH_CHALLENGE in flight is considered lost.
+    ///
+    /// Path validation has its own timer: loss detection can neither tell that
+    /// a PATH_RESPONSE was lost, nor that a PATH_CHALLENGE on a slower path is
+    /// only delayed.
+    pub fn challenge_timer(&self, current_pto: Duration) -> Option<Instant> {
+        let (_, _, sent_time) = self.in_flight_challenges.front()?;
+
+        Some(*sent_time + self.challenge_timeout(current_pto))
+    }
+
+    /// Retries the path validation, or fails it once too many PATH_CHALLENGEs
+    /// timed out.
+    pub fn on_challenge_timeout(
+        &mut self, current_pto: Duration, now: Instant, is_server: bool,
+    ) {
+        let challenge_timeout = self.challenge_timeout(current_pto);
 
         let mut lost_probe_time = None;
         self.in_flight_challenges.retain(|(_, _, sent_time)| {
-            if *sent_time <= now {
+            if *sent_time + challenge_timeout <= now {
                 if lost_probe_time.is_none() {
                     lost_probe_time = Some(*sent_time);
                 }
@@ -583,11 +617,6 @@ impl Path {
                 self.request_validation();
             }
         }
-
-        // Track PTO timeout event
-        self.total_pto_count += 1;
-
-        outcome
     }
 
     /// Returns true if the path's recovery module hasn't processed any non-ACK
@@ -762,6 +791,12 @@ impl PathMap {
         self.get_active_with_pid()
             .map(|(_, p)| p)
             .ok_or(Error::InvalidState)
+    }
+
+    /// Returns the PTO of the active path, or zero if there is none.
+    pub fn active_pto(&self) -> Duration {
+        self.get_active()
+            .map_or(Duration::ZERO, |p| p.recovery.pto())
     }
 
     /// Gets the lowest active path identifier. If there is no active path,
@@ -1177,6 +1212,61 @@ mod tests {
     use crate::Config;
 
     use super::*;
+
+    fn unvalidated_path() -> Path {
+        let local = "127.0.0.1:1234".parse().unwrap();
+        let peer = "127.0.0.1:4321".parse().unwrap();
+        let config = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        let recovery_config = RecoveryConfig::from_config(&config);
+
+        Path::new(
+            local,
+            peer,
+            &recovery_config,
+            config.path_challenge_recv_max_queue_len,
+            false,
+            None,
+        )
+    }
+
+    #[test]
+    fn no_challenge_timer_on_validated_path() {
+        let mut path = unvalidated_path();
+        let now = Instant::now();
+        let pto = path.recovery.pto();
+
+        path.add_challenge_sent([0; 8], MIN_CLIENT_INITIAL_LEN, now);
+        path.add_challenge_sent([1; 8], MIN_CLIENT_INITIAL_LEN, now);
+
+        assert!(path.on_response_received([1; 8]));
+        assert_eq!(path.challenge_timer(pto), None);
+    }
+
+    #[test]
+    fn challenge_timer() {
+        let mut path = unvalidated_path();
+        let now = Instant::now();
+        let pto = path.recovery.pto();
+
+        assert_eq!(path.challenge_timer(pto), None);
+
+        // The larger of the current PTO and the PTO of the path is used.
+        path.add_challenge_sent([0; 8], MIN_CLIENT_INITIAL_LEN, now);
+        assert_eq!(path.challenge_timer(pto / 2), Some(now + pto));
+        assert_eq!(path.challenge_timer(pto * 2), Some(now + pto * 2));
+
+        // A lost challenge is retried with a doubled timeout.
+        path.on_challenge_timeout(pto, now + pto, false);
+        assert!(path.validation_requested());
+        assert_eq!(path.challenge_timer(pto), None);
+
+        path.add_challenge_sent([1; 8], MIN_CLIENT_INITIAL_LEN, now + pto);
+        assert_eq!(path.challenge_timer(pto), Some(now + pto * 3));
+
+        // The validation is abandoned after 3 PTOs.
+        path.on_challenge_timeout(pto, now + pto * 3, false);
+        assert!(path.validation_failed());
+    }
 
     #[test]
     fn pmtud_probe_respects_cwnd_during_pto() {
