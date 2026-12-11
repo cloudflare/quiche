@@ -98,6 +98,11 @@ pub struct State {
     // since the last send (which inflates the delta by a full RTT).
     last_ack_time: Option<Instant>,
 
+    // Tracks when the current application-limited period started, so
+    // its duration can be excluded from the congestion avoidance
+    // epoch in on_packet_sent() (see RFC 9438 Section 5.8).
+    app_limited_start: Option<Instant>,
+
     // Store cwnd increment during congestion avoidance.
     cwnd_inc: usize,
 
@@ -188,6 +193,40 @@ fn on_packet_sent(
             if let Some(idle_start) = idle_start {
                 if idle_start < now {
                     let delta = now - idle_start;
+                    r.congestion_recovery_start_time =
+                        Some(recovery_start_time + delta);
+
+                    // The idle time is excluded from the epoch by
+                    // the shift above; move the start of an ongoing
+                    // application-limited period along with it, so
+                    // the same time is not excluded again when the
+                    // period ends.
+                    if let Some(start) = cubic.app_limited_start {
+                        cubic.app_limited_start = Some(start + delta);
+                    }
+                }
+            }
+        }
+    }
+
+    // RFC 9438 Section 5.8 requires that t not include
+    // application-limited periods. The idle shift above only covers
+    // periods where bytes_in_flight reaches zero, so track
+    // application-limited periods here and shift the epoch by their
+    // duration when they end, i.e. on the first send that is no
+    // longer application limited. This is gated by the same flag as
+    // the idle shift, which controls the same epoch-shift mechanism.
+    if r.enable_cubic_idle_restart_fix {
+        if r.app_limited {
+            if cubic.app_limited_start.is_none() {
+                cubic.app_limited_start = Some(now);
+            }
+        } else if let Some(start) = cubic.app_limited_start.take() {
+            if start < now {
+                if let Some(recovery_start_time) =
+                    r.congestion_recovery_start_time
+                {
+                    let delta = now - start;
                     r.congestion_recovery_start_time =
                         Some(recovery_start_time + delta);
                 }
@@ -391,6 +430,10 @@ fn congestion_event(
 
         r.cubic_state.w_est = r.congestion_window as f64;
         r.cubic_state.alpha_aimd = ALPHA_AIMD;
+
+        // A new epoch starts here; an application-limited period
+        // from the previous epoch no longer applies.
+        r.cubic_state.app_limited_start = None;
 
         if r.hystart.in_css() {
             r.hystart.congestion_event();
@@ -1034,6 +1077,117 @@ mod tests {
         assert_eq!(
             sender.cubic_state.last_sent_time, last_sent_before,
             "last_sent_time must not update on zero-byte send",
+        );
+    }
+
+    // Drives a sender into congestion avoidance, then through a
+    // ~6s application-limited period (one packet per RTT, always
+    // with bytes in flight), and finally fills the pipe again to
+    // exit the application-limited period. Returns the sender, the
+    // post-loss cwnd and the recovery start time from before the
+    // application-limited period.
+    fn app_limited_sender() -> (TestSender, usize, Instant) {
+        let mut sender = test_sender();
+        let size = sender.max_datagram_size;
+        let rtt = Duration::from_millis(100);
+
+        // Fill the pipe and trigger a loss to enter congestion
+        // avoidance.
+        for _ in 0..sender.initial_congestion_window_packets {
+            sender.send_packet(size);
+        }
+        sender.update_rtt(rtt);
+        sender.advance_time(rtt);
+        sender.lose_n_packets(1, size, None);
+
+        let post_loss_cwnd = sender.congestion_window;
+        let initial_recovery_start =
+            sender.congestion_recovery_start_time.unwrap();
+
+        // ACK the remaining in-flight packets to exit recovery.
+        sender.ack_n_packets(sender.initial_congestion_window_packets - 1, size);
+        assert_eq!(sender.bytes_in_flight, 0);
+
+        // Dribble one packet per RTT for ~6s, always keeping
+        // packets in flight: the sender is application limited on
+        // every send, but bytes_in_flight never reaches zero, so
+        // the idle epoch shift does not apply.
+        sender.send_packet(size);
+        sender.send_packet(size);
+
+        for _ in 0..60 {
+            sender.advance_time(rtt);
+            sender.ack_n_packets(1, size);
+            sender.send_packet(size);
+            assert!(sender.app_limited);
+            assert!(sender.bytes_in_flight > 0);
+        }
+
+        // cwnd must not have changed while application limited.
+        assert_eq!(sender.congestion_window, post_loss_cwnd);
+
+        // Exit the application-limited period by filling the pipe.
+        while sender.bytes_in_flight < sender.congestion_window {
+            sender.send_packet(size);
+        }
+        assert!(!sender.app_limited);
+
+        (sender, post_loss_cwnd, initial_recovery_start)
+    }
+
+    #[test]
+    fn cubic_app_limited_epoch_shift() {
+        // RFC 9438 Section 5.8: t must not include
+        // application-limited periods. When an application-limited
+        // period ends, the epoch start must be shifted by its
+        // duration, like the idle shift does for periods where
+        // bytes_in_flight reaches zero.
+        let (sender, _, initial_recovery_start) = app_limited_sender();
+
+        assert_eq!(
+            sender.congestion_recovery_start_time.unwrap() -
+                initial_recovery_start,
+            Duration::from_secs(6),
+            "epoch should be shifted by the app-limited duration",
+        );
+    }
+
+    #[test]
+    fn cubic_app_limited_no_cwnd_jump() {
+        // Without the epoch shift, W_cubic(t) is evaluated ~6s
+        // along the curve when sending resumes after an
+        // application-limited period, and cwnd jumps to the 1.5x
+        // cap in a single RTT.
+        let (mut sender, post_loss_cwnd, _) = app_limited_sender();
+        let size = sender.max_datagram_size;
+        let rtt = Duration::from_millis(100);
+
+        // ACK everything in flight.
+        sender.advance_time(rtt);
+        sender.ack_n_packets(sender.congestion_window / size, size);
+        assert_eq!(sender.bytes_in_flight, 0);
+
+        // Send and ACK two full windows: cwnd growth must resume
+        // along the cubic curve instead of jumping to the cap.
+        for _ in 0..2 {
+            let n = sender.congestion_window / size;
+            for _ in 0..n {
+                sender.send_packet(size);
+            }
+            sender.advance_time(rtt);
+            sender.ack_n_packets(n, size);
+        }
+
+        assert!(
+            sender.congestion_window > post_loss_cwnd,
+            "cwnd should have grown past the post-loss value {}",
+            post_loss_cwnd,
+        );
+        assert!(
+            sender.congestion_window < post_loss_cwnd * 3 / 2,
+            "cwnd {} jumped to the 1.5x cap of post-loss cwnd {}",
+            sender.congestion_window,
+            post_loss_cwnd,
         );
     }
 }
