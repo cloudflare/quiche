@@ -35,12 +35,18 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tokio_quiche::listen;
 use tokio_quiche::metrics::DefaultMetrics;
+use tokio_quiche::quic::connect_with_config;
+use tokio_quiche::quic::HandshakeClosed;
 #[cfg(feature = "custom-client-dcid")]
 use tokio_quiche::quiche::ConnectionId;
 use tokio_quiche::settings::Hooks;
 use tokio_quiche::settings::TlsCertificatePaths;
+use tokio_quiche::socket::Socket;
+use tokio_quiche::ClientH3Driver;
 use tokio_quiche::ConnectionParams;
 use tokio_quiche::InitialQuicConnection;
+use tokio_quiche::QuicConnection;
+use tokio_quiche::QuicResult;
 
 pub mod async_callbacks;
 pub mod connection_close;
@@ -244,15 +250,11 @@ async fn test_ioworker_state_machine_pause() {
     assert!(received_status_code_on_stream(&summary, 0, 200));
 }
 
-#[tokio::test]
-#[cfg(feature = "custom-client-dcid")]
-async fn test_connect_with_custom_dcid() {
-    use tokio_quiche::http3::settings::Http3Settings;
-    use tokio_quiche::quic::connect_with_config;
-    use tokio_quiche::socket::Socket;
-    use tokio_quiche::ClientH3Driver;
-    use tokio_quiche::ConnectionIdGenerator;
-
+/// Connects a client with `params` to a fresh test server and returns the
+/// result of its handshake.
+async fn connect_to_test_server(
+    params: &ConnectionParams<'_>,
+) -> QuicResult<QuicConnection> {
     let (url, _hook, _audit_stats_rx) = start_server();
     let addr = extract_host_ipv4(&url);
 
@@ -261,18 +263,26 @@ async fn test_connect_with_custom_dcid() {
     let socket = Socket::try_from(tokio_socket).unwrap();
     let (h3_driver, _h3_controller) =
         ClientH3Driver::new(Http3Settings::default());
+
+    timeout(
+        Duration::from_secs(5),
+        connect_with_config(socket, Some("127.0.0.1"), params, h3_driver),
+    )
+    .await
+    .expect("connection timed out")
+}
+
+#[tokio::test]
+#[cfg(feature = "custom-client-dcid")]
+async fn test_connect_with_custom_dcid() {
+    use tokio_quiche::ConnectionIdGenerator;
+
     let dcid =
         tokio_quiche::quic::SimpleConnectionIdGenerator.new_connection_id();
     let mut params = ConnectionParams::default();
     params.dcid = Some(dcid);
 
-    assert!(timeout(
-        Duration::from_secs(5),
-        connect_with_config(socket, Some("127.0.0.1"), &params, h3_driver,),
-    )
-    .await
-    .expect("connection timed out")
-    .is_ok());
+    assert!(connect_to_test_server(&params).await.is_ok());
 }
 
 /// Connects a client that picks `dcid` for its first Initial and returns the
@@ -281,10 +291,6 @@ async fn test_connect_with_custom_dcid() {
 async fn server_original_dcid(
     disable_client_ip_validation: bool, dcid: ConnectionId<'static>,
 ) -> Option<ConnectionId<'static>> {
-    use tokio_quiche::quic::connect_with_config;
-    use tokio_quiche::socket::Socket;
-    use tokio_quiche::ClientH3Driver;
-
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
 
@@ -342,6 +348,28 @@ async fn test_original_dcid_after_retry() {
     // original DCID must still be the one the client picked first.
     let dcid = ConnectionId::from_vec(vec![0x02; 20]);
     assert_eq!(server_original_dcid(false, dcid.clone()).await, Some(dcid));
+}
+
+#[tokio::test]
+async fn test_connect_reports_rejected_server_certificate() {
+    // The client has no CA for the test server's certificate.
+    let mut params = ConnectionParams::default();
+    params.settings.verify_peer = true;
+
+    let Err(err) = connect_to_test_server(&params).await else {
+        panic!("connected without verifying the server");
+    };
+
+    let closed = err
+        .downcast_ref::<std::io::Error>()
+        .and_then(|err| err.get_ref())
+        .and_then(|err| err.downcast_ref::<HandshakeClosed>())
+        .expect("error carries the handshake close");
+
+    // The client sent an `unknown_ca` alert.
+    assert_eq!(closed.local_tls_alert(), Some(48));
+    assert_eq!(closed.peer_error, None);
+    assert!(!closed.timed_out);
 }
 
 #[tokio::test]
