@@ -770,7 +770,11 @@ impl RecoveryOps for LegacyRecovery {
 
         self.bytes_in_flight.saturating_subtract(acked_bytes, now);
 
-        self.pto_count = 0;
+        // Keep the PTO backoff until we know the peer validated our address,
+        // so a slow server is not probed repeatedly (RFC 9002, Section 6.2.1).
+        if handshake_status.peer_verified_address {
+            self.pto_count = 0;
+        }
 
         self.set_loss_detection_timer(handshake_status, now);
 
