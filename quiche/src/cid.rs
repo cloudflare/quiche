@@ -459,6 +459,15 @@ impl ConnectionIdentifiers {
             return Err(Error::InvalidState);
         }
 
+        // The value in the Retire Prior To field MUST be less than or equal to
+        // the value in the Sequence Number field. Receiving a value in the
+        // Retire Prior To field that is greater than that in the Sequence
+        // Number field MUST be treated as a connection error of type
+        // FRAME_ENCODING_ERROR.
+        if retire_prior_to > seq {
+            return Err(Error::InvalidFrame);
+        }
+
         // If an endpoint receives a NEW_CONNECTION_ID frame that repeats a
         // previously issued connection ID with a different Stateless Reset
         // Token field value or a different Sequence Number field value, or if a
@@ -473,15 +482,6 @@ impl ConnectionIdentifiers {
             }
             // The identifier is already there, nothing to do.
             return Ok(());
-        }
-
-        // The value in the Retire Prior To field MUST be less than or equal to
-        // the value in the Sequence Number field. Receiving a value in the
-        // Retire Prior To field that is greater than that in the Sequence
-        // Number field MUST be treated as a connection error of type
-        // FRAME_ENCODING_ERROR.
-        if retire_prior_to > seq {
-            return Err(Error::InvalidFrame);
         }
 
         // An endpoint that receives a NEW_CONNECTION_ID frame with a sequence
@@ -929,8 +929,20 @@ mod tests {
         let (dcid2, rt2) = create_cid_and_reset_token(16);
 
         assert_eq!(
-            ids.new_dcid(dcid2, 1, rt2, 0, &mut retired_path_ids),
+            ids.new_dcid(dcid2.clone(), 1, rt2, 0, &mut retired_path_ids),
             Ok(()),
+        );
+
+        // A valid Retire Prior To increase on a duplicate is a no-op.
+        assert_eq!(
+            ids.new_dcid(dcid2.clone(), 1, rt2, 1, &mut retired_path_ids),
+            Ok(()),
+        );
+        assert_eq!(ids.largest_peer_retire_prior_to, 0);
+
+        assert_eq!(
+            ids.new_dcid(dcid2, 1, rt2, 2, &mut retired_path_ids),
+            Err(Error::InvalidFrame),
         );
         assert_eq!(retired_path_ids, SmallVec::from_buf([]));
         assert_eq!(ids.available_dcids(), 1);
@@ -986,6 +998,21 @@ mod tests {
         assert_eq!(ids.available_dcids(), 0);
         assert!(!ids.has_retire_dcids());
         assert_eq!(ids.dcids.len(), 1);
+    }
+
+    #[test]
+    fn new_dcid_with_zero_length_dcid() {
+        let (scid, _) = create_cid_and_reset_token(16);
+        let (dcid, rt) = create_cid_and_reset_token(16);
+
+        let mut ids = ConnectionIdentifiers::new(2, &scid, 0, None);
+        ids.set_initial_dcid(ConnectionId::default(), None, Some(0));
+
+        let mut retired_path_ids = SmallVec::new();
+        assert_eq!(
+            ids.new_dcid(dcid, 1, rt, 2, &mut retired_path_ids),
+            Err(Error::InvalidState),
+        );
     }
 
     #[test]
