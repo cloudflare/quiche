@@ -469,7 +469,7 @@ impl ConnectionIdentifiers {
         {
             if e.cid != cid || e.seq != seq || e.reset_token != Some(reset_token)
             {
-                return Err(Error::InvalidFrame);
+                return Err(Error::InvalidState);
             }
             // The identifier is already there, nothing to do.
             return Ok(());
@@ -1163,5 +1163,62 @@ mod tests {
         // The last SCID cannot be retired.
         assert_eq!(ids.retire_scid(2, &scid3), Err(Error::OutOfIdentifiers));
         assert_eq!(ids.scids.len(), 1);
+    }
+
+    #[test]
+    fn new_dcid_duplicate_cid_with_different_seq() {
+        let (scid, _) = create_cid_and_reset_token(16);
+        let (dcid, _) = create_cid_and_reset_token(16);
+
+        let mut retired_path_ids = SmallVec::new();
+
+        let mut ids = ConnectionIdentifiers::new(3, &scid, 0, None);
+        ids.set_initial_dcid(dcid, None, Some(0));
+
+        let (dcid2, rt2) = create_cid_and_reset_token(16);
+        assert_eq!(
+            ids.new_dcid(dcid2.clone(), 1, rt2, 0, &mut retired_path_ids),
+            Ok(()),
+        );
+
+        // The same CID with another sequence number is a protocol violation.
+        let err = ids
+            .new_dcid(dcid2, 2, rt2, 0, &mut retired_path_ids)
+            .unwrap_err();
+        assert_eq!(err, Error::InvalidState);
+        assert_eq!(
+            err.to_wire(),
+            crate::WireErrorCode::ProtocolViolation as u64
+        );
+        assert_eq!(ids.dcids.len(), 2);
+    }
+
+    #[test]
+    fn new_dcid_duplicate_cid_with_different_reset_token() {
+        let (scid, _) = create_cid_and_reset_token(16);
+        let (dcid, _) = create_cid_and_reset_token(16);
+
+        let mut retired_path_ids = SmallVec::new();
+
+        let mut ids = ConnectionIdentifiers::new(3, &scid, 0, None);
+        ids.set_initial_dcid(dcid, None, Some(0));
+
+        let (dcid2, rt2) = create_cid_and_reset_token(16);
+        assert_eq!(
+            ids.new_dcid(dcid2.clone(), 1, rt2, 0, &mut retired_path_ids),
+            Ok(()),
+        );
+
+        // The same CID and sequence number with another reset token is a
+        // protocol violation.
+        let err = ids
+            .new_dcid(dcid2, 1, rt2.wrapping_add(1), 0, &mut retired_path_ids)
+            .unwrap_err();
+        assert_eq!(err, Error::InvalidState);
+        assert_eq!(
+            err.to_wire(),
+            crate::WireErrorCode::ProtocolViolation as u64
+        );
+        assert_eq!(ids.dcids.len(), 2);
     }
 }
