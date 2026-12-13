@@ -103,6 +103,13 @@ pub struct State {
     // epoch in on_packet_sent() (see RFC 9438 Section 5.8).
     app_limited_start: Option<Instant>,
 
+    // Start of the current congestion avoidance epoch. This is
+    // shifted across idle and application-limited periods and only
+    // feeds ca_start_time; it is kept separate from
+    // congestion_recovery_start_time so shifting it does not move
+    // the in_congestion_recovery() boundary.
+    epoch_start: Option<Instant>,
+
     // Store cwnd increment during congestion avoidance.
     cwnd_inc: usize,
 
@@ -122,6 +129,8 @@ struct PriorState {
     w_max: f64,
 
     k: f64,
+
+    congestion_recovery_start_time: Option<Instant>,
 
     epoch_start: Option<Instant>,
 
@@ -178,7 +187,7 @@ fn on_packet_sent(
     let cubic = &mut r.cubic_state;
 
     if bytes_in_flight == 0 {
-        if let Some(recovery_start_time) = r.congestion_recovery_start_time {
+        if let Some(epoch_start) = cubic.epoch_start {
             // Measure idle from the most recent activity: either the
             // last ACK (approximating when bif hit 0) or the last data
             // send, whichever is later. Using last_sent_time alone
@@ -193,8 +202,7 @@ fn on_packet_sent(
             if let Some(idle_start) = idle_start {
                 if idle_start < now {
                     let delta = now - idle_start;
-                    r.congestion_recovery_start_time =
-                        Some(recovery_start_time + delta);
+                    cubic.epoch_start = Some(epoch_start + delta);
 
                     // The idle time is excluded from the epoch by
                     // the shift above; move the start of an ongoing
@@ -221,20 +229,26 @@ fn on_packet_sent(
             if cubic.app_limited_start.is_none() {
                 cubic.app_limited_start = Some(now);
             }
-        } else if let Some(start) = cubic.app_limited_start.take() {
-            if start < now {
-                if let Some(recovery_start_time) =
-                    r.congestion_recovery_start_time
-                {
-                    let delta = now - start;
-                    r.congestion_recovery_start_time =
-                        Some(recovery_start_time + delta);
-                }
-            }
+        } else {
+            end_app_limited_period(cubic, now);
         }
     }
 
     cubic.last_sent_time = Some(now);
+}
+
+// Ends an application-limited period, if one is ongoing, shifting
+// the epoch start by its duration so the period is excluded from
+// the congestion avoidance epoch. Taking app_limited_start makes
+// the shift fire exactly once, whichever path ends the period.
+fn end_app_limited_period(cubic: &mut State, now: Instant) {
+    if let Some(start) = cubic.app_limited_start.take() {
+        if start < now {
+            if let Some(epoch_start) = cubic.epoch_start {
+                cubic.epoch_start = Some(epoch_start + (now - start));
+            }
+        }
+    }
 }
 
 fn on_packets_acked(
@@ -242,6 +256,15 @@ fn on_packets_acked(
     now: Instant, rtt_stats: &RttStats,
 ) {
     r.cubic_state.last_ack_time = Some(now);
+
+    // app_limited can also be cleared outside on_packet_sent()
+    // (e.g. send_single_for_type() when cwnd is nearly full), so
+    // end the period here as well; otherwise the next filling send
+    // would also shift the epoch over the cwnd-limited time in
+    // between.
+    if r.enable_cubic_idle_restart_fix && !r.app_limited {
+        end_app_limited_period(&mut r.cubic_state, now);
+    }
 
     for pkt in packets.drain(..) {
         on_packet_acked(r, bytes_in_flight, &pkt, now, rtt_stats);
@@ -329,13 +352,15 @@ fn on_packet_acked(
                 r.cubic_state.alpha_aimd = ALPHA_AIMD;
             }
         } else {
-            match r.congestion_recovery_start_time {
+            match r.cubic_state.epoch_start {
                 Some(t) => ca_start_time = t,
                 None => {
                     // When we come here without congestion_event() triggered,
-                    // initialize congestion_recovery_start_time, w_max and k.
+                    // initialize the epoch and recovery start times,
+                    // w_max and k.
                     ca_start_time = now;
                     r.congestion_recovery_start_time = Some(now);
+                    r.cubic_state.epoch_start = Some(now);
 
                     r.cubic_state.w_max = r.congestion_window as f64;
                     r.cubic_state.k = 0.0;
@@ -403,6 +428,7 @@ fn congestion_event(
     // start of the previous congestion recovery period.
     if !in_congestion_recovery {
         r.congestion_recovery_start_time = Some(now);
+        r.cubic_state.epoch_start = Some(now);
 
         // Fast convergence
         if (r.congestion_window as f64) < r.cubic_state.w_max {
@@ -448,7 +474,9 @@ fn checkpoint(r: &mut Congestion) {
     r.cubic_state.prior.ssthresh = r.ssthresh.get();
     r.cubic_state.prior.w_max = r.cubic_state.w_max;
     r.cubic_state.prior.k = r.cubic_state.k;
-    r.cubic_state.prior.epoch_start = r.congestion_recovery_start_time;
+    r.cubic_state.prior.congestion_recovery_start_time =
+        r.congestion_recovery_start_time;
+    r.cubic_state.prior.epoch_start = r.cubic_state.epoch_start;
     r.cubic_state.prior.lost_count = r.lost_count;
 }
 
@@ -466,7 +494,9 @@ fn rollback(r: &mut Congestion) -> bool {
     r.ssthresh.update(r.cubic_state.prior.ssthresh, false);
     r.cubic_state.w_max = r.cubic_state.prior.w_max;
     r.cubic_state.k = r.cubic_state.prior.k;
-    r.congestion_recovery_start_time = r.cubic_state.prior.epoch_start;
+    r.congestion_recovery_start_time =
+        r.cubic_state.prior.congestion_recovery_start_time;
+    r.cubic_state.epoch_start = r.cubic_state.prior.epoch_start;
 
     true
 }
@@ -1016,26 +1046,35 @@ mod tests {
         sender.ack_n_packets(packets_per_burst, size);
 
         // After one RTT of sending post-idle, cwnd should not have
-        // shrunk.
-        assert_eq!(sender.congestion_window, post_loss_cwnd);
+        // shrunk or jumped. It may grow along the curve: the
+        // recovery boundary no longer shifts with the epoch, so
+        // these ACKs are not treated as in-recovery.
+        assert!(sender.congestion_window >= post_loss_cwnd);
+        assert!(sender.congestion_window < post_loss_cwnd * 3 / 2);
 
-        // Verify recovery_start_time was shifted forward (i.e., the
-        // idle shift logic ran).
-        let recovery_start = sender.congestion_recovery_start_time.unwrap();
+        // Verify the epoch start was shifted forward (i.e., the
+        // idle shift logic ran), while the recovery boundary did
+        // not move.
+        let epoch_start = sender.cubic_state.epoch_start.unwrap();
         assert!(
-            recovery_start >
+            epoch_start >
                 sender.cubic_state.last_sent_time.unwrap() - idle_duration,
             "epoch should have been shifted forward by idle period",
         );
         assert_eq!(
-            recovery_start - sender.cubic_state.last_sent_time.unwrap(),
+            epoch_start - sender.cubic_state.last_sent_time.unwrap(),
             Duration::ZERO,
             "epoch should have been shifted forward by idle period",
         );
         assert_eq!(
-            recovery_start - initial_recovery_start,
+            epoch_start - initial_recovery_start,
             idle_duration,
-            "Recovery start should have moved forward by the idle duration",
+            "Epoch start should have moved forward by the idle duration",
+        );
+        assert_eq!(
+            sender.congestion_recovery_start_time.unwrap(),
+            initial_recovery_start,
+            "recovery boundary should not move with the epoch",
         );
     }
 
@@ -1061,6 +1100,7 @@ mod tests {
 
         // Record state before zero-byte send.
         let recovery_start_before = sender.congestion_recovery_start_time;
+        let epoch_start_before = sender.cubic_state.epoch_start;
         let last_sent_before = sender.cubic_state.last_sent_time;
 
         // Advance time so any shift would be visible.
@@ -1073,6 +1113,10 @@ mod tests {
         assert_eq!(
             sender.congestion_recovery_start_time, recovery_start_before,
             "recovery_start_time must not shift on zero-byte send",
+        );
+        assert_eq!(
+            sender.cubic_state.epoch_start, epoch_start_before,
+            "epoch_start must not shift on zero-byte send",
         );
         assert_eq!(
             sender.cubic_state.last_sent_time, last_sent_before,
@@ -1144,11 +1188,18 @@ mod tests {
         // bytes_in_flight reaches zero.
         let (sender, _, initial_recovery_start) = app_limited_sender();
 
+        // The epoch start and the recovery boundary both start at
+        // the loss; only the epoch start shifts.
         assert_eq!(
-            sender.congestion_recovery_start_time.unwrap() -
+            sender.cubic_state.epoch_start.unwrap() -
                 initial_recovery_start,
             Duration::from_secs(6),
             "epoch should be shifted by the app-limited duration",
+        );
+        assert_eq!(
+            sender.congestion_recovery_start_time.unwrap(),
+            initial_recovery_start,
+            "recovery boundary should not move with the epoch",
         );
     }
 
@@ -1158,9 +1209,16 @@ mod tests {
         // along the curve when sending resumes after an
         // application-limited period, and cwnd jumps to the 1.5x
         // cap in a single RTT.
-        let (mut sender, post_loss_cwnd, _) = app_limited_sender();
+        let (mut sender, post_loss_cwnd, initial_recovery_start) =
+            app_limited_sender();
         let size = sender.max_datagram_size;
         let rtt = Duration::from_millis(100);
+
+        assert_eq!(
+            sender.congestion_recovery_start_time.unwrap(),
+            initial_recovery_start,
+            "recovery boundary should not move with the epoch",
+        );
 
         // ACK everything in flight.
         sender.advance_time(rtt);
@@ -1188,6 +1246,26 @@ mod tests {
             "cwnd {} jumped to the 1.5x cap of post-loss cwnd {}",
             sender.congestion_window,
             post_loss_cwnd,
+        );
+    }
+
+    #[test]
+    fn cubic_app_limited_loss_after_period_reduces_cwnd() {
+        // Shifting the epoch across an application-limited period
+        // must not move the in_congestion_recovery() boundary: a
+        // packet sent during the period and lost right after it
+        // ends is still a new congestion event and reduces cwnd.
+        let (mut sender, post_loss_cwnd, _) = app_limited_sender();
+        let size = sender.max_datagram_size;
+
+        // The oldest packet in flight was sent during the
+        // application-limited period, before the epoch shift.
+        sender.lose_n_packets(1, size, None);
+
+        assert_eq!(
+            sender.congestion_window,
+            (post_loss_cwnd as f64 * BETA_CUBIC) as usize,
+            "loss right after the app-limited period should reduce cwnd",
         );
     }
 }
