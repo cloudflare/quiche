@@ -41,8 +41,8 @@ pub const CLIENT_TRANSFERRED: &str = "Request Transferred";
 pub const UPLOAD_TIME: &str = "Upload duration (ms)";
 pub const UPLOAD_RATE: &str = "Upload rate (Mbps)";
 pub const SERVER_RX_HDR_TX_HDR: &str = "Server Rx Hdr, Tx Hdr";
-pub const SERVER_TX_HDR_TX_FIRST_HDR: &str = "Server Tx Hdr, Tx First Hdr";
-pub const SERVER_TX_HDR_TX_LAST_HDR: &str = "Server Tx Hdr, Tx Last Hdr";
+pub const SERVER_TX_HDR_TX_FIRST_HDR: &str = "Server Rx Hdr, Tx First Data";
+pub const SERVER_TX_HDR_TX_LAST_HDR: &str = "Server Rx Hdr, Tx Last Data";
 pub const SERVER_TX_FIRST_DATA_TX_LAST_DATA: &str =
     "Server Tx First Data, Tx Last Data (Download time)";
 
@@ -203,21 +203,12 @@ impl tabled::Tabled for HttpRequestStub {
         };
         let req_start = NaOption::new(req_start);
 
-        // This one is tricky, we might never receive anything, so do a few
-        // checks.
+        // A response without DATA ends at its headers.
         let req_end = match self.request_actor {
             RequestActor::Client =>
-                if self.time_last_data_rx.is_some() {
-                    self.time_last_data_rx
-                } else {
-                    self.time_first_headers_rx
-                },
+                self.time_last_data_rx.or(self.time_first_headers_rx),
             RequestActor::Server =>
-                if self.time_last_data_tx.is_some() {
-                    self.time_first_data_tx
-                } else {
-                    self.time_first_headers_tx
-                },
+                self.time_last_data_tx.or(self.time_first_headers_tx),
         };
 
         let req_end = NaOption::new(req_end);
@@ -554,4 +545,28 @@ fn download_timing_starts_at_response_headers() {
     assert_eq!(deltas.tx_hdr_rx_last_data, "200");
     assert_eq!(deltas.download_time_d2d, "50");
     assert_eq!(req.avg_download_rate_d2d.inner, Some(20.0));
+}
+
+#[test]
+fn server_request_ends_at_last_data_or_response_headers() {
+    use tabled::Tabled;
+
+    let headers = HttpRequestStub::headers();
+    let column = |name: &str| headers.iter().position(|h| h == name).unwrap();
+    let end = column("Request End Time");
+    let mut req = HttpRequestStub {
+        request_actor: RequestActor::Server,
+        time_first_headers_rx: Some(10.0),
+        time_first_headers_tx: Some(20.0),
+        ..Default::default()
+    };
+    assert_eq!(req.fields()[end], "20");
+
+    req.time_first_data_tx = Some(30.0);
+    req.time_last_data_tx = Some(50.0);
+    req.calculate_deltas();
+    let fields = req.fields();
+    assert_eq!(fields[end], "50");
+    assert_eq!(fields[column("Server Rx Hdr, Tx First Data")], "20");
+    assert_eq!(fields[column("Server Rx Hdr, Tx Last Data")], "40");
 }
