@@ -187,13 +187,16 @@ impl HttpRequestStub {
 }
 
 impl tabled::Tabled for HttpRequestStub {
-    const LENGTH: usize = 28;
+    const LENGTH: usize = 31;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
-        // truncate long paths for
         let mut path = self.path.to_string();
         if path.len() > MAX_PATH_LENGTH {
-            path.truncate(MAX_PATH_LENGTH);
+            let mut end = MAX_PATH_LENGTH;
+            while !path.is_char_boundary(end) {
+                end -= 1;
+            }
+            path.truncate(end);
             path.push_str("<snip>");
         }
 
@@ -322,6 +325,23 @@ impl tabled::Tabled for HttpRequestStub {
             "Stop Sending Sent".into(),
         ]
     }
+}
+
+#[test]
+fn request_table_preserves_utf8_at_path_limit() {
+    use tabled::Tabled;
+
+    let prefix = "a".repeat(MAX_PATH_LENGTH - 1);
+    let req = HttpRequestStub {
+        path: NaOption::new(Some(format!("{prefix}é"))),
+        ..Default::default()
+    };
+    let fields = req.fields();
+    let headers = HttpRequestStub::headers();
+    let path = headers.iter().position(|h| h == "Path").unwrap();
+    assert_eq!(fields[path], format!("{prefix}<snip>"));
+    assert_eq!(fields.len(), HttpRequestStub::LENGTH);
+    assert_eq!(headers.len(), HttpRequestStub::LENGTH);
 }
 
 pub fn find_header_value(hdrs: &[HttpHeader], name: &str) -> Option<String> {
