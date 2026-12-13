@@ -134,8 +134,15 @@ fn print_sent_packet_stats(data_store: &Datastore) {
                 None => (None, None),
             };
 
+            // The trace may end before an ACK arrives.
+            let acked = match pkt_info.acked {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+
             println!(
-                "\tpkt_num={}, acked=TODO-unknown, length={:?}, payload_length={:?}, ",
+                "\tpkt_num={}, acked={acked}, length={:?}, payload_length={:?}, ",
                 pkt_num, length, payload_length
             );
         }
