@@ -26,7 +26,7 @@
 
 //! Reporting (tables etc.)
 
-use events::sqlog_event_list;
+use events::text_event_list;
 use tabled::settings::Style;
 
 use crate::config::AppConfig;
@@ -52,15 +52,11 @@ pub fn report(log_file: &LogFileParseResult, config: &AppConfig) {
             text::print_stats(&data.datastore, &config.stats_config);
             println!();
 
-            match &data.raw {
-                crate::RawLogEvents::QlogJson { events: _ } => todo!(),
-                crate::RawLogEvents::QlogJsonSeq { events } => {
-                    let mut table = sqlog_event_list(events).build();
-                    table.with(Style::sharp());
-                    println!("Qlog events");
-                    println!("{}", table);
-                },
-                crate::RawLogEvents::Netlog => todo!(),
+            if let Some(events) = text_event_list(&data.raw) {
+                let mut table = events.build();
+                table.with(Style::sharp());
+                println!("Qlog events");
+                println!("{}", table);
             }
         }
 
