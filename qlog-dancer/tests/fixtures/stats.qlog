@@ -1,0 +1,31 @@
+{
+  "file_schema": "urn:ietf:params:qlog:file:contained",
+  "serialization_format": "JSON",
+  "traces": [{
+    "vantage_point": {"type": "server"},
+    "event_schemas": [],
+    "events": [
+      {
+        "time": 0,
+        "name": "quic:packet_sent",
+        "data": {"header": {"packet_type": "handshake", "packet_number": 5}}
+      },
+      {
+        "time": 1,
+        "name": "quic:packet_sent",
+        "data": {"header": {"packet_type": "handshake", "packet_number": 6}}
+      },
+      {
+        "time": 2,
+        "name": "quic:packet_received",
+        "data": {
+          "header": {"packet_type": "handshake", "packet_number": 1},
+          "frames": [
+            {"frame_type": "ack", "acked_ranges": [[5]]},
+            {"frame_type": "max_data", "maximum": 2048}
+          ]
+        }
+      }
+    ]
+  }]
+}
