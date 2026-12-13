@@ -28,18 +28,19 @@ use qlog::events::quic::QuicFrame;
 use qlog::events::EventData;
 use qlog::reader::Event;
 use std::iter::FromIterator;
-use std::vec;
 use wirefilter::ExecutionContext;
 use wirefilter::Scheme;
 use wirefilter::TypedArray;
 
 use crate::category_and_type_from_event;
+use crate::category_and_type_from_name;
+use crate::EventRef;
 
-fn stream_ids(event: &Event) -> TypedArray<'_, i64> {
+fn stream_ids(event: EventRef<'_>) -> TypedArray<'_, i64> {
     let mut ids: TypedArray<i64> = TypedArray::new();
 
     match event {
-        Event::Qlog(event) => match &event.data {
+        EventRef::Qlog(event) => match &event.data {
             EventData::QuicStreamDataMoved(v) =>
                 if let Some(id) = v.stream_id {
                     ids.push(id as i64);
@@ -81,15 +82,26 @@ fn stream_ids(event: &Event) -> TypedArray<'_, i64> {
         },
 
         // TODO: try and fuzzy extract stream id
-        Event::Json(_event) => {},
+        EventRef::Json(_event) => {},
     }
 
     ids
 }
 
 pub fn filter_sqlog_events(mut events: Vec<Event>, filter: &str) -> Vec<Event> {
-    let mut ret = vec![];
+    filter_events(&mut events, filter, |ev| ev.into());
+    events
+}
 
+pub(crate) fn filter_qlog_events(
+    events: &mut Vec<qlog::events::Event>, filter: &str,
+) {
+    filter_events(events, filter, |ev| EventRef::Qlog(ev));
+}
+
+fn filter_events<T>(
+    events: &mut Vec<T>, filter: &str, as_event: impl Fn(&T) -> EventRef<'_>,
+) {
     let mut builder = Scheme! {
         category: Bytes,
         name: Bytes,
@@ -104,62 +116,25 @@ pub fn filter_sqlog_events(mut events: Vec<Event>, filter: &str) -> Vec<Event> {
     let ast = scheme.parse(filter).unwrap();
     let filter = ast.compile();
 
-    // TODO: smarter filtering rather then drain / recreate
-    for event in events.drain(..) {
-        // Recreate context each time to appease borrow checker
-        let mut ctx = ExecutionContext::new(&scheme);
-
-        let filter_match = match &event {
-            Event::Qlog(ev) => {
-                let (cat, ty) = category_and_type_from_event(&ev);
-
-                ctx.set_field_value(
-                    scheme.get_field("category").unwrap(),
-                    cat.clone(),
-                )
-                .unwrap();
-                ctx.set_field_value(
-                    scheme.get_field("name").unwrap(),
-                    ty.clone(),
-                )
-                .unwrap();
-
-                ctx.set_field_value(
-                    scheme.get_field("stream_id").unwrap(),
-                    stream_ids(&event),
-                )
-                .unwrap();
-
-                filter.execute(&ctx).unwrap()
-            },
-            Event::Json(ev) => {
-                let (cat, ty) = category_and_type_from_event(&ev);
-                ctx.set_field_value(
-                    scheme.get_field("category").unwrap(),
-                    cat.clone(),
-                )
-                .unwrap();
-                ctx.set_field_value(
-                    scheme.get_field("name").unwrap(),
-                    ty.clone(),
-                )
-                .unwrap();
-
-                ctx.set_field_value(
-                    scheme.get_field("stream_id").unwrap(),
-                    stream_ids(&event),
-                )
-                .unwrap();
-                filter.execute(&ctx).unwrap()
-            },
+    events.retain(|event| {
+        let event = as_event(event);
+        let (category, name) = match event {
+            EventRef::Qlog(ev) => category_and_type_from_event(ev),
+            EventRef::Json(ev) => category_and_type_from_name(&ev.name),
         };
 
-        if filter_match {
-            ret.push(event);
-        }
-    }
-
-    ret
+        let mut ctx = ExecutionContext::new(&scheme);
+        ctx.set_field_value(scheme.get_field("category").unwrap(), category)
+            .unwrap();
+        ctx.set_field_value(scheme.get_field("name").unwrap(), name)
+            .unwrap();
+        ctx.set_field_value(
+            scheme.get_field("stream_id").unwrap(),
+            stream_ids(event),
+        )
+        .unwrap();
+        filter.execute(&ctx).unwrap()
+    });
 }
 
 #[cfg(test)]
@@ -454,5 +429,21 @@ mod tests {
             },
             Event::Json(_json_event) => panic!("unexpected type"),
         }
+    }
+
+    #[test]
+    fn contained_filter_keeps_only_matching_packets() {
+        let mut packets: Vec<_> = events()
+            .into_iter()
+            .map(|event| {
+                let Event::Qlog(ev) = event else {
+                    unreachable!()
+                };
+                ev
+            })
+            .collect();
+        let expected = packets[1].clone();
+        super::filter_qlog_events(&mut packets, "any(stream_id[*]==0)");
+        assert_eq!(packets, vec![expected]);
     }
 }

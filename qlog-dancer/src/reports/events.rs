@@ -32,6 +32,7 @@ use tabled::Tabled;
 
 use crate::category_and_type_from_event;
 use crate::category_and_type_from_name;
+use crate::EventRef;
 
 macro_rules! printy {
     ($k:expr, $value:expr, $s:expr) => {{
@@ -226,15 +227,7 @@ fn http_frame_to_string(frame: &Http3Frame) -> String {
 pub fn sqlog_event_list(
     events: &[qlog::reader::Event],
 ) -> tabled::builder::Builder {
-    event_list(events.iter().map(|ev| match ev {
-        qlog::reader::Event::Qlog(ev) => EventRef::Qlog(ev),
-        qlog::reader::Event::Json(ev) => EventRef::Json(ev),
-    }))
-}
-
-enum EventRef<'a> {
-    Qlog(&'a qlog::events::Event),
-    Json(&'a qlog::events::JsonEvent),
+    event_list(events.iter().map(EventRef::from))
 }
 
 pub fn text_event_list(
