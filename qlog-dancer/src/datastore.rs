@@ -43,7 +43,6 @@ use qlog::events::RawInfo;
 use regex::Regex;
 use tabled::Tabled;
 
-use crate::request_stub::find_header_value;
 use crate::request_stub::HttpRequestStub;
 use crate::request_stub::NaOption;
 use crate::trackers::StreamBufferTracker;
@@ -1524,8 +1523,11 @@ impl Datastore {
         match &fc.frame {
             Http3Frame::Headers { headers, .. } => {
                 let req = self.get_or_insert_http_req(fc.stream_id);
-                req.time_first_headers_tx.get_or_insert(ev_time);
-                req.set_request_info_from_qlog(headers);
+                // Later HEADERS carry trailers, not request metadata.
+                if req.time_first_headers_tx.is_none() {
+                    req.time_first_headers_tx = Some(ev_time);
+                    req.set_request_info_from_qlog(headers);
+                }
             },
 
             Http3Frame::Data { .. } => {
@@ -1631,10 +1633,11 @@ impl Datastore {
         match &fp.frame {
             Http3Frame::Headers { headers, .. } => {
                 let req = self.get_or_insert_http_req(fp.stream_id);
-                req.time_first_headers_rx.get_or_insert(ev_time);
-                req.path = NaOption::new(find_header_value(headers, ":path"));
-                req.client_pri_hdr =
-                    NaOption::new(find_header_value(headers, "priority"));
+                // Later HEADERS carry trailers, not request metadata.
+                if req.time_first_headers_rx.is_none() {
+                    req.time_first_headers_rx = Some(ev_time);
+                    req.set_request_info_from_qlog(headers);
+                }
             },
 
             Http3Frame::Data { .. } => {
@@ -1961,4 +1964,51 @@ pub fn with_netlog_reader<R: std::io::BufRead>(
     }
 
     (log_file_data, sessions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qlog::VantagePointType;
+
+    #[test]
+    fn request_headers_from_both_vantage_points() {
+        for (vp, name) in [
+            (VantagePointType::Client, "http3:frame_created"),
+            (VantagePointType::Server, "http3:frame_parsed"),
+        ] {
+            let headers = |time, fields| {
+                serde_json::from_value(serde_json::json!({
+                    "time": time,
+                    "name": name,
+                    "data": {"stream_id": 0, "frame": {
+                        "frame_type": "headers", "headers": fields
+                    }}
+                }))
+                .unwrap()
+            };
+            let request = headers(
+                1,
+                serde_json::json!([
+                    {"name": ":method", "value": "POST"},
+                    {"name": ":authority", "value": "example.org"},
+                    {"name": ":path", "value": "/upload"},
+                    {"name": "content-length", "value": "42"}
+                ]),
+            );
+            let trailers = headers(
+                2,
+                serde_json::json!([
+                    {"name": "x-checksum", "value": "abc"}
+                ]),
+            );
+            let ds =
+                Datastore::with_qlog_events(&[request, trailers], &vp, false);
+            let req = &ds.http_requests[&0];
+            assert_eq!(req.client_content_length.inner.as_deref(), Some("42"));
+            assert_eq!(req.method.inner.as_deref(), Some("POST"));
+            assert_eq!(req.host.inner.as_deref(), Some("example.org"));
+            assert_eq!(req.path.inner.as_deref(), Some("/upload"));
+        }
+    }
 }
