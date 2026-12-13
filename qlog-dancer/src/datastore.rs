@@ -1159,14 +1159,27 @@ impl Datastore {
     }
 
     pub fn finalize(&mut self) {
-        if let Some(last) = self.local_cwnd.last().cloned() {
-            self.local_cwnd.push((self.last_event_time, last.1));
+        // Recovery updates only include changed fields. Carry the last value
+        // of each step series through the end of the trace.
+        fn extend<T: Copy>(series: &mut Vec<(f64, T)>, end: f64) {
+            if let Some(&(time, value)) = series.last() {
+                if time < end {
+                    series.push((end, value));
+                }
+            }
         }
 
-        if let Some(last) = self.local_pacing_rate.last().cloned() {
-            trace!("pushing last {:?}", last);
-            self.local_pacing_rate.push((self.last_event_time, last.1));
-        }
+        let end = self.last_event_time;
+        extend(&mut self.local_cwnd, end);
+        extend(&mut self.local_bytes_in_flight, end);
+        extend(&mut self.local_ssthresh, end);
+        extend(&mut self.local_pacing_rate, end);
+        extend(&mut self.local_delivery_rate, end);
+        extend(&mut self.local_send_rate, end);
+        extend(&mut self.local_ack_rate, end);
+        extend(&mut self.local_min_rtt, end);
+        extend(&mut self.local_latest_rtt, end);
+        extend(&mut self.local_smoothed_rtt, end);
     }
 
     pub fn hydrate_http_requests(&mut self) {
@@ -1700,6 +1713,58 @@ impl Datastore {
 
         ds
     }
+}
+
+#[test]
+fn sparse_recovery_metrics_extend_to_the_last_event_once() {
+    use qlog::events::quic::RecoveryMetricsUpdated;
+    use qlog::events::Event;
+
+    let initial = RecoveryMetricsUpdated {
+        congestion_window: Some(100),
+        bytes_in_flight: Some(20),
+        ssthresh: Some(80),
+        pacing_rate: Some(40),
+        min_rtt: Some(5.0),
+        smoothed_rtt: Some(7.0),
+        latest_rtt: Some(6.0),
+        ex_data: [
+            ("cf_delivery_rate".into(), 30.into()),
+            ("cf_send_rate".into(), 35.into()),
+            ("cf_ack_rate".into(), 25.into()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let update = RecoveryMetricsUpdated {
+        bytes_in_flight: Some(0),
+        ..Default::default()
+    };
+    let events = [
+        Event::with_time(1.0, EventData::QuicMetricsUpdated(initial)),
+        Event::with_time(4.0, EventData::QuicMetricsUpdated(update)),
+    ];
+    let mut ds = Datastore::with_qlog_events(
+        &events,
+        &qlog::VantagePointType::Client,
+        false,
+    );
+    ds.finalize();
+
+    for (series, value) in [
+        (&ds.local_delivery_rate, 30),
+        (&ds.local_send_rate, 35),
+        (&ds.local_ack_rate, 25),
+        (&ds.local_pacing_rate, 40),
+        (&ds.local_cwnd, 100),
+        (&ds.local_ssthresh, 80),
+    ] {
+        assert_eq!(series, &[(1.0, value), (4.0, value)]);
+    }
+    assert_eq!(ds.local_bytes_in_flight, [(1.0, 20), (4.0, 0)]);
+    assert_eq!(ds.local_min_rtt, [(1.0, 5.0), (4.0, 5.0)]);
+    assert_eq!(ds.local_smoothed_rtt, [(1.0, 7.0), (4.0, 7.0)]);
+    assert_eq!(ds.local_latest_rtt, [(1.0, 6.0), (4.0, 6.0)]);
 }
 
 #[derive(Tabled)]
