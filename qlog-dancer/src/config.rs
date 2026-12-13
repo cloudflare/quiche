@@ -85,8 +85,8 @@ impl AppConfig {
         }
     }
 
-    pub fn from_clap() -> std::result::Result<Self, String> {
-        let mut matches = Command::new("qlog-dancer")
+    fn command() -> Command {
+        Command::new("qlog-dancer")
         .version("v0.1.0")
         .about("dances with qlog (and more!)")
         .arg(
@@ -193,10 +193,14 @@ impl AppConfig {
         .arg(
             Arg::new("report_text_csv")
                 .long("report-text-csv")
-                .help("Tables printed in a CSV-compatible format")
+                .help("Format the request timing table in --report-text as CSV")
+                .requires("report_text")
                 .action(ArgAction::SetTrue),
         )
-        .get_matches();
+    }
+
+    pub fn from_clap() -> std::result::Result<Self, String> {
+        let mut matches = Self::command().get_matches();
 
         let file = matches.remove_one::<String>("LOG FILE").unwrap();
         let filename = std::path::Path::new(&file)
@@ -397,4 +401,19 @@ impl AppConfig {
 
         Ok(config)
     }
+}
+
+#[test]
+fn csv_requires_text_report() {
+    let args = ["qlog-dancer", "input.sqlog", "--report-text-csv"];
+    let err = AppConfig::command().try_get_matches_from(args).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(err
+        .to_string()
+        .split_whitespace()
+        .any(|s| s == "--report-text"));
+
+    AppConfig::command()
+        .try_get_matches_from(args.into_iter().chain(["--report-text"]))
+        .unwrap();
 }
