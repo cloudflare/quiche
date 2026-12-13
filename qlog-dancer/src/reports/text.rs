@@ -430,7 +430,7 @@ pub fn print_packet_loss(data: &[LogFileData]) {
             for (pkt_type, pkt_nums) in
                 &lf.datastore.netlog_ack_received_missing_packet
             {
-                if let Some(pkts) = lf.datastore.packet_received.get(pkt_type) {
+                if let Some(pkts) = lf.datastore.packet_sent.get(pkt_type) {
                     let total_pkts_tx = pkts.len();
                     let pkt_loss = pkt_nums.len() as f64 / total_pkts_tx as f64;
 
@@ -458,14 +458,14 @@ pub fn print_packet_loss(data: &[LogFileData]) {
                 &lf.datastore.netlog_ack_sent_missing_packet
             {
                 if let Some(pkts) = lf.datastore.packet_received.get(pkt_type) {
-                    let total_pkts_tx = pkts.len();
-                    let pkt_loss = pkt_nums.len() as f64 / total_pkts_tx as f64;
+                    let total_pkts_rx = pkts.len();
+                    let pkt_loss = pkt_nums.len() as f64 / total_pkts_rx as f64;
 
                     if !pkt_nums.is_empty() {
                         println!(
                             "    {:?}, {}, {}, {:.2}, {:?}",
                             pkt_type,
-                            total_pkts_tx,
+                            total_pkts_rx,
                             pkt_nums.len(),
                             pkt_loss * 100f64,
                             pkt_nums
