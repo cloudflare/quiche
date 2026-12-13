@@ -156,7 +156,7 @@ impl HttpRequestStub {
                 tx_hdr_rx_first_data: d.tx_hdr_rx_first_data.to_string(),
                 tx_hdr_rx_last_data: d.tx_hdr_rx_last_data.to_string(),
                 download_time_d2d: d.rx_first_data_rx_last_data.to_string(),
-                download_time_h2d: d.tx_hdr_rx_last_data.to_string(),
+                download_time_h2d: d.rx_hdr_rx_last_data.to_string(),
                 upload_time: d.tx_first_data_tx_last_data.to_string(),
             },
 
@@ -411,7 +411,7 @@ impl HttpRequestStub {
                 );
 
                 self.avg_download_rate_h2d = Self::maybe_megabits_per_second(
-                    self.time_first_headers_tx,
+                    self.time_first_headers_rx,
                     self.time_last_data_rx,
                     self.server_transferred_bytes.inner,
                 );
@@ -533,4 +533,25 @@ impl HttpRequestStub {
             },
         }
     }
+}
+
+#[test]
+fn download_timing_starts_at_response_headers() {
+    let mut req = HttpRequestStub {
+        time_first_headers_tx: Some(10.0),
+        time_first_headers_rx: Some(110.0),
+        time_first_data_rx: Some(160.0),
+        time_last_data_rx: Some(210.0),
+        server_transferred_bytes: NaOption::new(Some(125_000)),
+        ..Default::default()
+    };
+    req.calculate_deltas();
+    req.calculate_upload_download_rate();
+
+    let deltas = req.client_deltas();
+    assert_eq!(deltas.download_time_h2d, "100");
+    assert_eq!(req.avg_download_rate_h2d.inner, Some(10.0));
+    assert_eq!(deltas.tx_hdr_rx_last_data, "200");
+    assert_eq!(deltas.download_time_d2d, "50");
+    assert_eq!(req.avg_download_rate_d2d.inner, Some(20.0));
 }
