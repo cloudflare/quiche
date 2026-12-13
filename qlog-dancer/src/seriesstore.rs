@@ -344,6 +344,11 @@ impl SeriesStore {
                 self.onertt_packet_received
                     .push((pkt_info.created_time, *pkt_num));
             }
+
+            // The map is keyed by packet number, but the line connects arrivals
+            // in time order. Keep packet number order for equal timestamps.
+            self.onertt_packet_received
+                .sort_by(|a, b| a.0.total_cmp(&b.0));
         }
     }
 
@@ -809,7 +814,7 @@ mod tests {
                 false,
             );
 
-            for (number, time) in [(2, 10.0), (1, 30.0)] {
+            for (number, time) in [(3, 10.0), (1, 20.0), (2, 30.0)] {
                 let rx = PacketReceived {
                     header: header(Some(number)),
                     ..Default::default()
@@ -821,7 +826,11 @@ mod tests {
             }
 
             let ss = SeriesStore::from_datastore(&ds);
-            assert_eq!(ss.onertt_packet_received, [(30.0, 1), (10.0, 2)]);
+            assert_eq!(ss.onertt_packet_received, [
+                (10.0, 3),
+                (20.0, 1),
+                (30.0, 2)
+            ]);
             assert_eq!(ss.received_x_max, 30.0);
             assert_eq!(ss.sent_x_max, sent + 1.0);
         }
