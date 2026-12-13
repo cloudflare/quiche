@@ -1226,6 +1226,21 @@ impl Datastore {
         &mut self, pr: &qlog::events::quic::PacketReceived, ev_time: f64,
         process_acks: bool,
     ) {
+        if let Some(number) = pr.header.packet_number {
+            let ty = PacketType::from_qlog_packet_type(&pr.header.packet_type);
+            self.packet_received.entry(ty).or_default().insert(
+                number,
+                PacketInfoStub {
+                    acked: None,
+                    raw: pr.raw.clone(),
+                    created_time: ev_time,
+                    send_at_time: None,
+                    ty,
+                    number,
+                },
+            );
+        }
+
         if let Some(frames) = &pr.frames {
             for frame in frames {
                 match frame {

@@ -24,7 +24,7 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use minmax::XMinMax;
+use minmax::XYMinMax;
 
 use plotters::coord::types::RangedCoordf64;
 use plotters::coord::types::RangedCoordu64;
@@ -36,46 +36,32 @@ use crate::plots::*;
 use crate::datastore::Datastore;
 use crate::seriesstore::SeriesStore;
 
-struct XYMinMax {
-    pub x: XMinMax,
-    pub y_min: u64,
-    pub y_max: u64,
-}
-
-impl XYMinMax {
-    fn init(params: &PlotParameters, ss: &SeriesStore, y_max: u64) -> Self {
-        let x = XMinMax::new(
-            ss.sent_x_min,
-            ss.sent_x_max,
-            params.clamp.start,
-            params.clamp.end,
-        );
-
-        Self { x, y_min: 0, y_max }
-    }
-
-    fn y_range(&self) -> std::ops::Range<u64> {
-        self.y_min..self.y_max
-    }
-}
-
 const Y_WIGGLE: f64 = 1.1;
 
 pub fn draw_packet_sent_received_plot<'a, DB: DrawingBackend + 'a>(
     is_sent: bool, filename: &str, params: &PlotParameters, ss: &SeriesStore,
     plot: &plotters::drawing::DrawingArea<DB, Shift>,
 ) -> ChartContext<'a, DB, Cartesian2d<RangedCoordf64, RangedCoordu64>> {
-    let (caption, y_max) = if is_sent {
+    let (caption, x_range, y_max) = if is_sent {
         let y_max = (ss.y_max_onertt_pkt_sent_plot as f64 * Y_WIGGLE) as u64;
 
-        (format!("{} Packet Sent timeline", filename), y_max)
+        (
+            format!("{} Packet Sent timeline", filename),
+            ss.sent_x_min..ss.sent_x_max,
+            y_max,
+        )
     } else {
         let y_max = (ss.y_max_onertt_pkt_received_plot as f64 * Y_WIGGLE) as u64;
 
-        (format!("{} Packet Received timeline", filename), y_max)
+        (
+            format!("{} Packet Received timeline", filename),
+            ss.received_x_min..ss.received_x_max,
+            y_max,
+        )
     };
 
-    let axis = XYMinMax::init(params, ss, y_max);
+    let axis =
+        XYMinMax::init(x_range, params.clamp.start, params.clamp.end, 0..y_max);
 
     let mut builder = ChartBuilder::on(plot);
 
@@ -88,7 +74,7 @@ pub fn draw_packet_sent_received_plot<'a, DB: DrawingBackend + 'a>(
     }
 
     let mut chart = builder
-        .build_cartesian_2d(axis.x.range(), axis.y_range())
+        .build_cartesian_2d(axis.x.range(), axis.y_range)
         .unwrap();
 
     draw_mesh(
@@ -166,7 +152,12 @@ pub fn draw_packet_sent_lost_delivered_count_plot<'a, DB: DrawingBackend + 'a>(
 
     let y_max = (ss.y_max_onertt_pkt_sent_plot as f64 * Y_WIGGLE) as u64;
 
-    let axis = XYMinMax::init(params, ss, y_max);
+    let axis = XYMinMax::init(
+        ss.sent_x_min..ss.sent_x_max,
+        params.clamp.start,
+        params.clamp.end,
+        0..y_max,
+    );
 
     let mut builder = ChartBuilder::on(plot);
 
@@ -179,7 +170,7 @@ pub fn draw_packet_sent_lost_delivered_count_plot<'a, DB: DrawingBackend + 'a>(
     }
 
     let mut chart = builder
-        .build_cartesian_2d(axis.x.range(), axis.y_range())
+        .build_cartesian_2d(axis.x.range(), axis.y_range)
         .unwrap();
 
     draw_mesh(
@@ -303,7 +294,12 @@ fn draw_pacing_rate_plot<'a, DB: DrawingBackend + 'a>(
         .max(ss.max_send_rate)
         .max(ss.max_ack_rate);
     let y_max = (y_max as f64 * Y_WIGGLE) as u64;
-    let axis = XYMinMax::init(params, ss, y_max);
+    let axis = XYMinMax::init(
+        ss.sent_x_min..ss.sent_x_max,
+        params.clamp.start,
+        params.clamp.end,
+        0..y_max,
+    );
     let mut builder = ChartBuilder::on(plot);
 
     builder
@@ -318,7 +314,7 @@ fn draw_pacing_rate_plot<'a, DB: DrawingBackend + 'a>(
     }
 
     let mut chart = builder
-        .build_cartesian_2d(axis.x.range(), axis.y_range())
+        .build_cartesian_2d(axis.x.range(), axis.y_range)
         .unwrap();
 
     draw_mesh(

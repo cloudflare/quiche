@@ -136,7 +136,7 @@ impl SeriesStore {
     }
 
     fn update_received_x_axis_max(&mut self, x: f64) {
-        self.received_x_max = self.sent_x_max.max(x);
+        self.received_x_max = self.received_x_max.max(x);
     }
 
     fn update_congestion_y_axis_max(&mut self, y: u64) {
@@ -273,6 +273,7 @@ impl SeriesStore {
             let mut lost_count = 0;
 
             for (pkt_num, pkt_info) in onertt_pkts.iter() {
+                self.update_sent_x_axis_max(pkt_info.created_time);
                 sent_count += 1;
                 push_interp(
                     &mut self.onertt_packet_created,
@@ -306,6 +307,7 @@ impl SeriesStore {
 
                 // send_at_time is optional
                 if let Some(packet_sent_at) = pkt_info.send_at_time {
+                    self.update_sent_x_axis_max(packet_sent_at);
                     push_interp(
                         &mut self.onertt_packet_sent,
                         (packet_sent_at, *pkt_num),
@@ -359,6 +361,7 @@ impl SeriesStore {
             if &last != missing_pkts {
                 last = missing_pkts.clone();
 
+                self.update_received_x_axis_max(*event_time);
                 self.netlog_missing_packets.push(*event_time);
             }
         }
@@ -517,7 +520,7 @@ impl SeriesStore {
             for point in points {
                 let y = point.1.offset + point.1.length;
 
-                self.received_x_max = self.received_x_max.max(point.0);
+                self.update_received_x_axis_max(point.0);
                 self.update_stream_recv_y_axis_max(y);
 
                 series_points.push((point.0, y));
@@ -544,7 +547,7 @@ impl SeriesStore {
             for point in points {
                 let new_y = last_y + point.1;
 
-                self.received_x_max = self.received_x_max.max(point.0);
+                self.update_received_x_axis_max(point.0);
                 self.update_stream_recv_y_axis_max(new_y);
 
                 series_points.push((point.0, new_y));
@@ -769,5 +772,77 @@ impl SeriesStore {
 
         self.received_max_data(data_store);
         self.sum_received_stream_max_data(data_store);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use qlog::events::quic::PacketHeader;
+    use qlog::events::quic::PacketReceived;
+    use qlog::events::quic::PacketSent;
+    use qlog::events::quic::PacketType;
+    use qlog::events::quic::QuicFrame;
+    use qlog::events::Event;
+    use qlog::events::EventData;
+
+    use super::*;
+
+    fn header(packet_number: Option<u64>) -> PacketHeader {
+        PacketHeader {
+            packet_type: PacketType::OneRtt,
+            packet_number,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn packet_timelines_follow_event_times_not_packet_numbers() {
+        for sent in [5.0, 50.0] {
+            let mut ds = Datastore::default();
+            let tx = PacketSent {
+                header: header(Some(1)),
+                send_at_time: Some(sent + 1.0),
+                ..Default::default()
+            };
+            ds.consume_qlog_event(
+                &Event::with_time(sent, EventData::QuicPacketSent(tx)),
+                false,
+            );
+
+            for (number, time) in [(2, 10.0), (1, 30.0)] {
+                let rx = PacketReceived {
+                    header: header(Some(number)),
+                    ..Default::default()
+                };
+                ds.consume_qlog_event(
+                    &Event::with_time(time, EventData::QuicPacketReceived(rx)),
+                    false,
+                );
+            }
+
+            let ss = SeriesStore::from_datastore(&ds);
+            assert_eq!(ss.onertt_packet_received, [(30.0, 1), (10.0, 2)]);
+            assert_eq!(ss.received_x_max, 30.0);
+            assert_eq!(ss.sent_x_max, sent + 1.0);
+        }
+    }
+
+    #[test]
+    fn unnumbered_packets_still_contribute_frames() {
+        let mut ds = Datastore::default();
+        let rx = PacketReceived {
+            header: header(None),
+            frames: Some(vec![QuicFrame::MaxData {
+                maximum: 42,
+                raw: None,
+            }]),
+            ..Default::default()
+        };
+        ds.consume_qlog_event(
+            &Event::with_time(5.0, EventData::QuicPacketReceived(rx)),
+            true,
+        );
+        assert!(ds.packet_received.is_empty());
+        assert_eq!(ds.received_max_data, [(5.0, 42)]);
     }
 }
