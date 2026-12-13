@@ -38,34 +38,34 @@ use crate::category_and_type_from_event;
 fn stream_ids(event: &Event) -> TypedArray<'_, i64> {
     let mut ids: TypedArray<i64> = TypedArray::new();
 
+    let mut add_frames = |frames: &[QuicFrame]| {
+        for frame in frames {
+            match frame {
+                QuicFrame::ResetStream { stream_id, .. } |
+                QuicFrame::StopSending { stream_id, .. } |
+                QuicFrame::Stream { stream_id, .. } |
+                QuicFrame::MaxStreamData { stream_id, .. } |
+                QuicFrame::StreamDataBlocked { stream_id, .. } =>
+                    ids.push(*stream_id as i64),
+                _ => (),
+            }
+        }
+    };
+
     match event {
         Event::Qlog(event) => match &event.data {
             EventData::QuicStreamDataMoved(v) =>
                 if let Some(id) = v.stream_id {
                     ids.push(id as i64);
                 },
-            EventData::QuicPacketSent(v) => {
-                if let Some(frames) = &v.frames {
-                    for frame in frames {
-                        match frame {
-                            QuicFrame::ResetStream { stream_id, .. } =>
-                                ids.push(*stream_id as i64),
-                            QuicFrame::StopSending { stream_id, .. } =>
-                                ids.push(*stream_id as i64),
-                            QuicFrame::Stream { stream_id, .. } =>
-                                ids.push(*stream_id as i64),
-                            QuicFrame::MaxStreamData { stream_id, .. } =>
-                                ids.push(*stream_id as i64),
-                            QuicFrame::StreamDataBlocked {
-                                stream_id, ..
-                            } => ids.push(*stream_id as i64),
-
-                            // other frames are not related to streams
-                            _ => (),
-                        }
-                    }
-                }
-            },
+            EventData::QuicPacketSent(v) =>
+                add_frames(v.frames.as_deref().unwrap_or_default()),
+            EventData::QuicPacketReceived(v) =>
+                add_frames(v.frames.as_deref().unwrap_or_default()),
+            EventData::QuicPacketLost(v) =>
+                add_frames(v.frames.as_deref().unwrap_or_default()),
+            EventData::QuicFramesProcessed(v) => add_frames(&v.frames),
+            EventData::QuicMarkedForRetransmit(v) => add_frames(&v.frames),
             EventData::Http3StreamTypeSet(v) => {
                 ids.push(v.stream_id as i64);
             },
@@ -282,6 +282,43 @@ mod tests {
         events.push(Event::Qlog(qlog::events::Event::with_time(0.0, event_data)));
 
         events
+    }
+
+    #[test]
+    fn stream_filter_matches_all_frame_events() {
+        use qlog::events::quic;
+        use qlog::events::EventData::*;
+
+        let frames = || vec![stream_frame(0), stream_frame(4)];
+        let events = [
+            QuicPacketSent(quic::PacketSent {
+                frames: Some(frames()),
+                ..Default::default()
+            }),
+            QuicPacketReceived(quic::PacketReceived {
+                frames: Some(frames()),
+                ..Default::default()
+            }),
+            QuicPacketLost(quic::PacketLost {
+                frames: Some(frames()),
+                ..Default::default()
+            }),
+            QuicFramesProcessed(quic::FramesProcessed {
+                frames: frames(),
+                ..Default::default()
+            }),
+            QuicMarkedForRetransmit(quic::MarkedForRetransmit {
+                frames: frames(),
+            }),
+            QuicPacketReceived(quic::PacketReceived::default()),
+        ];
+        let events = events
+            .into_iter()
+            .map(|data| Event::Qlog(qlog::events::Event::with_time(0.0, data)))
+            .collect();
+
+        let filtered = filter_sqlog_events(events, "any(stream_id[*]==4)");
+        assert_eq!(filtered.len(), 5);
     }
 
     #[test]
