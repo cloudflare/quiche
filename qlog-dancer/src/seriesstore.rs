@@ -237,9 +237,14 @@ impl SeriesStore {
     }
 
     fn smoothed_rtt(&mut self, data_store: &Datastore) {
+        // Large initial smoothed values can swamp min/latest RTT. Only use
+        // this series for scaling if neither measurement set a positive range.
+        let scale_by_smoothed = self.y_max_rtt_plot == 0.0;
         for point in &data_store.local_smoothed_rtt {
             self.update_sent_x_axis_max(point.0);
-            // smoothed_rtt tends to start off large and swamps the y-axis
+            if scale_by_smoothed {
+                self.update_rtt_y_axis_max(point.1);
+            }
 
             push_interp(&mut self.local_smoothed_rtt, *point);
         }

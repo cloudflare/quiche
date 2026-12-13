@@ -139,3 +139,25 @@ pub fn plot_rtt_plot<'a>(
 
     draw_rtt_plot(params, &axis, ss, &root)
 }
+
+#[test]
+fn rtt_scale_uses_smoothed_samples_only_without_a_positive_measured_range() {
+    use crate::datastore::Datastore;
+
+    for (min, latest, expected) in [
+        (None, None, 90.0),
+        (Some(0.0), Some(0.0), 90.0),
+        (Some(10.0), None, 10.0),
+        (None, Some(15.0), 15.0),
+        (Some(10.0), Some(15.0), 15.0),
+    ] {
+        let ds = Datastore {
+            local_min_rtt: min.map(|v| (1.0, v)).into_iter().collect(),
+            local_latest_rtt: latest.map(|v| (1.0, v)).into_iter().collect(),
+            local_smoothed_rtt: vec![(1.0, 40.0), (2.0, 90.0), (3.0, 30.0)],
+            ..Default::default()
+        };
+        let ss = SeriesStore::from_datastore(&ds);
+        assert_eq!(ss.y_max_rtt_plot, expected);
+    }
+}
