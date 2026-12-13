@@ -1972,12 +1972,14 @@ mod tests {
     use qlog::VantagePointType;
 
     #[test]
-    fn request_headers_from_both_vantage_points() {
-        for (vp, name) in [
-            (VantagePointType::Client, "http3:frame_created"),
-            (VantagePointType::Server, "http3:frame_parsed"),
+    fn request_and_response_headers_from_both_vantage_points() {
+        let created = "http3:frame_created";
+        let parsed = "http3:frame_parsed";
+        for (vp, request_event, response_event) in [
+            (VantagePointType::Client, created, parsed),
+            (VantagePointType::Server, parsed, created),
         ] {
-            let headers = |time, fields| {
+            let headers = |name, time, fields| {
                 serde_json::from_value(serde_json::json!({
                     "time": time,
                     "name": name,
@@ -1988,6 +1990,7 @@ mod tests {
                 .unwrap()
             };
             let request = headers(
+                request_event,
                 1,
                 serde_json::json!([
                     {"name": ":method", "value": "POST"},
@@ -1997,15 +2000,42 @@ mod tests {
                 ]),
             );
             let trailers = headers(
+                request_event,
                 2,
                 serde_json::json!([
                     {"name": "x-checksum", "value": "abc"}
                 ]),
             );
-            let ds =
-                Datastore::with_qlog_events(&[request, trailers], &vp, false);
+            let hints = headers(
+                response_event,
+                3,
+                serde_json::json!([
+                    {"name": ":status", "value": "103"}
+                ]),
+            );
+            let response = headers(
+                response_event,
+                4,
+                serde_json::json!([
+                    {"name": ":status", "value": "200"},
+                    {"name": "priority", "value": "u=2"},
+                    {"name": "content-length", "value": "0"}
+                ]),
+            );
+            let response_trailers = headers(
+                response_event,
+                5,
+                serde_json::json!([
+                    {"name": "x-checksum", "value": "def"}
+                ]),
+            );
+            let events = [request, trailers, hints, response, response_trailers];
+            let ds = Datastore::with_qlog_events(&events, &vp, false);
             let req = &ds.http_requests[&0];
             assert_eq!(req.client_content_length.inner.as_deref(), Some("42"));
+            assert_eq!(req.status.inner.as_deref(), Some("200"));
+            assert_eq!(req.server_content_length.inner.as_deref(), Some("0"));
+            assert_eq!(req.server_pri_hdr.inner.as_deref(), Some("u=2"));
             assert_eq!(req.method.inner.as_deref(), Some("POST"));
             assert_eq!(req.host.inner.as_deref(), Some("example.org"));
             assert_eq!(req.path.inner.as_deref(), Some("/upload"));

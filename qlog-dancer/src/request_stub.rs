@@ -363,7 +363,18 @@ impl HttpRequestStub {
     }
 
     pub fn set_response_info_from_qlog(&mut self, hdrs: &[HttpHeader]) {
-        self.status = NaOption::new(find_header_value(hdrs, ":status"));
+        // Trailers have no :status. A final response after informational
+        // headers does, and must replace their metadata (RFC 9114 §4.3).
+        let status = hdrs.iter().find(|h| h.name.as_deref() == Some(":status"));
+        if status.is_none() &&
+            (self.status.inner.is_some() ||
+                self.server_content_length.inner.is_some() ||
+                self.server_pri_hdr.inner.is_some())
+        {
+            return;
+        }
+
+        self.status = NaOption::new(status.and_then(|h| h.value.clone()));
         self.server_pri_hdr = NaOption::new(find_header_value(hdrs, "priority"));
         self.server_content_length =
             NaOption::new(find_header_value(hdrs, "content-length"));
