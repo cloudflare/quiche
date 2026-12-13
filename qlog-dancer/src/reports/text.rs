@@ -40,6 +40,7 @@ use crate::datastore::Datastore;
 use crate::datastore::PrintStatsConfig;
 use crate::request_stub::*;
 use crate::stringify_last;
+use crate::trackers::StreamBufferTracker;
 use crate::LogFileData;
 
 pub fn request_timing_table(
@@ -112,9 +113,18 @@ pub fn print_stats(data_store: &Datastore, config: &PrintStatsConfig) {
     }
 
     if config.stream_buffering {
-        print_local_stream_buffer_reads(data_store);
-        print_local_stream_buffer_writes(data_store);
-        print_local_stream_buffer_dropped(data_store);
+        print_local_stream_buffer(
+            "reads",
+            &data_store.stream_buffer_reads_tracker,
+        );
+        print_local_stream_buffer(
+            "writes",
+            &data_store.stream_buffer_writes_tracker,
+        );
+        print_local_stream_buffer(
+            "dropped",
+            &data_store.stream_buffer_dropped_tracker,
+        );
     }
 
     if config.packet_stats {
@@ -246,72 +256,57 @@ fn print_rx_reset_stream_frames(data_store: &Datastore) {
     }
 }
 
-fn print_local_stream_buffer_reads(data_store: &Datastore) {
-    println!("### local stream buffer reads ###");
-    if data_store.stream_buffer_reads_tracker.per_stream.is_empty() {
-        println!("    None")
-    } else {
-        for entry in &data_store.stream_buffer_reads_tracker.per_stream {
-            println!(
-                "    stream={}, total_count={}, first=(offset={}, length={}), last=(offset={}, length={}), total_length={}",
-                entry.0,
-                entry.1.len(),
-                entry.1.first().unwrap().1.offset,
-                entry.1.first().unwrap().1.length,
-                entry.1.last().unwrap().1.offset,
-                entry.1.last().unwrap().1.length,
-                entry.1.last().unwrap().1.offset + entry.1.last().unwrap().1.length,
-            );
-        }
+fn print_local_stream_buffer(label: &str, tracker: &StreamBufferTracker) {
+    println!("### local stream buffer {label} ###");
+    if tracker.per_stream.is_empty() {
+        println!("    None");
+    }
+
+    for (&stream, accesses) in &tracker.per_stream {
+        let first = &accesses.first().unwrap().1;
+        let last = &accesses.last().unwrap().1;
+        println!(
+            "    stream={}, total_count={}, first=(offset={}, length={}), last=(offset={}, length={}), total_length={}",
+            stream,
+            accesses.len(),
+            first.offset,
+            first.length,
+            last.offset,
+            last.length,
+            tracker.get_stream_max(stream).unwrap_or_default(),
+        );
     }
 }
 
-fn print_local_stream_buffer_writes(data_store: &Datastore) {
-    println!("### local stream buffer writes ###");
-    if data_store
-        .stream_buffer_writes_tracker
-        .per_stream
-        .is_empty()
-    {
-        println!("    None")
-    } else {
-        for entry in &data_store.stream_buffer_writes_tracker.per_stream {
-            println!(
-                "    stream={}, total_count={}, first=(offset={}, length={}), last=(offset={}, length={}), total_length={}",
-                entry.0,
-                entry.1.len(),
-                entry.1.first().unwrap().1.offset,
-                entry.1.first().unwrap().1.length,
-                entry.1.last().unwrap().1.offset,
-                entry.1.last().unwrap().1.length,
-                entry.1.last().unwrap().1.offset + entry.1.last().unwrap().1.length,
-            );
-        }
-    }
+fn sent_stream_length(frames: &[(f64, QuicFrame)]) -> Option<u64> {
+    // A retransmission can put an earlier range last in the log.
+    frames
+        .iter()
+        .filter_map(|(_, frame)| match frame {
+            QuicFrame::Stream { offset, raw, .. } => {
+                let length = raw.as_ref().and_then(|r| r.payload_length);
+                Some(offset.unwrap_or_default() + length.unwrap_or_default())
+            },
+            _ => None,
+        })
+        .max()
 }
 
-fn print_local_stream_buffer_dropped(data_store: &Datastore) {
-    println!("### local stream buffer dropped ###");
-    if data_store
-        .stream_buffer_dropped_tracker
-        .per_stream
-        .is_empty()
-    {
-        println!("    None")
-    } else {
-        for entry in &data_store.stream_buffer_dropped_tracker.per_stream {
-            println!(
-                "    stream={}, total_count={}, first=(offset={}, length={}), last=(offset={}, length={}), total_length={}",
-                entry.0,
-                entry.1.len(),
-                entry.1.first().unwrap().1.offset,
-                entry.1.first().unwrap().1.length,
-                entry.1.last().unwrap().1.offset,
-                entry.1.last().unwrap().1.length,
-                entry.1.last().unwrap().1.offset + entry.1.last().unwrap().1.length,
-            );
-        }
-    }
+#[test]
+fn retransmission_does_not_shorten_stream() {
+    use qlog::events::RawInfo;
+
+    let frame = |offset| QuicFrame::Stream {
+        stream_id: 4,
+        offset: Some(offset),
+        fin: None,
+        raw: Some(Box::new(RawInfo {
+            payload_length: Some(50),
+            ..Default::default()
+        })),
+    };
+    let frames = [(0.0, frame(0)), (1.0, frame(50)), (2.0, frame(0))];
+    assert_eq!(sent_stream_length(&frames), Some(100));
 }
 
 fn print_tx_stream_frames(data_store: &Datastore) {
@@ -320,19 +315,8 @@ fn print_tx_stream_frames(data_store: &Datastore) {
         println!("    None")
     } else {
         for entry in &data_store.sent_stream_frames {
-            let total = match entry.1.last() {
-                Some((_, QuicFrame::Stream { offset, raw, .. })) => {
-                    let offset = offset.unwrap_or_default();
-                    let length = raw
-                        .clone()
-                        .unwrap_or_default()
-                        .payload_length
-                        .unwrap_or_default();
-                    format!("{}", offset + length)
-                },
-
-                _ => "n/a".to_string(),
-            };
+            let total = sent_stream_length(entry.1)
+                .map_or_else(|| "n/a".to_string(), |len| len.to_string());
 
             println!(
                 "    stream={}, total_count={}, first={:?}, last={:?}, total_length={}",
