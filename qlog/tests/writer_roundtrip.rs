@@ -29,7 +29,7 @@
 //! Each test produces a qlog stream via [`qlog::streamer::QlogStreamer`]
 //! written through the selected [`qlog::writer::QlogCompression`]
 //! variant into a file on disk, then reads the file back via
-//! [`qlog::reader::QlogSeqReader::with_file`] and asserts the header
+//! [`qlog::reader::QlogSeqReader`] and asserts the header
 //! plus at least one event round-tripped.
 //!
 //! These tests do not depend on tokio-quiche or any QUIC connection
@@ -37,6 +37,7 @@
 //! which is the reusable value of owning compression in the qlog
 //! crate.
 
+use std::io::BufReader;
 use std::path::Path;
 use std::time::Instant;
 
@@ -173,6 +174,36 @@ fn roundtrip_none() {
     );
     assert_file_magic(&path, QlogCompression::None);
     assert_roundtrip(&path);
+}
+
+#[test]
+fn record_boundaries_preserve_the_final_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = emit_one_event(QlogCompression::None, dir.path());
+    let bytes = std::fs::read(path).unwrap();
+    let trace = bytes.strip_suffix(b"\n").unwrap();
+
+    for separators in [1, 2, 3] {
+        let mut input = Vec::new();
+        for &byte in trace {
+            if byte == 0x1e {
+                input.extend(std::iter::repeat_n(byte, separators));
+            } else {
+                input.push(byte);
+            }
+        }
+
+        for ending in [b"".as_slice(), b"\n", b"\r\n", b"\x1e"] {
+            input.extend_from_slice(ending);
+            for capacity in [1, 7, input.len()] {
+                let buf = BufReader::with_capacity(capacity, input.as_slice());
+                let mut reader = QlogSeqReader::new(Box::new(buf)).unwrap();
+                assert!(matches!(reader.next(), Some(Event::Qlog(_))));
+                assert!(reader.next().is_none());
+            }
+            input.truncate(input.len() - ending.len());
+        }
+    }
 }
 
 #[cfg(feature = "gzip")]
