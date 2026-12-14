@@ -36,6 +36,8 @@ use tabled::Table;
 use crate::create_file_recursive;
 use crate::reports::events::sqlog_event_list;
 use crate::reports::text::request_timing_table;
+use crate::request_stub::RESET_RECEIVED;
+use crate::request_stub::RESET_SENT;
 use crate::AppConfig;
 use crate::LogFileParseResult;
 use std::io::Write;
@@ -361,14 +363,8 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
         )
         .unwrap();
 
-        // This is a bit weird, we need to get our actual Table and then convert
-        // it back to a builder to pass to HtmlTable.
-        let table: tabled::builder::Builder =
-            request_timing_table(data, config).unwrap().into();
-        let mut reqs = HtmlTable::with_header(Vec::<Vec<String>>::from(table));
-
-        // colorize the table
-        reqs.visit_mut(RequestTableDecorator { i: 0 });
+        let reqs =
+            request_html_table(request_timing_table(data, config).unwrap());
 
         file.write_all(
             inject_table_id_class(
@@ -572,35 +568,40 @@ impl HtmlVisitorMut for QUICClosureTableDecorator {
     }
 }
 
+fn request_html_table(table: Table) -> HtmlTable {
+    let builder: tabled::builder::Builder = table.into();
+    let rows = Vec::<Vec<String>>::from(builder);
+    // Client and server tables omit different columns before the resets.
+    let column = |name: &str| rows.first()?.iter().position(|s| s == name);
+    let decorator = RequestTableDecorator {
+        reset_sent: column(RESET_SENT),
+        reset_received: column(RESET_RECEIVED),
+    };
+    let mut table = HtmlTable::with_header(rows);
+    table.visit_mut(decorator);
+    table
+}
+
 struct RequestTableDecorator {
-    i: usize,
+    reset_sent: Option<usize>,
+    reset_received: Option<usize>,
 }
 
 impl HtmlVisitorMut for RequestTableDecorator {
     fn visit_element_mut(&mut self, e: &mut HtmlElement) -> bool {
         if e.tag() == "tr" {
-            if self.i == 0 {
-                self.i += 1;
-                return true;
-            }
-
             let mut mark_red = false;
             let mut mark_yellow = false;
             let mut mark_green = false;
 
             if let Some(HtmlValue::Elements(kids)) = e.value() {
-                if let Some(reset_sent) = kids.get(24) {
-                    if table_cell_value(reset_sent) != Some("n/a".to_string()) {
-                        mark_yellow = true;
-                    }
-                }
-
-                if let Some(reset_received) = kids.get(25) {
-                    if table_cell_value(reset_received) != Some("n/a".to_string())
-                    {
-                        mark_red = true;
-                    }
-                }
+                let has_reset = |column: usize| {
+                    kids.get(column)
+                        .and_then(table_cell_value)
+                        .is_some_and(|s| s != "n/a")
+                };
+                mark_yellow = self.reset_sent.is_some_and(has_reset);
+                mark_red = self.reset_received.is_some_and(has_reset);
 
                 if let Some(status_code) = kids.get(4) {
                     if let Some(val) = table_cell_value(status_code) {
@@ -655,5 +656,38 @@ impl HtmlVisitorMut for RequestTableDecorator {
         }
 
         true
+    }
+}
+
+#[test]
+fn request_colors_follow_reset_columns() {
+    use crate::request_stub::HttpRequestStub;
+    use crate::request_stub::NaOption;
+    use tabled::settings::object::Columns;
+    use tabled::settings::Disable;
+
+    for color in ["green", "red", "yellow"] {
+        let mut req = HttpRequestStub {
+            status: NaOption::new(Some("200".into())),
+            ..Default::default()
+        };
+        match color {
+            "red" => req.quic_stream_reset_received = Some(Default::default()),
+            "yellow" => req.h2_stream_reset_sent = Some(Default::default()),
+            _ => (),
+        }
+        for mask in 0..8 {
+            let mut table = Table::new([&req]);
+            for (flag, range) in [(1, 26..28), (2, 22..26), (4, 18..22)] {
+                if mask & flag != 0 {
+                    table.with(Disable::column(Columns::new(range)));
+                }
+            }
+            let reqs = request_html_table(table);
+            assert!(
+                reqs.to_string().contains(&format!("class=\"{color}\"")),
+                "{color} mask {mask}"
+            );
+        }
     }
 }

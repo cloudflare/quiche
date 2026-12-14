@@ -49,6 +49,9 @@ pub const SERVER_TX_FIRST_DATA_TX_LAST_DATA: &str =
 pub const CLIENT_PRI: &str = "Client Priority Header";
 pub const SERVER_PRI: &str = "Server Priority Header";
 
+pub(crate) const RESET_SENT: &str = "Reset Stream Sent";
+pub(crate) const RESET_RECEIVED: &str = "Reset Stream Received";
+
 const MAX_PATH_LENGTH: usize = 80;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -317,8 +320,8 @@ impl tabled::Tabled for HttpRequestStub {
             SERVER_TX_FIRST_DATA_TX_LAST_DATA.into(),
             CLIENT_PRI.into(),
             SERVER_PRI.into(),
-            "Reset Stream Sent".into(),
-            "Reset Stream Received".into(),
+            RESET_SENT.into(),
+            RESET_RECEIVED.into(),
             "Stop Sending Sent".into(),
         ]
     }
