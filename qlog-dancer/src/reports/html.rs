@@ -62,16 +62,17 @@ const TABLE_INIT_SCRIPT: &str = r#"
             return;
         }
 
-        const options = {
+        // Optional columns shift the indices. Give DataTables plain sort
+        // values so n/a does not turn a numeric column into a text column.
+        for (const cell of document.querySelectorAll('#request-tables tbody td')) {
+            const value = cell.textContent.trim();
+            cell.dataset.order = value === 'n/a' ? '' : value;
+        }
+
+        new DataTable('table.log-dancer-table', {
             paging: false,
             dom: '<"center" flpti  >'
-        };
-        if (document.getElementById('request-tables')) {
-            options.columnDefs = [
-                {targets: [0,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19], type: 'html-num'}
-            ];
-        }
-        new DataTable('table.log-dancer-table', options);
+        });
     });
 </script>
 "#;
