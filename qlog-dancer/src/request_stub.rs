@@ -121,14 +121,17 @@ pub struct HttpRequestStub {
     pub h2_stream_reset_receive: Option<H2StreamReset>,
 }
 
+struct TransferDurations {
+    upload: NaOption<f64>,
+    download_h2d: NaOption<f64>,
+    download_d2d: NaOption<f64>,
+}
+
 struct ClientDeltaStrings {
     pub discovery_tx_hdr: String,
     pub tx_hdr_rx_hdr: String,
     pub tx_hdr_rx_first_data: String,
     pub tx_hdr_rx_last_data: String,
-    pub download_time_d2d: String,
-    pub download_time_h2d: String,
-    pub upload_time: String,
 }
 
 impl Default for ClientDeltaStrings {
@@ -140,9 +143,6 @@ impl Default for ClientDeltaStrings {
             tx_hdr_rx_hdr: na.to_string(),
             tx_hdr_rx_first_data: na.to_string(),
             tx_hdr_rx_last_data: na.to_string(),
-            download_time_d2d: na.to_string(),
-            download_time_h2d: na.to_string(),
-            upload_time: na.to_string(),
         }
     }
 }
@@ -155,9 +155,6 @@ impl HttpRequestStub {
                 tx_hdr_rx_hdr: d.tx_hdr_rx_hdr.to_string(),
                 tx_hdr_rx_first_data: d.tx_hdr_rx_first_data.to_string(),
                 tx_hdr_rx_last_data: d.tx_hdr_rx_last_data.to_string(),
-                download_time_d2d: d.rx_first_data_rx_last_data.to_string(),
-                download_time_h2d: d.rx_hdr_rx_last_data.to_string(),
-                upload_time: d.tx_first_data_tx_last_data.to_string(),
             },
 
             None => ClientDeltaStrings::default(),
@@ -214,6 +211,7 @@ impl tabled::Tabled for HttpRequestStub {
         let req_end = NaOption::new(req_end);
 
         let client_deltas = self.client_deltas();
+        let durations = self.transfer_durations();
 
         let (
             server_rx_hdr_tx_hdr,
@@ -255,16 +253,16 @@ impl tabled::Tabled for HttpRequestStub {
             req_start.to_string().into(),
             req_end.to_string().into(),
             client_deltas.discovery_tx_hdr.into(),
-            client_deltas.download_time_h2d.into(),
+            durations.download_h2d.to_string().into(),
             self.avg_download_rate_h2d.to_string().into(),
-            client_deltas.download_time_d2d.into(),
+            durations.download_d2d.to_string().into(),
             self.avg_download_rate_d2d.to_string().into(),
             client_deltas.tx_hdr_rx_hdr.into(),
             client_deltas.tx_hdr_rx_first_data.into(),
             client_deltas.tx_hdr_rx_last_data.into(),
             self.client_content_length.to_string().into(),
             self.client_transferred_bytes.to_string().into(),
-            client_deltas.upload_time.into(),
+            durations.upload.to_string().into(),
             self.avg_upload_rate.to_string().into(),
             server_rx_hdr_tx_hdr.into(),
             server_rx_hdr_tx_first_data.into(),
@@ -361,12 +359,42 @@ impl HttpRequestStub {
     }
 
     // input times in milliseconds
+    fn transfer_durations(&self) -> TransferDurations {
+        // Upload follows request DATA and download follows response DATA.
+        // The local send and receive directions reverse at the server.
+        let tx = Self::maybe_time_delta(
+            self.time_first_data_tx,
+            self.time_last_data_tx,
+        );
+        let rx = Self::maybe_time_delta(
+            self.time_first_data_rx,
+            self.time_last_data_rx,
+        );
+        match self.request_actor {
+            RequestActor::Client => TransferDurations {
+                upload: tx,
+                download_d2d: rx,
+                download_h2d: Self::maybe_time_delta(
+                    self.time_first_headers_rx,
+                    self.time_last_data_rx,
+                ),
+            },
+            RequestActor::Server => TransferDurations {
+                upload: rx,
+                download_d2d: tx,
+                download_h2d: Self::maybe_time_delta(
+                    self.time_first_headers_tx,
+                    self.time_last_data_tx,
+                ),
+            },
+        }
+    }
+
     fn maybe_megabits_per_second(
-        start: Option<f64>, end: Option<f64>, bytes: Option<u64>,
+        duration: NaOption<f64>, bytes: Option<u64>,
     ) -> NaOption<f64> {
-        match (end, start, bytes) {
-            (Some(end), Some(start), Some(bytes)) => {
-                let mut total_time = end - start;
+        match (duration.inner, bytes) {
+            (Some(mut total_time), Some(bytes)) => {
                 // there might be only one frame, or it was sent super quick,
                 // clamp to 1ms
                 if total_time == 0.0 {
@@ -387,41 +415,19 @@ impl HttpRequestStub {
     }
 
     pub fn calculate_upload_download_rate(&mut self) {
-        match self.request_actor {
-            RequestActor::Client => {
-                self.avg_upload_rate = Self::maybe_megabits_per_second(
-                    self.time_first_data_tx,
-                    self.time_last_data_tx,
-                    self.client_transferred_bytes.inner,
-                );
-
-                self.avg_download_rate_d2d = Self::maybe_megabits_per_second(
-                    self.time_first_data_rx,
-                    self.time_last_data_rx,
-                    self.server_transferred_bytes.inner,
-                );
-
-                self.avg_download_rate_h2d = Self::maybe_megabits_per_second(
-                    self.time_first_headers_rx,
-                    self.time_last_data_rx,
-                    self.server_transferred_bytes.inner,
-                );
-            },
-
-            RequestActor::Server => {
-                self.avg_upload_rate = Self::maybe_megabits_per_second(
-                    self.time_first_data_rx,
-                    self.time_last_data_rx,
-                    self.client_transferred_bytes.inner,
-                );
-
-                self.avg_download_rate_d2d = Self::maybe_megabits_per_second(
-                    self.time_first_data_tx,
-                    self.time_last_data_tx,
-                    self.server_transferred_bytes.inner,
-                );
-            },
-        }
+        let durations = self.transfer_durations();
+        self.avg_upload_rate = Self::maybe_megabits_per_second(
+            durations.upload,
+            self.client_transferred_bytes.inner,
+        );
+        self.avg_download_rate_d2d = Self::maybe_megabits_per_second(
+            durations.download_d2d,
+            self.server_transferred_bytes.inner,
+        );
+        self.avg_download_rate_h2d = Self::maybe_megabits_per_second(
+            durations.download_h2d,
+            self.server_transferred_bytes.inner,
+        );
     }
 
     fn maybe_time_delta(start: Option<f64>, end: Option<f64>) -> NaOption<f64> {
@@ -433,6 +439,7 @@ impl HttpRequestStub {
     }
 
     pub fn calculate_deltas(&mut self) {
+        let durations = self.transfer_durations();
         match self.request_actor {
             RequestActor::Client => {
                 let discover_tx_hdr = Self::maybe_time_delta(
@@ -455,71 +462,33 @@ impl HttpRequestStub {
                     self.time_last_data_rx,
                 );
 
-                let tx_first_data_tx_last_data = Self::maybe_time_delta(
-                    self.time_first_data_tx,
-                    self.time_last_data_tx,
-                );
-
-                let rx_first_data_rx_last_data = Self::maybe_time_delta(
-                    self.time_first_data_rx,
-                    self.time_last_data_rx,
-                );
-
-                let rx_hdr_rx_last_data = Self::maybe_time_delta(
-                    self.time_first_headers_rx,
-                    self.time_last_data_rx,
-                );
-
                 self.at_client_deltas = Some(RequestAtClientDeltas {
                     discover_tx_hdr,
                     tx_hdr_rx_hdr,
                     tx_hdr_rx_first_data,
                     tx_hdr_rx_last_data,
-                    tx_first_data_tx_last_data,
-                    rx_first_data_rx_last_data,
-                    rx_hdr_rx_last_data,
+                    tx_first_data_tx_last_data: durations.upload,
+                    rx_first_data_rx_last_data: durations.download_d2d,
+                    rx_hdr_rx_last_data: durations.download_h2d,
                 });
             },
 
             RequestActor::Server => {
-                let rx_hdr_tx_hdr = match (
-                    self.time_first_headers_tx,
-                    self.time_first_headers_rx,
-                ) {
-                    (Some(end), Some(start)) => NaOption::new(Some(end - start)),
-
-                    _ => NaOption::<f64>::new(None),
-                };
-
-                let rx_hdr_tx_first_data =
-                    match (self.time_first_data_tx, self.time_first_headers_rx) {
-                        (Some(end), Some(start)) =>
-                            NaOption::new(Some(end - start)),
-
-                        _ => NaOption::<f64>::new(None),
-                    };
-
-                let rx_hdr_tx_last_data =
-                    match (self.time_last_data_tx, self.time_first_headers_rx) {
-                        (Some(end), Some(start)) =>
-                            NaOption::new(Some(end - start)),
-
-                        _ => NaOption::<f64>::new(None),
-                    };
-
-                let tx_first_data_tx_last_data =
-                    match (self.time_last_data_tx, self.time_first_data_tx) {
-                        (Some(end), Some(start)) =>
-                            NaOption::new(Some(end - start)),
-
-                        _ => NaOption::<f64>::new(None),
-                    };
-
+                let start = self.time_first_headers_rx;
                 self.at_server_deltas = Some(RequestAtServerDeltas {
-                    rx_hdr_tx_hdr,
-                    rx_hdr_tx_first_data,
-                    rx_hdr_tx_last_data,
-                    tx_first_data_tx_last_data,
+                    rx_hdr_tx_hdr: Self::maybe_time_delta(
+                        start,
+                        self.time_first_headers_tx,
+                    ),
+                    rx_hdr_tx_first_data: Self::maybe_time_delta(
+                        start,
+                        self.time_first_data_tx,
+                    ),
+                    rx_hdr_tx_last_data: Self::maybe_time_delta(
+                        start,
+                        self.time_last_data_tx,
+                    ),
+                    tx_first_data_tx_last_data: durations.download_d2d,
                 });
             },
         }
@@ -539,11 +508,11 @@ fn download_timing_starts_at_response_headers() {
     req.calculate_deltas();
     req.calculate_upload_download_rate();
 
-    let deltas = req.client_deltas();
-    assert_eq!(deltas.download_time_h2d, "100");
+    let deltas = req.at_client_deltas.unwrap();
+    assert_eq!(deltas.rx_hdr_rx_last_data.inner, Some(100.0));
     assert_eq!(req.avg_download_rate_h2d.inner, Some(10.0));
-    assert_eq!(deltas.tx_hdr_rx_last_data, "200");
-    assert_eq!(deltas.download_time_d2d, "50");
+    assert_eq!(deltas.tx_hdr_rx_last_data.inner, Some(200.0));
+    assert_eq!(deltas.rx_first_data_rx_last_data.inner, Some(50.0));
     assert_eq!(req.avg_download_rate_d2d.inner, Some(20.0));
 }
 
@@ -561,12 +530,26 @@ fn server_request_ends_at_last_data_or_response_headers() {
         ..Default::default()
     };
     assert_eq!(req.fields()[end], "20");
+    assert_eq!(req.fields()[column(UPLOAD_TIME)], "n/a");
+    assert_eq!(req.fields()[column("Download duration (h2d) (ms)")], "n/a");
+
+    req.time_first_data_rx = Some(11.0);
+    req.time_last_data_rx = Some(16.0);
+    req.client_transferred_bytes = NaOption::new(Some(625));
+    req.server_transferred_bytes = NaOption::new(Some(7500));
 
     req.time_first_data_tx = Some(30.0);
     req.time_last_data_tx = Some(50.0);
     req.calculate_deltas();
+    req.calculate_upload_download_rate();
     let fields = req.fields();
     assert_eq!(fields[end], "50");
+    assert_eq!(fields[column(UPLOAD_TIME)], "5");
+    assert_eq!(fields[column(UPLOAD_RATE)], "1");
+    assert_eq!(fields[column("Download duration (h2d) (ms)")], "30");
+    assert_eq!(fields[column("Download rate (h2d) (Mbps)")], "2");
+    assert_eq!(fields[column("Download duration (d2d) (ms)")], "20");
+    assert_eq!(fields[column("Download rate (d2d) (Mbps)")], "3");
     assert_eq!(fields[column("Server Rx Hdr, Tx First Data")], "20");
     assert_eq!(fields[column("Server Rx Hdr, Tx Last Data")], "40");
 }
