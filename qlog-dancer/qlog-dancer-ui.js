@@ -595,11 +595,10 @@ function canvasToPlotCoords(canvasX, canvasY, chartBounds, plotRanges) {
 }
 
 function setupCanvasInteraction(canvasId) {
-    const canvas = document.getElementById(canvasId);
     const state = canvasMap.get(canvasId);
     if (state.interactive) return;
     state.interactive = true;
-
+    const canvas = document.getElementById(canvasId);
     const tooltip = document.getElementById('tooltip');
     let selection = null;
 
