@@ -114,13 +114,19 @@ async function loadLog(event) {
     loading.style.display = "block";
     error.hidden = true;
 
-    // A cancelled read can still resume. Only the latest reader may publish.
-    const reader = file.stream().getReader();
-    activeReader?.cancel();
-    activeReader = reader;
+    // Invalidate the previous read even if opening the new stream fails.
+    const previous = activeReader;
+    activeReader = null;
+    previous?.cancel().catch(cause => {
+        console.warn("Could not cancel previous read", cause);
+    });
+
+    let reader = null;
     let next;
     let ready = false;
     try {
+        reader = file.stream().getReader();
+        activeReader = reader;
         next = new_qlog_dancer(file.name);
         while (true) {
             const { done, value } = await reader.read();
@@ -133,12 +139,15 @@ async function loadLog(event) {
         ready = true;
     } catch (cause) {
         if (reader === activeReader) {
-            error.textContent = `Could not load ${file.name}: ${cause.message}`;
+            // Let the user select the same file again to retry.
+            event.target.value = "";
+            const message = cause?.message ?? cause;
+            error.textContent = `Could not load ${file.name}: ${message}`;
             error.hidden = false;
         }
         return;
     } finally {
-        reader.releaseLock();
+        reader?.releaseLock();
         if (!ready) next?.free();
         if (reader === activeReader) {
             activeReader = null;
