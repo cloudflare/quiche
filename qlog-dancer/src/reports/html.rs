@@ -305,39 +305,48 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
             </div>
         </div>
         <div class="center">
-            <p>This page provides information about the requests & responses in a connection.</p>
-            <p> Each individual table represents an HTTP session with a unique ID. Each session is bound
-            to an SNI and has a version. There can be multiple connections to the same SNI depending on the
-            client's behaviour.</p>
-            <p>In each table, a single row represents a request & response. The columns expressing different properties:</p>
+            <p>Each table shows one HTTP session. Each row pairs a request with its response.</p>
             <details>
-                <Summary>Click to expand</Summary>
-                <p>
+                <summary>How to read the request columns</summary>
+                <p>Times are in milliseconds at the endpoint that recorded the trace.
+                A client sends the request and receives the response. A server receives the
+                request and sends the response. Tx means sent and Rx means received.</p>
+                <p>The first response HEADERS can be informational, such as 103 Early Hints.
+                A single DATA frame gives a duration of zero. For rate calculations only,
+                the report uses 1 ms for a zero duration. Missing measurements appear as n/a.</p>
                 <ul>
-                    <li><strong>ID</strong> - the stream ID of the request & response</li>
-                    <li><strong>Method</strong> - the request Method</li>
-                    <li><strong>Host</strong> - the request Host (or authority). Due to connection coalescing, this value can be dfifferent from the session SNI</li>
-                    <li><strong>Path</strong> - the request Path</li>
-                    <li><strong>Status</strong> - the response Status</li>
-                    <li><strong>Response Content-Length</strong> - for downloads; the value of the response Content-Length, if any. A response can omit this header. </li>
-                    <li><strong>Response Transferred</strong> - for downloads; the actual number of bytes of response that were received. This can be less than Response Content-Length, indicating that the request or connection was terminated early.</li>
-                    <li><strong>Download Duration (d2d) (ms)</strong> - the time duration between receiving the first and last DATA frame. This can be 0 for various reasons.</li>
-                    <li><strong>Download Rate (d2d) (Mbps)</strong> - the download rate, in megabits/s, between first and last DATA frames. This number has caveats - can be very high if data size or durations are small.</li>
-                    <li><strong>Download Duration (h2d) (ms)</strong> - the time duration between receiving the first HEADERS and last DATA frame. This can be 0 for various reasons.</li>
-                    <li><strong>Dowload Rate (h2d) (Mbps)</strong> - the download rate, in megabits/s, between first HEADERS and last DATA frames. This number has caveats - can be very high if data size or durations are small.</li>
-                    <li><strong>Client Tx Hdr, Rx First Data</strong> - the duration between the client sending a HEADERS frame, and the first DATA frame being received. This is analagous to TTFB.</li>
-                    <li><strong>Client Tx Hdr, Rx Last Data</strong> - the duration between the client sending a HEADERS frame, and the last DATA frame being received. This is analagous to TTLB.</li>
-                    <li><strong>Request Content-Length</strong> - for uploads; the value of the request Content-Length, if any. A request can omit this header. </li>
-                    <li><strong>Request Transferred</strong> - for uploads; the actual number of bytes of request that were sent. This can be less than Request Content-Length, indicating that the request or connection was terminated early.</li>
-                    <li><strong>Upload Duration (ms)</strong> - the time duration between sending the first and last DATA frame. This can be 0 for various reasons.</li>
-                    <li><strong>Upload Rate (Mbps)</strong> - the upload rate, in megabits/s, between first and last DATA frames. This number has caveats - can be very high if data size or durations are small.</li>
-                    <li><strong>Client Priority Header</strong> - the value of the RFC 9218 request Priority header, if any.</li>
-                    <li><strong>Server Priority Header</strong> - the value of the RFC 9218 response Priority header, if any.</li>
-                    <li><strong>Reset Stream Sent</strong> - the value of the error code in a Reset Stream, if sent.</li>
-                    <li><strong>Reset Stream Received</strong> - the value of the error code in a Reset Stream, if received.</li>
-                    <li><strong>Stop Sending Sent</strong> - the value of the error code in a Stop Sending, if sent.</li>
+                    <li><strong>ID</strong> - the stream ID.</li>
+                    <li><strong>Method</strong> - the HTTP request method.</li>
+                    <li><strong>Host</strong> - the request host or authority. Connection coalescing can make this differ from the session SNI.</li>
+                    <li><strong>Path</strong> - the request path.</li>
+                    <li><strong>Status</strong> - the response status code.</li>
+                    <li><strong>Response Content-Length (bytes)</strong> - the length declared in the response, if present.</li>
+                    <li><strong>Response Transferred (bytes)</strong> - response body bytes recorded in the trace.</li>
+                    <li><strong>Request Discovered Time</strong> - when the client discovered the request, if available in NetLog.</li>
+                    <li><strong>Request Start Time</strong> - the first request HEADERS.</li>
+                    <li><strong>Request End Time</strong> - the last response DATA, or the first response HEADERS if no response DATA was recorded.</li>
+                    <li><strong>Stalled duration (ms)</strong> - from request discovery to the first request HEADERS.</li>
+                    <li><strong>Download duration (h2d) (ms)</strong> - from the first response HEADERS to the last response DATA.</li>
+                    <li><strong>Download rate (h2d) (Mbps)</strong> - response body megabits per second over the headers-to-data interval.</li>
+                    <li><strong>Download duration (d2d) (ms)</strong> - from the first to the last response DATA.</li>
+                    <li><strong>Download rate (d2d) (Mbps)</strong> - response body megabits per second over the data-to-data interval.</li>
+                    <li><strong>Client Tx Hdr, Rx Hdr</strong> - from sending request HEADERS to receiving the first response HEADERS.</li>
+                    <li><strong>Client Tx Hdr, Rx First Data</strong> - from sending request HEADERS to receiving the first response DATA.</li>
+                    <li><strong>Client Tx Hdr, Rx Last Data</strong> - from sending request HEADERS to receiving the last response DATA.</li>
+                    <li><strong>Request Content-Length</strong> - the length declared in the request, if present.</li>
+                    <li><strong>Request Transferred</strong> - request body bytes recorded in the trace.</li>
+                    <li><strong>Upload duration (ms)</strong> - from the first to the last request DATA.</li>
+                    <li><strong>Upload rate (Mbps)</strong> - request body megabits per second over the upload interval.</li>
+                    <li><strong>Server Rx Hdr, Tx Hdr</strong> - from receiving request HEADERS to sending the first response HEADERS.</li>
+                    <li><strong>Server Rx Hdr, Tx First Data</strong> - from receiving request HEADERS to sending the first response DATA.</li>
+                    <li><strong>Server Rx Hdr, Tx Last Data</strong> - from receiving request HEADERS to sending the last response DATA.</li>
+                    <li><strong>Server Tx First Data, Tx Last Data (Download time)</strong> - from sending the first to the last response DATA.</li>
+                    <li><strong>Client Priority Header</strong> - the request Priority header, if present.</li>
+                    <li><strong>Server Priority Header</strong> - the response Priority header, if present.</li>
+                    <li><strong>Reset Stream Sent</strong> - the error code in a stream reset sent by this endpoint.</li>
+                    <li><strong>Reset Stream Received</strong> - the error code in a stream reset received by this endpoint.</li>
+                    <li><strong>Stop Sending Sent</strong> - the error code in a STOP_SENDING frame sent by this endpoint.</li>
                 </ul>
-                </p>
             </details>
         </div>
         <div id="tables" style="visibility: hidden;">
