@@ -45,7 +45,18 @@ use crate::LogFileData;
 pub fn request_timing_table(
     lf: &LogFileData, config: &AppConfig,
 ) -> Option<Table> {
-    let mut table = Table::new(lf.datastore.http_requests.values());
+    request_table(lf, config, false)
+}
+
+pub(super) fn request_table(
+    lf: &LogFileData, config: &AppConfig, csv: bool,
+) -> Option<Table> {
+    let requests = lf.datastore.http_requests.values();
+    let mut table = if csv {
+        Table::new(requests.map(CsvRequest))
+    } else {
+        Table::new(requests)
+    };
     table.with(Modify::new(Segment::all()).with(Alignment::right()));
 
     if config.report_omit_upload {

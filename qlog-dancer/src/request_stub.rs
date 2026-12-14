@@ -184,22 +184,8 @@ impl HttpRequestStub {
             },
         }
     }
-}
 
-impl tabled::Tabled for HttpRequestStub {
-    const LENGTH: usize = 31;
-
-    fn fields(&self) -> Vec<Cow<'_, str>> {
-        let mut path = self.path.to_string();
-        if path.len() > MAX_PATH_LENGTH {
-            let mut end = MAX_PATH_LENGTH;
-            while !path.is_char_boundary(end) {
-                end -= 1;
-            }
-            path.truncate(end);
-            path.push_str("<snip>");
-        }
-
+    fn fields_with_path(&self, path: String) -> Vec<Cow<'_, str>> {
         let req_start = match self.request_actor {
             RequestActor::Client => self.time_first_headers_tx,
             RequestActor::Server => self.time_first_headers_rx,
@@ -289,6 +275,38 @@ impl tabled::Tabled for HttpRequestStub {
             stop_sending_sent.into(),
         ]
     }
+}
+
+// CSV exports must distinguish requests with the same display prefix.
+pub(crate) struct CsvRequest<'a>(pub &'a HttpRequestStub);
+
+impl tabled::Tabled for CsvRequest<'_> {
+    const LENGTH: usize = HttpRequestStub::LENGTH;
+
+    fn fields(&self) -> Vec<Cow<'_, str>> {
+        self.0.fields_with_path(self.0.path.to_string())
+    }
+
+    fn headers() -> Vec<Cow<'static, str>> {
+        HttpRequestStub::headers()
+    }
+}
+
+impl tabled::Tabled for HttpRequestStub {
+    const LENGTH: usize = 31;
+
+    fn fields(&self) -> Vec<Cow<'_, str>> {
+        let mut path = self.path.to_string();
+        if path.len() > MAX_PATH_LENGTH {
+            let mut end = MAX_PATH_LENGTH;
+            while !path.is_char_boundary(end) {
+                end -= 1;
+            }
+            path.truncate(end);
+            path.push_str("<snip>");
+        }
+        self.fields_with_path(path)
+    }
 
     fn headers() -> Vec<Cow<'static, str>> {
         vec![
@@ -340,6 +358,7 @@ fn request_table_preserves_utf8_at_path_limit() {
     let headers = HttpRequestStub::headers();
     let path = headers.iter().position(|h| h == "Path").unwrap();
     assert_eq!(fields[path], format!("{prefix}<snip>"));
+    assert_eq!(CsvRequest(&req).fields()[path], format!("{prefix}é"));
     assert_eq!(fields.len(), HttpRequestStub::LENGTH);
     assert_eq!(headers.len(), HttpRequestStub::LENGTH);
 }

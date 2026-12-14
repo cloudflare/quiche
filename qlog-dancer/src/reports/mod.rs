@@ -35,7 +35,9 @@ use crate::LogFileParseResult;
 pub fn report(log_file: &LogFileParseResult, config: &AppConfig) {
     if config.report_text {
         for data in &log_file.data {
-            if let Some(table) = text::request_timing_table(data, config) {
+            if let Some(table) =
+                text::request_table(data, config, config.report_text_csv)
+            {
                 println!(
                     "Request timing table for session ID: {:?}, app proto: {:?}, host: {:?}",
                     data.datastore.session_id.unwrap_or(-1),
