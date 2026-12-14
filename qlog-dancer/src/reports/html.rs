@@ -41,9 +41,9 @@ use crate::LogFileParseResult;
 use std::io::Write;
 
 const HTML_INCLUDES: &str = r#"
-<script src="https://code.jquery.com/jquery-3.7.0.js"></script>
-<script src="https://cdn.datatables.net/1.13.7/js/jquery.dataTables.min.js"></script>
-<script src="https://cdn.datatables.net/1.13.7/js/dataTables.bootstrap5.min.js"></script>
+<script defer src="https://code.jquery.com/jquery-3.7.0.js"></script>
+<script defer src="https://cdn.datatables.net/1.13.7/js/jquery.dataTables.min.js"></script>
+<script defer src="https://cdn.datatables.net/1.13.7/js/dataTables.bootstrap5.min.js"></script>
 <link rel="stylesheet" type="text/css" href="https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/5.3.0/css/bootstrap.min.css">
 <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.7/css/dataTables.bootstrap5.min.css">
 <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.7/css/jquery.dataTables.min.css">
@@ -51,53 +51,27 @@ const HTML_INCLUDES: &str = r#"
 
 const TABLE_INIT_SCRIPT: &str = r#"
 <script type="text/javascript">
-    window.addEventListener("load", (event) => {
-
-        let prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        let html = document.querySelector('html');
-
+    window.addEventListener("DOMContentLoaded", () => {
+        const prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        const html = document.documentElement;
         html.classList.add(prefers);
         html.setAttribute('data-bs-theme', prefers);
 
-        new DataTable('table.log-dancer-table',
-        {
+        // Local reports remain readable when the CDN is unavailable.
+        if (typeof DataTable !== 'function') {
+            return;
+        }
+
+        const options = {
             paging: false,
             dom: '<"center" flpti  >'
-        });
-
-        let loading = document.getElementById("loading");
-        loading.style.visibility = 'hidden';
-
-        let tables = document.getElementById("tables");
-        tables.style.visibility = 'visible';
-    });
-</script>
-"#;
-
-const REQUEST_TABLE_INIT_SCRIPT: &str = r#"
-<script type="text/javascript">
-    window.addEventListener("load", (event) => {
-
-        let prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        let html = document.querySelector('html');
-
-        html.classList.add(prefers);
-        html.setAttribute('data-bs-theme', prefers);
-
-        new DataTable('table.log-dancer-table',
-        {
-            paging: false,
-            dom: '<"center" flpti  >',
-            columnDefs: [
+        };
+        if (document.getElementById('request-tables')) {
+            options.columnDefs = [
                 {targets: [0,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19], type: 'html-num'}
-            ]
-        });
-
-        let loading = document.getElementById("loading");
-        loading.style.visibility = 'hidden';
-
-        let tables = document.getElementById("tables");
-        tables.style.visibility = 'visible';
+            ];
+        }
+        new DataTable('table.log-dancer-table', options);
     });
 </script>
 "#;
@@ -291,19 +265,13 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
     let mut file = create_file_recursive(&filename).unwrap();
 
     file.write_all(HTML_INCLUDES.as_bytes()).unwrap();
-    file.write_all(REQUEST_TABLE_INIT_SCRIPT.as_bytes())
-        .unwrap();
+    file.write_all(TABLE_INIT_SCRIPT.as_bytes()).unwrap();
     file.write_all(SESSIONS_STYLES.as_bytes()).unwrap();
     file.write_all(
         r#"<html>
     <head><head>
     <body>
         <h1 class="center">Summary of All HTTP Requests</h1>
-        <div class="center" id="loading">
-            <strong>Loading data...</strong>
-            <div class="spinner-border" role="status">
-            </div>
-        </div>
         <div class="center">
             <p>This page provides information about the requests & responses in a connection.</p>
             <p> Each individual table represents an HTTP session with a unique ID. Each session is bound
@@ -340,7 +308,7 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
                 </p>
             </details>
         </div>
-        <div id="tables" style="visibility: hidden;">
+        <div id="request-tables">
             "#
             .as_bytes(),
     )
