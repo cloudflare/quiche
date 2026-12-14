@@ -96,7 +96,7 @@ pub fn plot_cc_plot<'a>(
 ) -> ChartContext<'a, CanvasBackend, Cartesian2d<RangedCoordf64, RangedCoordu64>>
 {
     let root =
-        make_chart_canvas_area(&canvas_id, params.colors, params.chart_margin);
+        make_chart_canvas_area(canvas_id, params.colors, params.chart_margin);
 
     let cwnd_y_max = if let Some(y_max) = params.cwnd_y_max {
         y_max
@@ -129,7 +129,7 @@ fn draw_cc_updates<DB: DrawingBackend>(
         let text_width = name.len() as i32 * 6; // Rough estimate
         let text_height = 12;
 
-        return EmptyElement::at((x, y))
+        EmptyElement::at((x, y))
             //+ Circle::new((0, 0), 1, ShapeStyle::from(color).filled())
             + Rectangle::new([(1, -2), (1 + text_width, text_height)],
                         WHITE.mix(0.7).filled()) // 0.7 alpha for transparency
@@ -137,7 +137,7 @@ fn draw_cc_updates<DB: DrawingBackend>(
                 name.to_owned(),
                 (1, 0),
                 ("sans-serif", 12.0).into_font().color(&color),
-            );
+            )
     };
 
     let mut woggle = vec![0];

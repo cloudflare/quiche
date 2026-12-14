@@ -140,13 +140,13 @@ impl<T, U> ChartInfo<T, U> {
     }
 }
 
-impl<T, U> Into<JsValue> for ChartInfo<T, U>
+impl<T, U> From<ChartInfo<T, U>> for JsValue
 where
     T: serde::Serialize,
     U: serde::Serialize,
 {
-    fn into(self) -> JsValue {
-        serde_wasm_bindgen::to_value(&(self.chart_bounds, self.plot_ranges))
+    fn from(info: ChartInfo<T, U>) -> Self {
+        serde_wasm_bindgen::to_value(&(info.chart_bounds, info.plot_ranges))
             .unwrap()
     }
 }
@@ -369,7 +369,7 @@ impl QlogDancerWeb {
             };
 
             let chart =
-                plot_main_plot(&params, &self.display_name, ss, &mp_canvas_id);
+                plot_main_plot(&params, &self.display_name, ss, mp_canvas_id);
 
             self.mp_chart_info = Some(ChartInfo::new(&chart));
         }
@@ -402,7 +402,7 @@ impl QlogDancerWeb {
                 display_minor_lines: false,
             };
 
-            let chart = plot_cc_plot(&params, ss, &self.ds, &cc_canvas_id);
+            let chart = plot_cc_plot(&params, ss, &self.ds, cc_canvas_id);
 
             self.cc_chart_info = Some(ChartInfo::new(&chart));
         }
@@ -435,7 +435,7 @@ impl QlogDancerWeb {
                 display_minor_lines: false,
             };
 
-            let chart = plot_rtt_plot(&params, ss, &rtt_canvas_id);
+            let chart = plot_rtt_plot(&params, ss, rtt_canvas_id);
             self.rtt_chart_info = Some(ChartInfo::new(&chart));
         }
     }

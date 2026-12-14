@@ -521,7 +521,7 @@ pub fn plot_main_plot<'a>(
 ) -> ChartContext<'a, CanvasBackend, Cartesian2d<RangedCoordf64, RangedCoordu64>>
 {
     let root =
-        make_chart_canvas_area(&canvas_id, params.colors, params.chart_margin);
+        make_chart_canvas_area(canvas_id, params.colors, params.chart_margin);
 
     let stream_y_max = if let Some(y_max) = params.clamp.stream_y_max {
         y_max
