@@ -447,11 +447,17 @@ function toggleSparks() {
     }
 }
 
-let eventTable;
+const eventTableSelector = "#events-container table.log-dancer-table";
 
-function resetEvents() {
-    eventTable?.destroy();
-    eventTable = null;
+function resetEvents(table = document.querySelector(eventTableSelector)) {
+    if (table && typeof DataTable === "function") {
+        try {
+            // A constructor can register the table before an init callback throws.
+            new DataTable.Api(table).destroy(true);
+        } catch (cause) {
+            console.warn("Could not dispose of event table controls", cause);
+        }
+    }
     document.getElementById("events-container").replaceChildren();
     document.getElementById("events-loading").style.display = "none";
 }
@@ -481,10 +487,18 @@ async function render_events_table() {
     try {
         trace.populate_event_table("events-container");
         if (typeof DataTable === "function") {
-            eventTable = new DataTable("#events-container table.log-dancer-table", {
-                paging: false,
-                dom: '<"center" flpti  >',
-            });
+            const table = document.querySelector(eventTableSelector);
+            try {
+                new DataTable(table, {
+                    paging: false,
+                    dom: '<"center" flpti  >',
+                });
+            } catch (cause) {
+                // DataTables may already have moved rows into its own wrapper.
+                console.warn("Showing events without DataTables", cause);
+                resetEvents(table);
+                trace.populate_event_table("events-container");
+            }
         }
     } catch (cause) {
         drawn.events = false;
