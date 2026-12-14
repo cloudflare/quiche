@@ -574,7 +574,7 @@ impl HtmlVisitorMut for QUICClosureTableDecorator {
 
 fn request_html_table(table: Table) -> HtmlTable {
     let builder: tabled::builder::Builder = table.into();
-    let rows = Vec::<Vec<String>>::from(builder);
+    let mut rows = Vec::<Vec<String>>::from(builder);
     // Client and server tables omit different columns before the resets.
     let column = |name: &str| rows.first()?.iter().position(|s| s == name);
     let decorator = RequestTableDecorator {
@@ -585,9 +585,33 @@ fn request_html_table(table: Table) -> HtmlTable {
         reset_sent: column(RESET_SENT),
         reset_received: column(RESET_RECEIVED),
     };
+    // table_to_html writes cells verbatim. Keep the path and its <snip>
+    // suffix visible as text in the generated report.
+    if let Some(path) = column("Path") {
+        for row in rows.iter_mut().skip(1) {
+            row[path] = row[path]
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+        }
+    }
     let mut table = HtmlTable::with_header(rows);
     table.visit_mut(decorator);
     table
+}
+
+#[test]
+fn request_html_preserves_path_text() {
+    use crate::request_stub::HttpRequestStub;
+    use crate::request_stub::NaOption;
+
+    let req = HttpRequestStub {
+        path: NaOption::new(Some(format!("/?a=1&b={}", "x".repeat(80)))),
+        ..Default::default()
+    };
+    let html = request_html_table(Table::new([&req])).to_string();
+    assert!(html.contains("/?a=1&amp;b="));
+    assert!(html.contains("&lt;snip&gt;"));
 }
 
 struct RequestTableDecorator {
