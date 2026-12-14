@@ -32,6 +32,7 @@ enum Record {
     Preamble,
     Header,
     Event,
+    Complete,
 }
 
 #[derive(Default)]
@@ -48,24 +49,45 @@ impl SqlogChunks {
             // of a chunk continues the previous one, even across many reads.
             if i != 0 {
                 self.record = match self.record {
-                    Record::Preamble => Record::Header,
-                    Record::Header if self.partial.trim_ascii().is_empty() =>
-                        Record::Header,
-                    _ => Record::Event,
+                    Record::Preamble | Record::Header => Record::Header,
+                    Record::Event | Record::Complete => Record::Event,
                 };
                 self.partial.clear();
             }
 
-            self.partial.extend_from_slice(part);
-            // process_chunk has no EOF signal. Emit a complete final object
-            // eagerly, but a closing brace can also end a nested value.
-            if matches!(self.record, Record::Event) &&
-                part.trim_ascii_end().ends_with(b"}")
-            {
-                if let Some(event) = parse_event(&self.partial) {
+            match self.record {
+                Record::Header => {
+                    // The browser only needs to know that a header was present.
+                    if !part.trim_ascii().is_empty() {
+                        self.record = Record::Complete;
+                    }
+                    continue;
+                },
+                Record::Preamble | Record::Complete => continue,
+                Record::Event => (),
+            }
+
+            // Borrow complete records directly from the chunk. Only join
+            // slices when the event started in a previous read.
+            let bytes = if self.partial.is_empty() {
+                part
+            } else {
+                self.partial.extend_from_slice(part);
+                &self.partial
+            };
+
+            // There is no EOF signal. A closing brace can also end a nested
+            // value, so keep the fragment if parsing is still incomplete.
+            if part.trim_ascii_end().ends_with(b"}") {
+                if let Some(event) = parse_event(bytes) {
                     self.events.push(event);
                     self.partial.clear();
+                    self.record = Record::Complete;
+                    continue;
                 }
+            }
+            if self.partial.is_empty() {
+                self.partial.extend_from_slice(part);
             }
         }
     }
@@ -117,4 +139,22 @@ fn skips_invalid_records_and_repeated_separators() {
     assert!(decoder.try_read_event(b"{").is_err());
     decoder.try_read_event(event).unwrap();
     assert_eq!(decoder.events.len(), 2);
+}
+
+#[test]
+fn only_fragmented_events_need_buffering() {
+    let mut decoder = SqlogChunks::default();
+    decoder.process_chunk(b"preamble\x1e{");
+    decoder.process_chunk(b"}\n\x1e");
+    let event = br#"{"time":1,"name":"test:note","data":{}}"#;
+    decoder.process_chunk(event);
+    assert_eq!(decoder.events.len(), 1);
+    assert_eq!(decoder.partial.capacity(), 0);
+
+    decoder.process_chunk(b"\x1e");
+    decoder.process_chunk(&event[..10]);
+    assert_eq!(decoder.partial, &event[..10]);
+    decoder.process_chunk(&event[10..]);
+    assert_eq!(decoder.events.len(), 2);
+    assert!(decoder.partial.is_empty());
 }
