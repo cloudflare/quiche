@@ -377,6 +377,26 @@ fn is_bidi(stream_id: u64) -> bool {
     (stream_id & 0x2) == 0
 }
 
+#[test]
+fn transport_limits_need_an_initiator() {
+    let mut ds = Datastore::default();
+    for (initiator, limit) in [
+        (Some(TransportInitiator::Local), 10),
+        (None, 20),
+        (Some(TransportInitiator::Remote), 30),
+    ] {
+        ds.consume_qlog_transport_parameters_set(
+            &qlog::events::quic::ParametersSet {
+                initiator,
+                initial_max_data: Some(limit),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(ds.sent_max_data, [(0.0, 10)]);
+    assert_eq!(ds.received_max_data, [(0.0, 30)]);
+}
+
 impl Datastore {
     pub fn consume_netlog_event(
         &mut self, session_start_time: u64, ev_hdr: &netlog::EventHeader,
@@ -1218,7 +1238,8 @@ impl Datastore {
                 }
             },
 
-            _ => unimplemented!(),
+            // Without an initiator we cannot attribute limits to either peer.
+            None => (),
         }
     }
 

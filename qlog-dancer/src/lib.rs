@@ -150,6 +150,28 @@ pub struct VantagePointTypeShim {
     pub inner: qlog::VantagePointType,
 }
 
+impl VantagePointTypeShim {
+    fn require_endpoint(&self) -> Result<(), &'static str> {
+        match self.inner {
+            qlog::VantagePointType::Client | qlog::VantagePointType::Server =>
+                Ok(()),
+            _ => Err("qlog-dancer requires a client or server vantage point"),
+        }
+    }
+}
+
+#[test]
+fn only_endpoint_vantage_points_can_label_traffic() {
+    use qlog::VantagePointType::*;
+
+    for inner in [Client, Server] {
+        assert!(VantagePointTypeShim { inner }.require_endpoint().is_ok());
+    }
+    for inner in [Unknown, Network] {
+        assert!(VantagePointTypeShim { inner }.require_endpoint().is_err());
+    }
+}
+
 impl Default for VantagePointTypeShim {
     fn default() -> Self {
         VantagePointTypeShim {
@@ -195,7 +217,8 @@ pub fn parse_log_file(
             println!("parsing qlog as JSON...");
             let mark = std::time::Instant::now();
             let qlog = read_qlog_from_file(config.file.clone())?;
-            let vp = qlog.traces[0].vantage_point.clone().unwrap_or_default().ty;
+            let trace = qlog.traces.first().ok_or("qlog contains no traces")?;
+            let vp = trace.vantage_point.clone().unwrap_or_default().ty;
 
             let details = LogFileDetails {
                 file_schema: qlog.file_schema.clone(),
@@ -205,18 +228,19 @@ pub fn parse_log_file(
             };
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
+            details.qlog_vantage_point_type.require_endpoint()?;
             println!("populating datastore...");
             let mark = std::time::Instant::now();
             // TODO: support more than one trace in a file
             let datastore = Datastore::with_qlog_events(
-                &qlog.traces[0].events,
+                &trace.events,
                 &details.qlog_vantage_point_type.inner,
                 !config.ignore_acks,
             );
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
             let raw = RawLogEvents::QlogJson {
-                events: qlog.traces[0].events.clone(),
+                events: trace.events.clone(),
             };
 
             Ok(LogFileParseResult {
@@ -233,6 +257,7 @@ pub fn parse_log_file(
 
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
+            details.qlog_vantage_point_type.require_endpoint()?;
             println!("populating datastore...");
             let mark = std::time::Instant::now();
             let events: Vec<qlog::reader::Event> =
@@ -314,10 +339,16 @@ pub fn read_qlog_from_file<P: AsRef<Path>>(
 pub fn qlog_seq_reader(
     config: &AppConfig,
 ) -> Result<(QlogSeqReader<'static>, LogFileDetails), Box<dyn Error>> {
-    let qlog_reader =
-        QlogSeqReader::with_file(config.file.clone()).map_err(|e| {
+    let qlog_reader = if config.file.ends_with(".qlog") {
+        // The CLI retries JSON-SEQ on plain .qlog files. with_file rejects
+        // that suffix before checking the header.
+        let reader = BufReader::new(File::open(&config.file)?);
+        QlogSeqReader::new(Box::new(reader))?
+    } else {
+        QlogSeqReader::with_file(&config.file).map_err(|e| {
             std::io::Error::other(format!("problem reading file! {}", e))
-        })?;
+        })?
+    };
 
     let vp = qlog_reader
         .qlog
