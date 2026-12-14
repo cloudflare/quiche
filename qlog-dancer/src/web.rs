@@ -377,25 +377,22 @@ impl QlogDancerWeb {
 
     #[wasm_bindgen]
     pub fn get_chart_info(&self, canvas_id: &str) -> JsValue {
+        // Some plots draw without publishing interactive bounds.
         match canvas_id {
-            "overview_canvas" =>
-                self.mp_chart_info.expect("canvas exists").into(),
-            "rtt_canvas" => self.rtt_chart_info.expect("canvas exists").into(),
-            "cc_canvas" => self.cc_chart_info.expect("canvas exists").into(),
-            "flow_control_canvas" =>
-                self.fc_chart_info.expect("canvas exists").into(),
-            "pkt-rx-canvas" =>
-                self.pkt_rx_chart_info.expect("canvas exists").into(),
-            "pkt-tx-canvas" =>
-                self.pkt_tx_chart_info.expect("canvas exists").into(),
+            "overview_canvas" => self.mp_chart_info.map(Into::into),
+            "rtt_canvas" => self.rtt_chart_info.map(Into::into),
+            "cc_canvas" => self.cc_chart_info.map(Into::into),
+            "flow_control_canvas" => self.fc_chart_info.map(Into::into),
+            "pkt-rx-canvas" => self.pkt_rx_chart_info.map(Into::into),
+            "pkt-tx-canvas" => self.pkt_tx_chart_info.map(Into::into),
             "pkt-tx-counts-canvas" =>
-                self.pkt_tx_counts_chart_info.expect("canvas exists").into(),
-            "pkt-tx-delta-canvas" =>
-                self.pkt_tx_delta_chart_info.expect("canvas exists").into(),
+                self.pkt_tx_counts_chart_info.map(Into::into),
+            "pkt-tx-delta-canvas" => self.pkt_tx_delta_chart_info.map(Into::into),
             "pkt-tx-pacing-canvas" =>
-                self.pkt_tx_pacing_chart_info.expect("canvas exists").into(),
-            _ => JsValue::null(),
+                self.pkt_tx_pacing_chart_info.map(Into::into),
+            _ => None,
         }
+        .unwrap_or_else(JsValue::null)
     }
 
     #[wasm_bindgen]

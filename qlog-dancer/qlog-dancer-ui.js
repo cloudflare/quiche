@@ -606,8 +606,18 @@ function setupCanvasInteraction(canvasId) {
         const rect = canvas.getBoundingClientRect();
         const x = event.clientX - rect.left;
         const y = event.clientY - rect.top;
-        const [bounds, ranges] = qlog_dancer.get_chart_info(canvasId);
-        return { x, y, plot: canvasToPlotCoords(x, y, bounds, ranges) };
+        const info = qlog_dancer.get_chart_info(canvasId);
+        if (!info || !rect.width || !rect.height) return { x, y, plot: null };
+
+        // The selection rectangle uses CSS pixels, but the plot bounds are
+        // measured in the canvas drawing buffer.
+        const [bounds, ranges] = info;
+        const plot = canvasToPlotCoords(
+            x * canvas.width / rect.width,
+            y * canvas.height / rect.height,
+            bounds, ranges
+        );
+        return { x, y, plot };
     }
 
     function cancelSelection() {
