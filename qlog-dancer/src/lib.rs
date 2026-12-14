@@ -432,6 +432,8 @@ pub mod plots;
 pub mod reports;
 pub mod request_stub;
 pub mod seriesstore;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod sqlog_chunks;
 pub mod trackers;
 #[cfg(target_arch = "wasm32")]
 pub mod web;

@@ -224,9 +224,7 @@ pub fn new_qlog_dancer(display_name: &str) -> QlogDancerWeb {
         ds,
         ss: None,
         display_name: display_name.into(),
-        partial: vec![],
-        log_info: None,
-        qlog_events: vec![],
+        chunks: Default::default(),
 
         mp_chart_info: None,
         cc_chart_info: None,
@@ -245,9 +243,7 @@ pub struct QlogDancerWeb {
     display_name: String,
     ds: Datastore,
     ss: Option<SeriesStore>,
-    partial: Vec<u8>,
-    log_info: Option<Vec<u8>>,
-    qlog_events: Vec<qlog::reader::Event>,
+    chunks: crate::sqlog_chunks::SqlogChunks,
 
     mp_chart_info: Option<ChartInfo<f32, u64>>,
     cc_chart_info: Option<ChartInfo<f32, u64>>,
@@ -264,37 +260,7 @@ pub struct QlogDancerWeb {
 impl QlogDancerWeb {
     #[wasm_bindgen]
     pub fn process_chunk(&mut self, chunk: &[u8]) {
-        let mut s = chunk.split(|f| *f == b'');
-
-        if self.log_info.is_none() {
-            // null value, ignore it
-            s.next();
-
-            if let Some(info) = s.next() {
-                self.log_info = Some(info.to_vec());
-            }
-        }
-
-        for obj in s {
-            if !self.partial.is_empty() {
-                self.partial.extend_from_slice(obj);
-
-                // ignore result as we'll give up either way.
-                // TODO: clone needed to appease borrow checker
-                let _ = self.try_read_event(&self.partial.clone());
-
-                self.partial.clear();
-            } else {
-                // Try to parse the bytes we have. This might fail because
-                // the event is unknown, or because the reader only gave us
-                // a partial string. Always try to recover from partial
-                // strings by storing it and retrying later when we have
-                // more data available.
-                if self.try_read_event(obj).is_err() && !obj.ends_with(b"}}") {
-                    self.partial = obj.to_vec();
-                };
-            }
-        }
+        self.chunks.process_chunk(chunk);
     }
 
     #[wasm_bindgen]
@@ -314,23 +280,7 @@ impl QlogDancerWeb {
     }
 
     pub fn try_read_event(&mut self, buf: &[u8]) -> Result<(), String> {
-        let r: serde_json::Result<qlog::events::Event> =
-            serde_json::from_slice(buf);
-
-        if let Ok(event) = r {
-            self.qlog_events.push(qlog::reader::Event::Qlog(event));
-            return Ok(());
-        }
-
-        let r: serde_json::Result<qlog::events::JsonEvent> =
-            serde_json::from_slice(buf);
-
-        if let Ok(event) = r {
-            self.qlog_events.push(qlog::reader::Event::Json(event));
-            return Ok(());
-        }
-
-        Err("not read".to_string())
+        self.chunks.try_read_event(buf)
     }
 
     #[wasm_bindgen]
@@ -349,7 +299,7 @@ impl QlogDancerWeb {
 
     #[wasm_bindgen]
     pub fn populate_datastore(&mut self) {
-        for event in &self.qlog_events {
+        for event in &self.chunks.events {
             match event {
                 qlog::reader::Event::Qlog(ev) => {
                     self.ds.consume_qlog_event(ev, true);
@@ -838,7 +788,7 @@ impl QlogDancerWeb {
         let target_div: Element =
             document.get_element_by_id(event_div_id).unwrap();
 
-        let event_table = event_list_html_from_sqlog(&self.qlog_events);
+        let event_table = event_list_html_from_sqlog(&self.chunks.events);
         target_div.set_inner_html(&event_table);
     }
 
