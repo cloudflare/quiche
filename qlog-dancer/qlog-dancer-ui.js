@@ -683,29 +683,18 @@ function updateTooltip(event, plotCoords, tooltip) {
         </div>
     `;
 
-    // Position tooltip near mouse cursor
-    const tooltipOffset = 15;
-    let tooltipX = event.pageX + tooltipOffset;
-    let tooltipY = event.pageY - tooltipOffset;
-
-    // Prevent tooltip from going off-screen
-    const tooltipRect = tooltip.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    // Adjust horizontal position if tooltip would go off right edge
-    if (tooltipX + tooltipRect.width > viewportWidth) {
-        tooltipX = event.pageX - tooltipRect.width - tooltipOffset;
-    }
-
-    // Adjust vertical position if tooltip would go off top edge
-    if (tooltipY < 0) {
-        tooltipY = event.pageY + tooltipOffset;
-    }
-
-    tooltip.style.left = tooltipX + 'px';
-    tooltip.style.top = tooltipY + 'px';
+    // Measure the visible tooltip in viewport coordinates before converting
+    // back to the document coordinates used by absolute positioning.
     tooltip.style.display = 'block';
+    const { width, height } = tooltip.getBoundingClientRect();
+    const offset = 15;
+    const right = event.clientX + offset;
+    const x = right + width <= window.innerWidth
+        ? right : event.clientX - width - offset;
+    const y = Math.min(event.clientY - offset, window.innerHeight - height);
+
+    tooltip.style.left = window.scrollX + Math.max(0, x) + 'px';
+    tooltip.style.top = window.scrollY + Math.max(0, y) + 'px';
     tooltip.style.opacity = '1';
 }
 
