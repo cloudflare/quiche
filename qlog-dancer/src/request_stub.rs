@@ -331,6 +331,25 @@ pub fn find_header_value(hdrs: &[HttpHeader], name: &str) -> Option<String> {
 }
 
 impl HttpRequestStub {
+    // Only the initial field section starts a request. Counting trailers
+    // again would also inflate the HTTP/2 concurrency total.
+    pub(crate) fn record_netlog_request(
+        &mut self, time: f64, hdrs: &[String],
+    ) -> bool {
+        if self.time_first_headers_tx.is_some() {
+            return false;
+        }
+        self.time_first_headers_tx = Some(time);
+        self.set_request_info_from_netlog(hdrs);
+        true
+    }
+
+    fn has_response_info(&self) -> bool {
+        self.status.inner.is_some() ||
+            self.server_content_length.inner.is_some() ||
+            self.server_pri_hdr.inner.is_some()
+    }
+
     pub fn set_request_info_from_netlog(&mut self, hdrs: &[String]) {
         // TODO: case-sensitivity for HTTP/1.1
         let headers = headers_to_map(hdrs);
@@ -347,6 +366,9 @@ impl HttpRequestStub {
         // TODO: case-sensitivity for HTTP/1.1
         let headers = headers_to_map(hdrs);
 
+        if !headers.contains_key(":status") && self.has_response_info() {
+            return;
+        }
         self.status = NaOption::new(headers.get(":status").cloned());
         self.server_pri_hdr = NaOption::new(headers.get("priority").cloned());
         self.server_content_length =
@@ -366,11 +388,7 @@ impl HttpRequestStub {
         // Trailers have no :status. A final response after informational
         // headers does, and must replace their metadata (RFC 9114 §4.3).
         let status = hdrs.iter().find(|h| h.name.as_deref() == Some(":status"));
-        if status.is_none() &&
-            (self.status.inner.is_some() ||
-                self.server_content_length.inner.is_some() ||
-                self.server_pri_hdr.inner.is_some())
-        {
+        if status.is_none() && self.has_response_info() {
             return;
         }
 

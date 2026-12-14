@@ -698,8 +698,9 @@ impl Datastore {
 
             Http3HeadersSent(e) => {
                 let req = self.get_or_insert_http_req(e.params.stream_id);
-                req.time_first_headers_tx.get_or_insert(rel_event_time);
-                req.set_request_info_from_netlog(&e.params.headers);
+                if !req.record_netlog_request(rel_event_time, &e.params.headers) {
+                    return;
+                }
 
                 if let Some(reqs) = h3_session_requests {
                     for r in reqs {
@@ -831,8 +832,9 @@ impl Datastore {
             },
             Http2SessionSendHeaders(e) => {
                 let req = self.get_or_insert_http_req(e.params.stream_id as u64);
-                req.time_first_headers_tx.get_or_insert(rel_event_time);
-                req.set_request_info_from_netlog(&e.params.headers);
+                if !req.record_netlog_request(rel_event_time, &e.params.headers) {
+                    return;
+                }
 
                 if let Some(sb) = stream_bind.get(&e.params.source_dependency.id)
                 {
@@ -1970,6 +1972,48 @@ pub fn with_netlog_reader<R: std::io::BufRead>(
 mod tests {
     use super::*;
     use qlog::VantagePointType;
+
+    #[test]
+    fn netlog_headers_survive_trailers() {
+        let mut ds = Datastore::default();
+        for (time, sent, headers) in [
+            (1, true, vec![":method: POST", ":path: /upload"]),
+            (2, true, vec!["x-checksum: abc"]),
+            (3, false, vec![":status: 103", "priority: u=1"]),
+            (4, false, vec![":status: 200", "content-length: 42"]),
+            (5, false, vec!["x-checksum: def"]),
+        ] {
+            let header = netlog::EventHeader {
+                time_num: time,
+                ..Default::default()
+            };
+            let headers = headers.into_iter().map(String::from).collect();
+            let event = if sent {
+                Http3HeadersSent(h3::Http3HeadersSentEvent {
+                    params: h3::Http3HeadersSentParams {
+                        stream_id: 0,
+                        headers,
+                    },
+                })
+            } else {
+                Http3HeadersDecoded(h3::Http3HeadersDecodedEvent {
+                    params: h3::Http3HeadersDecodedParams {
+                        stream_id: 0,
+                        headers,
+                    },
+                })
+            };
+            ds.consume_netlog_h3(0, &header, &event, None);
+        }
+        let req = &ds.http_requests[&0];
+        assert_eq!(req.method.inner.as_deref(), Some("POST"));
+        assert_eq!(req.path.inner.as_deref(), Some("/upload"));
+        assert_eq!(req.status.inner.as_deref(), Some("200"));
+        assert_eq!(req.server_content_length.inner.as_deref(), Some("42"));
+        assert!(req.server_pri_hdr.inner.is_none());
+        assert_eq!(req.time_first_headers_tx, Some(1.0));
+        assert_eq!(req.time_first_headers_rx, Some(3.0));
+    }
 
     #[test]
     fn request_and_response_headers_from_both_vantage_points() {
