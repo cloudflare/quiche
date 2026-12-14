@@ -305,6 +305,13 @@ pub struct QuicSettings {
     /// control window.
     pub use_initial_max_data_as_fc_window: bool,
 
+    /// Whether to resend MAX_DATA when the peer reports DATA_BLOCKED at a
+    /// stale limit, and send at most one DATA_BLOCKED per second. See
+    /// [`quiche::Config::set_enable_max_data_on_data_blocked`].
+    ///
+    /// Defaults to `false`.
+    pub enable_max_data_on_data_blocked: bool,
+
     /// If true, send an advisory STREAMS_BLOCKED frame when the
     /// application's local stream creation attempts fail due to the
     /// peer advertised MAX_STREAMS limit.

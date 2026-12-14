@@ -450,6 +450,10 @@ pub const MIN_CLIENT_INITIAL_LEN: usize = 1200;
 /// The default initial RTT.
 const DEFAULT_INITIAL_RTT: Duration = Duration::from_millis(333);
 
+/// With `enable_max_data_on_data_blocked`, the minimum interval between sent
+/// DATA_BLOCKED frames, and between MAX_DATA frames sent in response to them.
+const DATA_BLOCKED_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
 const PAYLOAD_MIN_LEN: usize = 4;
 
 // PATH_CHALLENGE (9 bytes) + AEAD tag (16 bytes).
@@ -623,6 +627,10 @@ pub struct Config {
     initial_rtt: Duration,
 
     max_outstanding_sent_packets: Option<NonZeroUsize>,
+
+    /// Whether to send MAX_DATA when DATA_BLOCKED indicates that the peer is
+    /// blocked at an older connection-level flow control limit.
+    enable_max_data_on_data_blocked: bool,
 }
 
 // See https://quicwg.org/base-drafts/rfc9000.html#section-15
@@ -706,6 +714,8 @@ impl Config {
             max_outstanding_sent_packets: Some(
                 DEFAULT_MAX_OUTSTANDING_SENT_PACKETS,
             ),
+
+            enable_max_data_on_data_blocked: false,
         })
     }
 
@@ -1327,6 +1337,21 @@ impl Config {
     /// removed in a future release.
     #[deprecated(note = "This is now always enabled. This method is a no-op.")]
     pub fn set_use_initial_max_data_as_flow_control_win(&mut self, _v: bool) {}
+
+    /// Configures whether to send MAX_DATA in response to DATA_BLOCKED.
+    ///
+    /// When enabled, receiving a DATA_BLOCKED frame with a limit lower than the
+    /// current advertised connection-level receive limit causes quiche to
+    /// resend the current MAX_DATA value, at most once per second. This
+    /// recovers a peer that missed the last MAX_DATA update.
+    ///
+    /// It also limits sent DATA_BLOCKED frames to one per second, so that an
+    /// application retrying a blocked send does not emit one per packet.
+    ///
+    /// The default is false.
+    pub fn set_enable_max_data_on_data_blocked(&mut self, v: bool) {
+        self.enable_max_data_on_data_blocked = v;
+    }
 }
 
 /// Tracks the health of the tx_buffered value.
@@ -1469,6 +1494,12 @@ where
     /// Whether we send MAX_DATA frame.
     should_send_max_data: bool,
 
+    /// Whether we send a MAX_DATA frame with the current limit.
+    should_send_current_max_data: bool,
+
+    /// Last time a DATA_BLOCKED-triggered MAX_DATA refresh was sent.
+    last_max_data_on_data_blocked: Option<Instant>,
+
     /// True if there is a pending MAX_STREAMS_BIDI frame to send.
     should_send_max_streams_bidi: bool,
 
@@ -1533,6 +1564,9 @@ where
 
     /// The connection-level limit at which send blocking occurred.
     blocked_limit: Option<u64>,
+
+    /// Last time a DATA_BLOCKED frame was sent.
+    last_data_blocked_send_time: Option<Instant>,
 
     /// Idle timeout expiration time.
     idle_timer: Option<Instant>,
@@ -1599,6 +1633,10 @@ where
     /// Whether to send STREAMS_BLOCKED frames when bidi or uni stream quota
     /// exhausted.
     enable_send_streams_blocked: bool,
+
+    /// Whether to send MAX_DATA when DATA_BLOCKED indicates that the peer is
+    /// blocked at an older connection-level flow control limit.
+    enable_max_data_on_data_blocked: bool,
 
     /// TLS keylog writer.
     keylog: Option<Box<dyn std::io::Write + Send + Sync>>,
@@ -2184,6 +2222,8 @@ impl<F: BufFactory> Connection<F> {
                 config.max_connection_window,
             ),
             should_send_max_data: false,
+            should_send_current_max_data: false,
+            last_max_data_on_data_blocked: None,
             should_send_max_streams_bidi: false,
             should_send_max_streams_uni: false,
 
@@ -2213,6 +2253,8 @@ impl<F: BufFactory> Connection<F> {
             peer_error: None,
 
             blocked_limit: None,
+
+            last_data_blocked_send_time: None,
 
             idle_timer: None,
 
@@ -2255,6 +2297,9 @@ impl<F: BufFactory> Connection<F> {
             grease: config.grease,
 
             enable_send_streams_blocked: config.enable_send_streams_blocked,
+
+            enable_max_data_on_data_blocked: config
+                .enable_max_data_on_data_blocked,
 
             keylog: None,
 
@@ -2872,6 +2917,25 @@ impl<F: BufFactory> Connection<F> {
     pub fn set_use_initial_max_data_as_flow_control_win_in_handshake(
         _ssl: &mut boring::ssl::SslRef,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Configures whether to send MAX_DATA in response to DATA_BLOCKED during
+    /// SSL handshake.
+    ///
+    /// This function can only be called inside one of BoringSSL's handshake
+    /// callbacks, before any packet has been sent. Calling this function any
+    /// other time will have no effect.
+    ///
+    /// See [`Config::set_enable_max_data_on_data_blocked()`].
+    #[cfg(feature = "boringssl-boring-crate")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "boringssl-boring-crate")))]
+    pub fn set_enable_max_data_on_data_blocked_in_handshake(
+        ssl: &mut boring::ssl::SslRef, enable: bool,
+    ) -> Result<()> {
+        let ex_data = tls::ExData::from_ssl_ref(ssl).ok_or(Error::TlsFail)?;
+
+        ex_data.enable_max_data_on_data_blocked = enable;
         Ok(())
     }
 
@@ -4898,8 +4962,15 @@ impl<F: BufFactory> Connection<F> {
             if let Some(limit) = self.blocked_limit {
                 let frame = frame::Frame::DataBlocked { limit };
 
-                if push_frame_to_pkt!(b, frames, frame, left) {
+                let rate_limited = self.enable_max_data_on_data_blocked &&
+                    self.last_data_blocked_send_time.is_some_and(|last| {
+                        now.saturating_duration_since(last) <
+                            DATA_BLOCKED_REFRESH_INTERVAL
+                    });
+
+                if !rate_limited && push_frame_to_pkt!(b, frames, frame, left) {
                     self.blocked_limit = None;
+                    self.last_data_blocked_send_time = Some(now);
                     self.data_blocked_sent_count =
                         self.data_blocked_sent_count.saturating_add(1);
 
@@ -5012,9 +5083,26 @@ impl<F: BufFactory> Connection<F> {
 
                 if push_frame_to_pkt!(b, frames, frame, left) {
                     self.should_send_max_data = false;
+                    self.should_send_current_max_data = false;
 
                     // Commits the new max_rx_data limit.
                     flow_control.update_max_data(now);
+
+                    ack_eliciting = true;
+                    in_flight = true;
+                }
+            }
+
+            // Placed after `should_send_max_data` so a new limit, when there is
+            // one, is sent instead of a duplicate of the current one.
+            if self.should_send_current_max_data {
+                let frame = frame::Frame::MaxData {
+                    max: flow_control.max_data(),
+                };
+
+                if push_frame_to_pkt!(b, frames, frame, left) {
+                    self.should_send_current_max_data = false;
+                    self.last_max_data_on_data_blocked = Some(now);
 
                     ack_eliciting = true;
                     in_flight = true;
@@ -8261,6 +8349,7 @@ impl<F: BufFactory> Connection<F> {
             pmtud: None,
 
             is_server: self.is_server,
+            enable_max_data_on_data_blocked: self.enable_max_data_on_data_blocked,
         };
 
         if self.handshake_completed {
@@ -8277,6 +8366,9 @@ impl<F: BufFactory> Connection<F> {
         // BoringSSL reports success when entering early data before the
         // handshake completes. Apply callback configuration after either
         // non-fatal outcome so it is not lost on that path.
+        self.enable_max_data_on_data_blocked =
+            ex_data.enable_max_data_on_data_blocked;
+
         if self
             .paths
             .get_active()
@@ -8473,6 +8565,7 @@ impl<F: BufFactory> Connection<F> {
             (self.should_send_handshake_done() ||
                 self.flow_control.should_update_max_data() ||
                 self.should_send_max_data ||
+                self.should_send_current_max_data ||
                 self.blocked_limit.is_some() ||
                 self.streams_blocked_bidi_state
                     .has_pending_stream_blocked_frame() ||
@@ -8955,9 +9048,23 @@ impl<F: BufFactory> Connection<F> {
                 self.streams.update_peer_max_streams_uni(max);
             },
 
-            frame::Frame::DataBlocked { .. } => {
+            frame::Frame::DataBlocked { limit } => {
                 self.data_blocked_recv_count =
                     self.data_blocked_recv_count.saturating_add(1);
+
+                let rate_limit_elapsed =
+                    self.last_max_data_on_data_blocked.is_none_or(|last| {
+                        now.saturating_duration_since(last) >=
+                            DATA_BLOCKED_REFRESH_INTERVAL
+                    });
+
+                if !self.should_send_current_max_data &&
+                    self.enable_max_data_on_data_blocked &&
+                    rate_limit_elapsed &&
+                    self.flow_control.max_data() > limit
+                {
+                    self.should_send_current_max_data = true;
+                }
             },
 
             frame::Frame::StreamDataBlocked { .. } => {

@@ -6941,6 +6941,184 @@ fn data_blocked(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) 
 }
 
 #[rstest]
+fn data_blocked_with_stale_limit_resends_current_max_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(30);
+    config.set_initial_max_stream_data_bidi_local(100);
+    config.set_initial_max_stream_data_bidi_remote(100);
+    config.set_enable_max_data_on_data_blocked(true);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // Consume some data so the next limit is ahead of the current one, without
+    // reaching the threshold that sends it.
+    assert_eq!(pipe.client.stream_send(0, b"aaaaaaaaaa", false), Ok(10));
+    assert_eq!(pipe.advance(), Ok(()));
+    let mut b = [0; 10];
+    assert_eq!(pipe.server.stream_recv(0, &mut b), Ok((10, false)));
+
+    assert_eq!(pipe.server.max_rx_data(), 30);
+    assert_eq!(pipe.server.flow_control.max_data_next(), 40);
+
+    let data_blocked = [frame::Frame::DataBlocked { limit: 29 }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &data_blocked, &mut buf)
+        .unwrap();
+
+    let response_frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+    let max_data = response_frames.iter().find_map(|frame| match frame {
+        frame::Frame::MaxData { max } => Some(*max),
+        _ => None,
+    });
+
+    // Here we should see 30, rather than 40, which is the next limit. We must
+    // not advance the limit when sending MAX_DATA in response to DATA_BLOCKED.
+    assert_eq!(max_data, Some(30));
+    assert_eq!(pipe.server.max_rx_data(), 30);
+    assert_eq!(pipe.server.flow_control.max_data_next(), 40);
+
+    // Do not resend another MAX_DATA refresh immediately after another
+    // DATA_BLOCKED frame.
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &data_blocked, &mut buf)
+        .unwrap();
+
+    let response_frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+    assert!(!response_frames
+        .iter()
+        .any(|frame| matches!(frame, frame::Frame::MaxData { .. })));
+}
+
+#[rstest]
+fn data_blocked_with_stale_limit_by_default_does_not_resend_max_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(30);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let frames = [frame::Frame::DataBlocked { limit: 29 }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+    assert!(!frames
+        .iter()
+        .any(|frame| matches!(frame, frame::Frame::MaxData { .. })));
+}
+
+#[rstest]
+fn data_blocked_with_current_limit_does_not_resend_max_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(30);
+    config.set_enable_max_data_on_data_blocked(true);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let frames = [frame::Frame::DataBlocked { limit: 30 }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+    assert!(!frames
+        .iter()
+        .any(|frame| matches!(frame, frame::Frame::MaxData { .. })));
+}
+
+#[rstest]
+fn data_blocked_rate_limited_with_max_data_on_data_blocked(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(false, true)] enable: bool,
+) {
+    let mut buf = [0; 65535];
+
+    // Use more bidi streams and a larger per-stream limit so that
+    // connection-level blocking is the only constraint.
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(30);
+    config.set_initial_max_streams_bidi(10);
+    config.set_initial_max_stream_data_bidi_local(100);
+    config.set_initial_max_stream_data_bidi_remote(100);
+    config.set_enable_max_data_on_data_blocked(enable);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // Exhaust the 30-byte connection flow control limit. The third send
+    // attempts more than the remaining capacity to trigger the blocked
+    // condition.
+    assert_eq!(pipe.client.stream_send(0, b"aaaaaaaaaa", false), Ok(10));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.stream_send(4, b"aaaaaaaaaa", false), Ok(10));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.stream_send(8, b"aaaaaaaaaaa", false), Ok(10));
+    assert_eq!(pipe.client.blocked_limit, Some(30));
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(pipe.client.blocked_limit, None);
+    assert_eq!(pipe.client.data_blocked_sent_count, 1);
+
+    let frames =
+        test_utils::decode_pkt(&mut pipe.server, &mut buf[..len]).unwrap();
+    assert!(frames
+        .iter()
+        .any(|f| matches!(f, frame::Frame::DataBlocked { .. })));
+
+    // Try to open a new stream (stream 12) without advancing — the connection
+    // window is still exhausted so `blocked_limit` is set again immediately.
+    assert_eq!(pipe.client.stream_send(12, b"a", false), Err(Error::Done));
+    assert_eq!(pipe.client.blocked_limit, Some(30));
+
+    if !enable {
+        assert!(pipe.client.send(&mut buf).is_ok());
+        assert_eq!(pipe.client.blocked_limit, None);
+        assert_eq!(pipe.client.data_blocked_sent_count, 2);
+        return;
+    }
+
+    // Second DATA_BLOCKED should be rate-limited (< 1s since the first one).
+    // With no other data to send, `send()` returns Done — the rate limiter
+    // suppresses the frame entirely, keeping `blocked_limit` set.
+    assert_eq!(pipe.client.send(&mut buf), Err(Error::Done));
+    assert_eq!(pipe.client.blocked_limit, Some(30));
+    assert_eq!(pipe.client.data_blocked_sent_count, 1);
+
+    // After waiting more than 1 second the rate limit expires. The next
+    // `send()` must emit a DATA_BLOCKED frame again.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(pipe.client.blocked_limit, None);
+    assert_eq!(pipe.client.data_blocked_sent_count, 2);
+
+    let frames =
+        test_utils::decode_pkt(&mut pipe.server, &mut buf[..len]).unwrap();
+    assert!(frames
+        .iter()
+        .any(|f| matches!(f, frame::Frame::DataBlocked { limit: 30 })));
+}
+
+#[rstest]
 fn stream_data_blocked(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
@@ -10631,6 +10809,12 @@ fn in_handshake_config(
         )
         .unwrap();
 
+        <Connection>::set_enable_max_data_on_data_blocked_in_handshake(
+            hello.ssl_mut(),
+            true,
+        )
+        .unwrap();
+
         Ok(())
     });
 
@@ -10715,6 +10899,7 @@ fn in_handshake_config(
     );
 
     assert_eq!(pipe.server.idle_timeout(), Some(CUSTOM_MAX_IDLE_TIMEOUT));
+    assert!(pipe.server.enable_max_data_on_data_blocked);
 
     assert_eq!(
         pipe.server.max_outstanding_sent_packets,

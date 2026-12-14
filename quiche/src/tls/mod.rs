@@ -729,6 +729,8 @@ pub struct ExData<'a> {
     pub pmtud: Option<(bool, u8)>,
 
     pub is_server: bool,
+
+    pub enable_max_data_on_data_blocked: bool,
 }
 
 impl<'a> ExData<'a> {
