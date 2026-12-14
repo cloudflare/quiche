@@ -35,12 +35,13 @@
     <div class="line"></div>
     <div class="line"></div>
     <div class="line"></div>
+    <p id="load-error" role="alert" hidden></p>
     <div id="loading" style="display: none">
       <p>Loading..</p>
       <div class="lds-ellipsis"><div></div><div></div><div></div><div></div></div>
     </div>
     <div id="load-complete" style="display: none">
-      <p><strong>Load complete!</strong> Toggle plot visibility using the buttons below.</p>
+      <p><strong id="loaded-trace">Load complete!</strong> Toggle plot visibility using the buttons below.</p>
       <button id="overview-btn">Overview hidden</button>
       <button id="flow-control-btn">Flow control hidden</button>
       <button id="pkt-tx-btn">Packet tx hidden</button>
