@@ -626,13 +626,17 @@ impl HtmlVisitorMut for RequestTableDecorator {
         let transferred = cell(self.response_transferred)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        let incomplete =
+        let length_mismatch =
             expected.is_some_and(|s| s.parse::<u64>() != Ok(transferred));
+        // Neither No Content nor Reset Content permits a response body.
+        let unexpected_content =
+            matches!(status.as_str(), "204" | "205") && transferred != 0;
         let color = if cell(self.reset_sent).is_some_and(|s| s != "n/a") {
             "yellow"
         } else if cell(self.reset_received).is_some_and(|s| s != "n/a") ||
-            !matches!(status.parse::<u16>(), Ok(0..400)) ||
-            incomplete
+            !matches!(status.parse::<u16>(), Ok(200..400)) ||
+            length_mismatch ||
+            unexpected_content
         {
             "red"
         } else {
@@ -685,28 +689,36 @@ fn request_colors_check_transferred_content() {
     use crate::request_stub::NaOption;
 
     for (method, status, length, bytes, color) in [
-        ("HEAD", "200", "8", None, "green"),
-        ("GET", "304", "8", Some(0), "green"),
-        ("HEAD", "200", "8", Some(8), "red"),
-        ("HEAD", "404", "8", None, "red"),
-        ("GET", "200", "0", None, "green"),
-        ("GET", "200", "0", Some(1), "red"),
-        ("GET", "200", "008", Some(8), "green"),
-        ("GET", "200", "8", None, "red"),
-        ("GET", "200", "8", Some(7), "red"),
-        ("GET", "200", "8", Some(8), "green"),
+        ("HEAD", "200", Some("8"), None, "green"),
+        ("GET", "304", Some("8"), Some(0), "green"),
+        ("HEAD", "200", Some("8"), Some(8), "red"),
+        ("HEAD", "404", Some("8"), None, "red"),
+        ("GET", "200", Some("0"), None, "green"),
+        ("GET", "200", Some("0"), Some(1), "red"),
+        ("GET", "204", Some("8"), Some(8), "red"),
+        ("GET", "205", Some("8"), Some(8), "red"),
+        ("GET", "200", Some("008"), Some(8), "green"),
+        ("GET", "200", Some("8"), None, "red"),
+        ("GET", "200", Some("8"), Some(7), "red"),
+        ("GET", "200", Some("8"), Some(8), "green"),
+        ("GET", "103", None, None, "red"),
+        ("GET", "200", None, Some(1), "green"),
+        ("GET", "204", None, None, "green"),
+        ("GET", "204", None, Some(1), "red"),
+        ("GET", "205", None, Some(0), "green"),
+        ("GET", "205", None, Some(1), "red"),
     ] {
         let req = HttpRequestStub {
             method: NaOption::new(Some(method.into())),
             status: NaOption::new(Some(status.into())),
-            server_content_length: NaOption::new(Some(length.into())),
+            server_content_length: NaOption::new(length.map(String::from)),
             server_transferred_bytes: NaOption::new(bytes),
             ..Default::default()
         };
         let html = request_html_table(Table::new([&req])).to_string();
         assert!(
             html.contains(&format!("class=\"{color}\"")),
-            "{method} {status} {length} {bytes:?}"
+            "{method} {status} {length:?} {bytes:?}"
         );
     }
 }
