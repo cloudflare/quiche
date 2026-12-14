@@ -439,11 +439,8 @@ function toggleSparks() {
 }
 
 let eventTable;
-let eventObserver;
 
 function resetEvents() {
-    eventObserver?.disconnect();
-    eventObserver = null;
     eventTable?.destroy();
     eventTable = null;
     document.getElementById("events-container").replaceChildren();
@@ -461,27 +458,31 @@ if (document.getElementById("event-list-btn").innerText == "Events shown") {
     }
 }
 
-function render_events_table() {
-    if (eventTable || eventObserver) return;
+async function render_events_table() {
+    if (drawn.events) return;
+    drawn.events = true;
+    const trace = qlog_dancer;
     const loading = document.getElementById("events-loading");
     loading.style.display = "block";
 
-    // Wait for the spinner to paint before building a potentially large table.
-    eventObserver = new IntersectionObserver(([entry], observer) => {
-        if (!entry.isIntersecting) return;
-        observer.disconnect();
-        setTimeout(() => {
-            if (observer !== eventObserver) return;
-            eventObserver = null;
-            qlog_dancer.populate_event_table("events-container");
-            eventTable = new DataTable("table.log-dancer-table", {
+    // Give the spinner a frame to paint even if it falls below the viewport.
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    if (trace !== qlog_dancer) return;
+
+    try {
+        trace.populate_event_table("events-container");
+        if (typeof DataTable === "function") {
+            eventTable = new DataTable("#events-container table.log-dancer-table", {
                 paging: false,
                 dom: '<"center" flpti  >',
             });
-            loading.style.display = "none";
-        }, 0);
-    });
-    eventObserver.observe(loading);
+        }
+    } catch (cause) {
+        drawn.events = false;
+        document.getElementById("events-container").textContent = `Could not render events: ${cause.message}`;
+    } finally {
+        loading.style.display = "none";
+    }
 }
 
 function findCanvasIdInDiv(event) {
