@@ -138,6 +138,19 @@ impl CollectedStreams {
 
         ranges[(stream_id & 0x3) as usize].contains(stream_id >> 2)
     }
+
+    /// Returns the number of collected streams of `stream_type`, the two low
+    /// bits of a stream ID.
+    fn len(&self, stream_type: u64) -> u64 {
+        let Some(ranges) = &self.ranges else {
+            return 0;
+        };
+
+        ranges[(stream_type & 0x3) as usize]
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum()
+    }
 }
 
 /// Keeps track of QUIC streams and enforces stream limits.
@@ -636,6 +649,16 @@ impl<F: BufFactory> StreamMap<F> {
         self.peer_max_streams_uni - self.local_opened_streams_uni
     }
 
+    /// Returns the number of bidirectional streams opened by the peer.
+    pub fn peer_opened_streams_bidi(&self) -> u64 {
+        self.peer_opened_streams_bidi
+    }
+
+    /// Returns the number of bidirectional streams opened locally.
+    pub fn local_opened_streams_bidi(&self) -> u64 {
+        self.local_opened_streams_bidi
+    }
+
     /// Collects or disarms a stream after reporting STOP_SENDING to the caller.
     pub fn on_stop_sending_reported(&mut self, stream_id: u64) {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
@@ -764,6 +787,12 @@ impl<F: BufFactory> StreamMap<F> {
     /// Returns true if the stream has been collected.
     pub fn is_collected(&self, stream_id: u64) -> bool {
         self.collected.contains(stream_id)
+    }
+
+    /// Returns the number of collected streams of `stream_type`, the two low
+    /// bits of a stream ID.
+    pub fn num_collected(&self, stream_type: u64) -> u64 {
+        self.collected.len(stream_type)
     }
 
     /// Returns true if there are any streams that have data to write.
@@ -1196,6 +1225,7 @@ mod tests {
     fn collected_streams_per_type(#[values(0, 1, 2, 3)] stream_type: u64) {
         let mut collected = CollectedStreams::default();
         assert!(collected.ranges.is_none());
+        assert_eq!(collected.len(stream_type), 0);
 
         for id in 0..4 {
             assert!(!collected.contains(id));
@@ -1222,6 +1252,9 @@ mod tests {
             collected.ranges.as_ref().unwrap()[stream_type as usize],
             0..3
         );
+        for t in 0..4 {
+            assert_eq!(collected.len(t), if t == stream_type { 3 } else { 0 });
+        }
 
         for id in 0..12 {
             assert_eq!(collected.contains(id), id & 0x3 == stream_type);
@@ -1259,6 +1292,7 @@ mod tests {
             assert!(collected.contains(stream_id));
             assert!(!collected.contains(stream_id - 4));
             assert!(!collected.contains((1u64 << 40) | stream_type));
+            assert_eq!(collected.len(stream_type), 1025);
         }
     }
 

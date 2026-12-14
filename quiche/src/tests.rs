@@ -2670,6 +2670,67 @@ fn stream_stop_counts(
 }
 
 #[rstest]
+fn stream_and_flow_control_stats(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let stats = pipe.client.stats();
+    assert_eq!(stats.flow_control_recv_bytes, 0);
+    assert_eq!(stats.max_data_sent, 30);
+    assert_eq!(stats.max_data_sent_next, 30);
+    assert_eq!(stats.flow_control_recv_window, 30);
+    assert_eq!(stats.flow_control_sent_bytes, 0);
+    assert_eq!(stats.max_data_recv, 30);
+    assert_eq!(stats.stream_send_buffered_bytes, 0);
+    assert_eq!(stats.bidi_streams_opened_local, 0);
+    assert_eq!(stats.bidi_streams_opened_remote, 0);
+    assert_eq!(stats.bidi_streams_available_remote, 3);
+    assert_eq!(stats.bidi_streams_collected_local, 0);
+    assert_eq!(stats.bidi_streams_collected_remote, 0);
+
+    assert_eq!(pipe.client.stream_send(0, b"hello", true), Ok(5));
+
+    let stats = pipe.client.stats();
+    assert_eq!(stats.flow_control_sent_bytes, 5);
+    assert_eq!(stats.stream_send_buffered_bytes, 5);
+    assert_eq!(stats.bidi_streams_opened_local, 1);
+
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let stats = pipe.client.stats();
+    assert_eq!(stats.flow_control_sent_bytes, 5);
+    assert_eq!(stats.stream_send_buffered_bytes, 0);
+
+    let stats = pipe.server.stats();
+    assert_eq!(stats.flow_control_recv_bytes, 5);
+    assert_eq!(stats.max_data_sent, 30);
+    assert_eq!(stats.max_data_sent_next, 30);
+    assert_eq!(stats.bidi_streams_opened_remote, 1);
+    assert_eq!(stats.bidi_streams_available_remote, 2);
+
+    // Reading the data frees connection credit for the next MAX_DATA.
+    let mut buf = [0; 5];
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((5, true)));
+    assert_eq!(pipe.server.stats().max_data_sent_next, 35);
+
+    // Finish the stream in both directions so both endpoints collect it.
+    assert_eq!(pipe.server.stream_send(0, b"", true), Ok(0));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.stream_recv(0, &mut buf), Ok((0, true)));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let stats = pipe.client.stats();
+    assert_eq!(stats.bidi_streams_collected_local, 1);
+    assert_eq!(stats.bidi_streams_collected_remote, 0);
+
+    let stats = pipe.server.stats();
+    assert_eq!(stats.bidi_streams_collected_local, 0);
+    assert_eq!(stats.bidi_streams_collected_remote, 1);
+}
+
+#[rstest]
 fn streams_blocked_max_bidi(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
@@ -8357,8 +8418,8 @@ fn stream_priority(
 
     // Server prioritizes streams as follows:
     //  * Stream 8 and 16 have the same priority but are non-incremental.
-    //  * Stream 4, 12 and 20 have the same priority but 20 is non-incremental
-    //    and 4 and 12 are incremental.
+    //  * Stream 4, 12 and 20 have the same priority but 20 is non-incremental and
+    //    4 and 12 are incremental.
     //  * Stream 0 is on its own.
 
     stream_recv_discard(&mut pipe.server, discard, 0).unwrap();

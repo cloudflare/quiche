@@ -8080,6 +8080,25 @@ impl<F: BufFactory> Connection<F> {
             } else {
                 TxBufferTrackingState::Inconsistent
             },
+            flow_control_recv_bytes: self.rx_data,
+            max_data_sent: self.max_rx_data(),
+            max_data_sent_next: self.flow_control.max_data_next(),
+            flow_control_recv_window: self.flow_control.window(),
+            flow_control_sent_bytes: self.tx_data,
+            max_data_recv: self.max_tx_data,
+            stream_send_buffered_bytes: self.streams.tx_buffered(),
+            bidi_streams_opened_local: self.streams.local_opened_streams_bidi(),
+            bidi_streams_opened_remote: self.streams.peer_opened_streams_bidi(),
+            bidi_streams_available_remote: self
+                .streams
+                .max_streams_bidi()
+                .saturating_sub(self.streams.peer_opened_streams_bidi()),
+            bidi_streams_collected_local: self
+                .streams
+                .num_collected(self.is_server as u64),
+            bidi_streams_collected_remote: self
+                .streams
+                .num_collected(!self.is_server as u64),
         }
     }
 
@@ -9229,8 +9248,8 @@ impl<F: BufFactory> Connection<F> {
         // Enter the app-limited phase of delivery rate when these conditions
         // are met:
         //
-        // - The remaining capacity exceeds the available bytes in CWND (there
-        //   is more room to send).
+        // - The remaining capacity exceeds the available bytes in CWND (there is
+        //   more room to send).
         // - New data since the last `send()` is smaller than available bytes in
         //   CWND (we queued less than what we can send).
         // - CWND has room for more data.
@@ -9836,6 +9855,51 @@ pub struct Stats {
     /// the actual sum of bytes buffered across all stream send buffers.
     /// Returns `Ok` if consistent, `Inconsistent` if there's a mismatch.
     pub tx_buffered_state: TxBufferTrackingState,
+
+    /// The number of stream bytes received from the peer, counted against
+    /// connection-level flow control.
+    pub flow_control_recv_bytes: u64,
+
+    /// The connection-level receive limit (MAX_DATA) currently advertised to
+    /// the peer.
+    pub max_data_sent: u64,
+
+    /// The connection-level receive limit that will be advertised to the peer
+    /// in the next MAX_DATA frame.
+    pub max_data_sent_next: u64,
+
+    /// The current connection-level receive flow control window, as adjusted
+    /// by window auto-tuning.
+    pub flow_control_recv_window: u64,
+
+    /// The number of stream bytes sent to the peer, counted against
+    /// connection-level flow control.
+    pub flow_control_sent_bytes: u64,
+
+    /// The connection-level send limit (MAX_DATA) received from the peer.
+    pub max_data_recv: u64,
+
+    /// The number of stream bytes written by the application that are queued
+    /// for transmission or retransmission.
+    pub stream_send_buffered_bytes: usize,
+
+    /// The number of locally-initiated bidirectional streams opened so far.
+    pub bidi_streams_opened_local: u64,
+
+    /// The number of peer-initiated bidirectional streams opened so far.
+    pub bidi_streams_opened_remote: u64,
+
+    /// The number of additional bidirectional streams the peer can open
+    /// under the limit currently advertised to it.
+    pub bidi_streams_available_remote: u64,
+
+    /// The number of completed locally-initiated bidirectional streams that
+    /// have been garbage collected.
+    pub bidi_streams_collected_local: u64,
+
+    /// The number of completed peer-initiated bidirectional streams that have
+    /// been garbage collected.
+    pub bidi_streams_collected_remote: u64,
 }
 
 impl std::fmt::Debug for Stats {
