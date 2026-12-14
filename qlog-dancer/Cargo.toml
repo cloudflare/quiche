@@ -44,6 +44,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["HtmlCanvasElement", "MouseEvent", "console"] }
 
 [dev-dependencies]
+tempfile = "3"
 smallvec = { workspace = true }
 
 [lib]
