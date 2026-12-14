@@ -389,7 +389,7 @@ impl QlogDancerWeb {
             "pkt-tx-canvas" =>
                 self.pkt_tx_chart_info.expect("canvas exists").into(),
             "pkt-tx-counts-canvas" =>
-                self.pkt_tx_chart_info.expect("canvas exists").into(),
+                self.pkt_tx_counts_chart_info.expect("canvas exists").into(),
             "pkt-tx-delta-canvas" =>
                 self.pkt_tx_delta_chart_info.expect("canvas exists").into(),
             "pkt-tx-pacing-canvas" =>
