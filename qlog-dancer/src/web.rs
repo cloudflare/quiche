@@ -52,9 +52,7 @@ use crate::datastore::Datastore;
 use crate::datastore::VantagePoint;
 
 use plotters::chart::ChartContext;
-use plotters::coord::types::RangedCoordf32;
-use plotters::coord::types::RangedCoordf64;
-use plotters::coord::types::RangedCoordu64;
+use plotters::coord::ranged1d::Ranged;
 use plotters::prelude::Cartesian2d;
 use plotters_canvas::CanvasBackend;
 use wasm_bindgen::prelude::*;
@@ -111,70 +109,13 @@ pub struct ChartInfo<T, U> {
 }
 
 impl<T, U> ChartInfo<T, U> {
-    pub fn with_f64_u64(
-        chart: &ChartContext<
-            CanvasBackend,
-            Cartesian2d<RangedCoordf64, RangedCoordu64>,
-        >,
-    ) -> ChartInfo<f64, u64> {
-        let plotting_area = chart.plotting_area();
-        let pixel_range = plotting_area.get_pixel_range();
-
-        let chart_bounds = ChartBounds {
-            left: pixel_range.0.start,
-            top: pixel_range.1.start,
-            width: pixel_range.0.end - pixel_range.0.start,
-            height: pixel_range.1.end - pixel_range.1.start,
-        };
-
-        let plot_ranges = PlotRanges {
-            x_min: chart.x_range().start,
-            x_max: chart.x_range().end,
-            y_min: chart.y_range().start,
-            y_max: chart.y_range().end,
-        };
-
-        ChartInfo {
-            chart_bounds,
-            plot_ranges,
-        }
-    }
-
-    pub fn with_f64_f32(
-        chart: &ChartContext<
-            CanvasBackend,
-            Cartesian2d<RangedCoordf64, RangedCoordf32>,
-        >,
-    ) -> ChartInfo<f64, f32> {
-        let plotting_area = chart.plotting_area();
-        let pixel_range = plotting_area.get_pixel_range();
-
-        let chart_bounds = ChartBounds {
-            left: pixel_range.0.start,
-            top: pixel_range.1.start,
-            width: pixel_range.0.end - pixel_range.0.start,
-            height: pixel_range.1.end - pixel_range.1.start,
-        };
-
-        let plot_ranges = PlotRanges {
-            x_min: chart.x_range().start,
-            x_max: chart.x_range().end,
-            y_min: chart.y_range().start,
-            y_max: chart.y_range().end,
-        };
-
-        ChartInfo {
-            chart_bounds,
-            plot_ranges,
-        }
-    }
-
-    pub fn with_u64_f64(
-        chart: &ChartContext<
-            CanvasBackend,
-            Cartesian2d<RangedCoordu64, RangedCoordf64>,
-        >,
-    ) -> ChartInfo<u64, f64> {
+    pub fn new<X, Y>(
+        chart: &ChartContext<CanvasBackend, Cartesian2d<X, Y>>,
+    ) -> Self
+    where
+        X: Ranged<ValueType = T>,
+        Y: Ranged<ValueType = U>,
+    {
         let plotting_area = chart.plotting_area();
         let pixel_range = plotting_area.get_pixel_range();
 
@@ -430,8 +371,7 @@ impl QlogDancerWeb {
             let chart =
                 plot_main_plot(&params, &self.display_name, ss, &mp_canvas_id);
 
-            self.mp_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.mp_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -464,8 +404,7 @@ impl QlogDancerWeb {
 
             let chart = plot_cc_plot(&params, ss, &self.ds, &cc_canvas_id);
 
-            self.cc_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.cc_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -497,8 +436,7 @@ impl QlogDancerWeb {
             };
 
             let chart = plot_rtt_plot(&params, ss, &rtt_canvas_id);
-            self.rtt_chart_info =
-                Some(ChartInfo::<f64, f32>::with_f64_f32(&chart));
+            self.rtt_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -536,8 +474,7 @@ impl QlogDancerWeb {
                 &self.ds,
                 &chart_type,
             );
-            self.fc_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.fc_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -683,8 +620,7 @@ impl QlogDancerWeb {
                 pkt_tx_canvas_id,
             );
 
-            self.pkt_tx_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.pkt_tx_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -718,8 +654,7 @@ impl QlogDancerWeb {
                 &params, ss, canvas_id,
             );
 
-            self.pkt_tx_counts_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.pkt_tx_counts_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -755,8 +690,7 @@ impl QlogDancerWeb {
                 pkt_tx_delta_canvas_id,
             );
 
-            self.pkt_tx_delta_chart_info =
-                Some(ChartInfo::<u64, f64>::with_u64_f64(&chart));
+            self.pkt_tx_delta_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
@@ -793,8 +727,7 @@ impl QlogDancerWeb {
                 pkt_tx_pacing_canvas_id,
             );
 
-            self.pkt_tx_pacing_chart_info =
-                Some(ChartInfo::<f64, u64>::with_f64_u64(&chart));
+            self.pkt_tx_pacing_chart_info = Some(ChartInfo::new(&chart));
         }
     }
 
