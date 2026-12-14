@@ -1129,6 +1129,54 @@ mod client_side_driver {
         let (body, _fin, _err) = helper.driver_try_recv_body(&mut from_server);
         assert_eq!(body, vec![3; 10]);
     }
+
+    /// Once the retry backlog is full, further blocked requests fail with
+    /// `OutboundRequestFailed` instead of being queued.
+    #[test]
+    fn client_request_backlog_overflow_fails_request() {
+        use crate::http3::driver::client::MAX_QUEUED_REQUEST_BACKLOG;
+
+        let mut config = default_quiche_config();
+        // No send credit on client-initiated bidi streams, so every request
+        // is blocked and queued for retry.
+        config.set_initial_max_stream_data_bidi_remote(0);
+        let mut helper = DriverTestHelper::<ClientHooks>::with_pipe(
+            quiche::test_utils::Pipe::with_config_and_buf(&mut config).unwrap(),
+        )
+        .unwrap();
+        helper.complete_handshake().unwrap();
+        helper.advance_and_run_loop().unwrap();
+
+        for request_id in 0..MAX_QUEUED_REQUEST_BACKLOG as u64 {
+            helper.driver_enqueue_request(
+                request_id,
+                make_request_headers("GET"),
+                None,
+            );
+        }
+        assert_eq!(
+            helper.process_commands().unwrap(),
+            MAX_QUEUED_REQUEST_BACKLOG as u64
+        );
+        assert!(helper.driver_recv_client_event().is_err());
+
+        let overflow_id = MAX_QUEUED_REQUEST_BACKLOG as u64;
+        helper.driver_enqueue_request(
+            overflow_id,
+            make_request_headers("GET"),
+            None,
+        );
+        assert_eq!(helper.process_commands().unwrap(), 1);
+
+        assert_matches!(
+            helper.driver_recv_client_event().unwrap(),
+            ClientH3Event::OutboundRequestFailed {
+                request_id,
+                error: H3ConnectionError::H3(h3::Error::RequestCancelled),
+            } if request_id == overflow_id
+        );
+        assert!(helper.driver_recv_client_event().is_err());
+    }
 }
 
 /// Tests that use an H3Driver for the server side. We mostly focus on testing
