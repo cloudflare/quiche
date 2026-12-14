@@ -81,11 +81,15 @@ pub fn draw_rtt_plot<'a, DB: DrawingBackend + 'a>(
     if params.display_chart_title {
         builder.caption("RTT", chart_subtitle_style(&params.colors.caption));
     }
+    // Plotters maps a zero-width range outside the chart. Only fall back
+    // to 1 ms for a flat zero series so sub-millisecond RTTs keep their scale.
+    let y_max = if ss.y_max_rtt_plot == 0.0 {
+        1.0
+    } else {
+        ss.y_max_rtt_plot + ss.y_max_rtt_plot / 10.0
+    };
     let mut chart = builder
-        .build_cartesian_2d(
-            axis.x.range(),
-            0.0f32..(ss.y_max_rtt_plot + ss.y_max_rtt_plot / 10.0),
-        )
+        .build_cartesian_2d(axis.x.range(), 0.0f32..y_max)
         .unwrap();
 
     draw_mesh(
@@ -159,5 +163,36 @@ fn rtt_scale_uses_smoothed_samples_only_without_a_positive_measured_range() {
         };
         let ss = SeriesStore::from_datastore(&ds);
         assert_eq!(ss.y_max_rtt_plot, expected);
+    }
+}
+
+#[test]
+fn zero_rtt_samples_map_to_the_chart_baseline() {
+    use crate::datastore::Datastore;
+
+    let params = PlotParameters {
+        clamp: Default::default(),
+        cwnd_y_max: None,
+        chart_size: Default::default(),
+        colors: Default::default(),
+        chart_margin: Default::default(),
+        area_margin: AreaMargin { x: 30, y: 50 },
+        display_chart_title: false,
+        display_legend: false,
+        display_minor_lines: false,
+    };
+    let axis = XYMinMax::init(0.0..2.0, None, None, 0..1);
+    for (sample, upper) in [(0.0, 1.0), (0.25, 0.275), (40.0, 44.0)] {
+        let ss = SeriesStore::from_datastore(&Datastore {
+            local_smoothed_rtt: vec![(1.0, 0.0), (2.0, sample)],
+            ..Default::default()
+        });
+        let mut svg = String::new();
+        let root =
+            SVGBackend::with_string(&mut svg, (640, 480)).into_drawing_area();
+        let chart = draw_rtt_plot(&params, &axis, &ss, &root);
+        let baseline = chart.plotting_area().get_pixel_range().1.end - 1;
+        assert_eq!(chart.backend_coord(&(1.0, 0.0)).1, baseline);
+        assert_eq!(chart.y_range(), 0.0..upper);
     }
 }
