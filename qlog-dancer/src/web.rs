@@ -28,7 +28,8 @@ use crate::config::AppConfig;
 use crate::plots::congestion_control::plot_cc_plot;
 use crate::plots::conn_flow_control::plot_conn_flow_control_canvas;
 use crate::plots::conn_overview::plot_main_plot;
-use crate::plots::packet_received::plot_packet_received;
+use crate::plots::make_chart_canvas_area;
+use crate::plots::packet_sent::draw_packet_sent_received_plot;
 use crate::plots::packet_sent::plot_packet_sent_delta_plot_canvas;
 use crate::plots::packet_sent::plot_packet_sent_lost_delivered_count_plot;
 use crate::plots::packet_sent::plot_packet_sent_pacing_rate_plot_canvas;
@@ -253,7 +254,7 @@ pub struct QlogDancerWeb {
     cc_chart_info: Option<ChartInfo<f32, u64>>,
     rtt_chart_info: Option<ChartInfo<f32, f32>>,
     fc_chart_info: Option<ChartInfo<f32, u64>>,
-    pkt_rx_chart_info: Option<ChartInfo<f32, u64>>,
+    pkt_rx_chart_info: Option<ChartInfo<f64, u64>>,
     pkt_tx_chart_info: Option<ChartInfo<f32, u64>>,
     pkt_tx_counts_chart_info: Option<ChartInfo<f32, u64>>,
     pkt_tx_delta_chart_info: Option<ChartInfo<u64, f32>>,
@@ -583,13 +584,14 @@ impl QlogDancerWeb {
     #[wasm_bindgen]
     /// Draws the packet received plot into the provided canvas_id.
     pub fn draw_packet_received(
-        &mut self, canvas_id: &str, display_legend: bool,
+        &mut self, canvas_id: &str, display_legend: bool, x_start: Option<f64>,
+        x_end: Option<f64>,
     ) {
         if let Some(ss) = &self.ss {
             let params = PlotParameters {
                 clamp: ClampParams {
-                    start: None,
-                    end: None,
+                    start: x_start,
+                    end: x_end,
                     stream_y_max: None,
                 },
                 cwnd_y_max: None,
@@ -605,17 +607,33 @@ impl QlogDancerWeb {
                 display_minor_lines: false,
             };
 
-            let chart_type = ChartOutputType::Canvas {
-                canvas_id: canvas_id.to_string(),
-            };
-
-            plot_packet_received(
-                &params,
-                &self.display_name,
-                ss,
-                &self.ds,
-                &chart_type,
+            let root = make_chart_canvas_area(
+                canvas_id,
+                params.colors,
+                params.chart_margin,
             );
+            let chart = draw_packet_sent_received_plot(
+                false,
+                &self.display_name,
+                &params,
+                ss,
+                &root,
+            );
+            let (x, y) = chart.plotting_area().get_pixel_range();
+            self.pkt_rx_chart_info = Some(ChartInfo {
+                chart_bounds: ChartBounds {
+                    left: x.start,
+                    top: y.start,
+                    width: x.end - x.start,
+                    height: y.end - y.start,
+                },
+                plot_ranges: PlotRanges {
+                    x_min: chart.x_range().start,
+                    x_max: chart.x_range().end,
+                    y_min: chart.y_range().start,
+                    y_max: chart.y_range().end,
+                },
+            });
         }
     }
 
