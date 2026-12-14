@@ -385,7 +385,7 @@ impl HttpRequestStub {
                 // convert to seconds
                 total_time /= 1000.0;
 
-                let megabits = (bytes * 8) as f64 / 1000000.0;
+                let megabits = bytes as f64 * 8.0 / 1000000.0;
                 let avg_rate = megabits / total_time;
 
                 NaOption::new(Some(avg_rate))
