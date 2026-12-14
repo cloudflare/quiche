@@ -217,8 +217,7 @@ pub fn parse_log_file(
             println!("parsing qlog as JSON...");
             let mark = std::time::Instant::now();
             let qlog = read_qlog_from_file(config.file.clone())?;
-            let trace = qlog.traces.first().ok_or("qlog contains no traces")?;
-            let vp = trace.vantage_point.clone().unwrap_or_default().ty;
+            let vp = qlog.traces[0].vantage_point.clone().unwrap_or_default().ty;
 
             let details = LogFileDetails {
                 file_schema: qlog.file_schema.clone(),
@@ -233,14 +232,14 @@ pub fn parse_log_file(
             let mark = std::time::Instant::now();
             // TODO: support more than one trace in a file
             let datastore = Datastore::with_qlog_events(
-                &trace.events,
+                &qlog.traces[0].events,
                 &details.qlog_vantage_point_type.inner,
                 !config.ignore_acks,
             );
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
             let raw = RawLogEvents::QlogJson {
-                events: trace.events.clone(),
+                events: qlog.traces[0].events.clone(),
             };
 
             Ok(LogFileParseResult {
@@ -329,11 +328,28 @@ pub fn read_qlog_from_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<Qlog, Box<dyn Error>> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    read_qlog(BufReader::new(file))
+}
 
-    let qlog = serde_json::from_reader(reader)?;
+fn read_qlog(reader: impl std::io::Read) -> Result<Qlog, Box<dyn Error>> {
+    let qlog: Qlog = serde_json::from_reader(reader)?;
+    // The report and datastore both need the first trace.
+    if qlog.traces.is_empty() {
+        return Err("qlog contains no traces".into());
+    }
 
     Ok(qlog)
+}
+
+#[test]
+fn empty_trace_list_is_a_parse_error() {
+    let input = br#"{
+        "file_schema": "urn:ietf:params:qlog:file:contained",
+        "serialization_format": "application/qlog+json",
+        "traces": []
+    }"#;
+    let err = read_qlog(&input[..]).err().expect("empty qlog accepted");
+    assert_eq!(err.to_string(), "qlog contains no traces");
 }
 
 pub fn qlog_seq_reader(
