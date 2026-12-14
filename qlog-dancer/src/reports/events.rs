@@ -230,7 +230,7 @@ pub fn sqlog_event_list(
     event_list(events.iter().map(EventRef::from))
 }
 
-pub fn text_event_list(
+pub fn qlog_event_list(
     raw: &crate::RawLogEvents,
 ) -> Option<tabled::builder::Builder> {
     match raw {
@@ -479,10 +479,11 @@ fn event_list<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reports::html::event_table_html;
     use crate::RawLogEvents;
 
     #[test]
-    fn text_event_list_matches_across_qlog_formats() {
+    fn qlog_event_list_matches_across_qlog_formats() {
         let event: qlog::events::Event =
             serde_json::from_value(serde_json::json!({
                 "time": 1.0,
@@ -497,10 +498,14 @@ mod tests {
             events: vec![qlog::reader::Event::Qlog(event)],
         };
 
-        let render = |raw| text_event_list(raw).unwrap().build().to_string();
+        let render = |raw| qlog_event_list(raw).unwrap().build().to_string();
         let table = render(&contained);
         assert!(table.contains("parameters_set"));
         assert_eq!(table, render(&sequential));
-        assert!(text_event_list(&RawLogEvents::Netlog).is_none());
+        let html = |raw| event_table_html(qlog_event_list(raw).unwrap());
+        let rendered = html(&contained);
+        assert!(rendered.contains("parameters_set"));
+        assert_eq!(rendered, html(&sequential));
+        assert!(qlog_event_list(&RawLogEvents::Netlog).is_none());
     }
 }
