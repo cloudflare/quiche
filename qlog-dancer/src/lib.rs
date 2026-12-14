@@ -196,14 +196,19 @@ pub struct ParseOptions {
     pub ignore_acks: bool,
     pub netlog_filter: HashSet<String>,
     /// A wirefilter expression that selects the qlog events kept in
-    /// `LogFileData::raw`.
-    #[cfg(feature = "wirefilter")]
+    /// `LogFileData::raw`. Without the `wirefilter` feature,
+    /// `parse_log_file` returns an error if this is set.
     pub qlog_wirefilter: Option<String>,
 }
 
 pub fn parse_log_file(
     config: &ParseOptions,
 ) -> Result<LogFileParseResult, Box<dyn Error>> {
+    #[cfg(not(feature = "wirefilter"))]
+    if config.qlog_wirefilter.is_some() {
+        return Err("qlog_wirefilter needs the wirefilter feature".into());
+    }
+
     match config.log_format {
         SerializationFormat::QlogJson => {
             println!("parsing qlog as JSON...");
