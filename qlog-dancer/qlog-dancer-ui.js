@@ -73,8 +73,6 @@ function setupDarkmode() {
     });
 }
 
-let showFcLegend = false;
-
 function setupCanvas(div_id, canvas_id) {
     const div = document.getElementById(div_id);
     const dpr = window.devicePixelRatio || 1.0;
@@ -181,7 +179,7 @@ function redrawByCanvasId(canvas_id) {
     } else if (canvas_id === CC_CANVAS) {
         qlog_dancer.draw_cc_plot(CC_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === FLOW_CONTROL_CANVAS) {
-        drawFlowControl(true);
+        qlog_dancer.draw_flow_control(FLOW_CONTROL_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === PKT_RX_CANVAS) {
         qlog_dancer.draw_packet_received(PKT_RX_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === PKT_TX_CANVAS) {
@@ -227,7 +225,7 @@ function drawOverview(resize) {
 function drawFlowControl(resize) {
     if (resize || !window.flowControlDrawn) {
         let sub_start_draw = Date.now();
-        qlog_dancer.draw_flow_control(FLOW_CONTROL_CANVAS, showFcLegend);
+        redrawByCanvasId(FLOW_CONTROL_CANVAS);
         console.log(`flow control draw duration: ${Date.now() - sub_start_draw} ms`);
         window.flowControlDrawn = true;
         setupCanvasInteraction(FLOW_CONTROL_CANVAS);
@@ -509,6 +507,7 @@ document.getElementById("render-events-btn").addEventListener("click", render_ev
 document.getElementById("overview-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("cc-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("rtt-reset-btn").addEventListener("click", resetZoom);
+document.getElementById("flow-control-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-rx-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-tx-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-tx-counts-reset-btn").addEventListener("click", resetZoom);
@@ -518,6 +517,7 @@ document.getElementById("pkt-tx-pacing-reset-btn").addEventListener("click", res
 document.getElementById("overview-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("cc-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("rtt-toggle-legend-btn").addEventListener("click", toggleLegend);
+document.getElementById("flow-control-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-rx-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-tx-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-tx-counts-toggle-legend-btn").addEventListener("click", toggleLegend);

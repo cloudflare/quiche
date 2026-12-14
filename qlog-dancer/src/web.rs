@@ -501,12 +501,15 @@ impl QlogDancerWeb {
 
     #[wasm_bindgen]
     /// Draws the flow control plot into the provided canvas_id.
-    pub fn draw_flow_control(&mut self, canvas_id: &str, display_legend: bool) {
+    pub fn draw_flow_control(
+        &mut self, canvas_id: &str, display_legend: bool, x_start: Option<f64>,
+        x_end: Option<f64>,
+    ) {
         if let Some(ss) = &self.ss {
             let params = PlotParameters {
                 clamp: ClampParams {
-                    start: None,
-                    end: None,
+                    start: x_start,
+                    end: x_end,
                     stream_y_max: None,
                 },
                 cwnd_y_max: None,
