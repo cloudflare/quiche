@@ -36,8 +36,12 @@ use tabled::Table;
 use crate::create_file_recursive;
 use crate::reports::events::sqlog_event_list;
 use crate::reports::text::request_timing_table;
+use crate::request_stub::METHOD;
 use crate::request_stub::RESET_RECEIVED;
 use crate::request_stub::RESET_SENT;
+use crate::request_stub::RESPONSE_LENGTH;
+use crate::request_stub::RESPONSE_TRANSFERRED;
+use crate::request_stub::STATUS;
 use crate::AppConfig;
 use crate::LogFileParseResult;
 use std::io::Write;
@@ -574,6 +578,10 @@ fn request_html_table(table: Table) -> HtmlTable {
     // Client and server tables omit different columns before the resets.
     let column = |name: &str| rows.first()?.iter().position(|s| s == name);
     let decorator = RequestTableDecorator {
+        method: column(METHOD),
+        status: column(STATUS),
+        response_length: column(RESPONSE_LENGTH),
+        response_transferred: column(RESPONSE_TRANSFERRED),
         reset_sent: column(RESET_SENT),
         reset_received: column(RESET_RECEIVED),
     };
@@ -583,77 +591,56 @@ fn request_html_table(table: Table) -> HtmlTable {
 }
 
 struct RequestTableDecorator {
+    method: Option<usize>,
+    status: Option<usize>,
+    response_length: Option<usize>,
+    response_transferred: Option<usize>,
     reset_sent: Option<usize>,
     reset_received: Option<usize>,
 }
 
 impl HtmlVisitorMut for RequestTableDecorator {
     fn visit_element_mut(&mut self, e: &mut HtmlElement) -> bool {
-        if e.tag() == "tr" {
-            let mut mark_red = false;
-            let mut mark_yellow = false;
-            let mut mark_green = false;
-
-            if let Some(HtmlValue::Elements(kids)) = e.value() {
-                let has_reset = |column: usize| {
-                    kids.get(column)
-                        .and_then(table_cell_value)
-                        .is_some_and(|s| s != "n/a")
-                };
-                mark_yellow = self.reset_sent.is_some_and(has_reset);
-                mark_red = self.reset_received.is_some_and(has_reset);
-
-                if let Some(status_code) = kids.get(4) {
-                    if let Some(val) = table_cell_value(status_code) {
-                        // if the status code is unknown, we probably got no
-                        // response
-
-                        if let Ok(val) = val.parse::<u16>() {
-                            if val >= 400 {
-                                mark_red = true;
-                            }
-                        } else {
-                            // if the status code is unknown or mangled, we
-                            // probably got no response
-                            mark_red = true;
-                        }
-                    }
-                }
-                let response_content_length = kids.get(5);
-                let response_content_transferred = kids.get(6);
-
-                if let (Some(cl), Some(tx)) =
-                    (response_content_length, response_content_transferred)
-                {
-                    let cl = table_cell_value(cl);
-                    let tx = table_cell_value(tx);
-
-                    if let (Some(length), Some(actual)) = (cl, tx) {
-                        // If there is no content-length, we can't verify
-                        // it was receivd ok.
-                        if length == "n/a" || length == actual {
-                            mark_green = true;
-                        } else {
-                            mark_red = true;
-                        }
-                    }
-                }
-            }
-
-            if mark_yellow {
-                let mut attrs = e.attrs().to_vec();
-                attrs.push(Attribute::new("class", "yellow".to_string()));
-                *e = HtmlElement::new("tr", attrs, e.value().cloned());
-            } else if mark_red {
-                let mut attrs = e.attrs().to_vec();
-                attrs.push(Attribute::new("class", "red".to_string()));
-                *e = HtmlElement::new("tr", attrs, e.value().cloned());
-            } else if mark_green {
-                let mut attrs = e.attrs().to_vec();
-                attrs.push(Attribute::new("class", "green".to_string()));
-                *e = HtmlElement::new("tr", attrs, e.value().cloned());
-            }
+        if e.tag() != "tr" {
+            return true;
         }
+        let Some(HtmlValue::Elements(kids)) = e.value() else {
+            return true;
+        };
+        let cell = |column: Option<usize>| table_cell_value(kids.get(column?)?);
+        let Some(status) = cell(self.status) else {
+            // The header has th elements rather than data cells.
+            return true;
+        };
+
+        // RFC 9110 section 8.6: HEAD and 304 can advertise the length
+        // of the corresponding GET response without transferring it.
+        let length = cell(self.response_length);
+        let expected =
+            if status == "304" || cell(self.method).as_deref() == Some("HEAD") {
+                Some("0")
+            } else {
+                length.as_deref().filter(|s| *s != "n/a")
+            };
+        // A headers-only response has no DATA event to record a byte count.
+        let transferred = cell(self.response_transferred)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let incomplete =
+            expected.is_some_and(|s| s.parse::<u64>() != Ok(transferred));
+        let color = if cell(self.reset_sent).is_some_and(|s| s != "n/a") {
+            "yellow"
+        } else if cell(self.reset_received).is_some_and(|s| s != "n/a") ||
+            !matches!(status.parse::<u16>(), Ok(0..400)) ||
+            incomplete
+        {
+            "red"
+        } else {
+            "green"
+        };
+        let mut attrs = e.attrs().to_vec();
+        attrs.push(Attribute::new("class", color.to_string()));
+        *e = HtmlElement::new("tr", attrs, e.value().cloned());
 
         true
     }
@@ -689,5 +676,37 @@ fn request_colors_follow_reset_columns() {
                 "{color} mask {mask}"
             );
         }
+    }
+}
+
+#[test]
+fn request_colors_check_transferred_content() {
+    use crate::request_stub::HttpRequestStub;
+    use crate::request_stub::NaOption;
+
+    for (method, status, length, bytes, color) in [
+        ("HEAD", "200", "8", None, "green"),
+        ("GET", "304", "8", Some(0), "green"),
+        ("HEAD", "200", "8", Some(8), "red"),
+        ("HEAD", "404", "8", None, "red"),
+        ("GET", "200", "0", None, "green"),
+        ("GET", "200", "0", Some(1), "red"),
+        ("GET", "200", "008", Some(8), "green"),
+        ("GET", "200", "8", None, "red"),
+        ("GET", "200", "8", Some(7), "red"),
+        ("GET", "200", "8", Some(8), "green"),
+    ] {
+        let req = HttpRequestStub {
+            method: NaOption::new(Some(method.into())),
+            status: NaOption::new(Some(status.into())),
+            server_content_length: NaOption::new(Some(length.into())),
+            server_transferred_bytes: NaOption::new(bytes),
+            ..Default::default()
+        };
+        let html = request_html_table(Table::new([&req])).to_string();
+        assert!(
+            html.contains(&format!("class=\"{color}\"")),
+            "{method} {status} {length} {bytes:?}"
+        );
     }
 }

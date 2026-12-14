@@ -49,6 +49,10 @@ pub const SERVER_TX_FIRST_DATA_TX_LAST_DATA: &str =
 pub const CLIENT_PRI: &str = "Client Priority Header";
 pub const SERVER_PRI: &str = "Server Priority Header";
 
+pub(crate) const METHOD: &str = "Method";
+pub(crate) const STATUS: &str = "Status";
+pub(crate) const RESPONSE_LENGTH: &str = "Response Content-Length (bytes)";
+pub(crate) const RESPONSE_TRANSFERRED: &str = "Response Transferred (bytes)";
 pub(crate) const RESET_SENT: &str = "Reset Stream Sent";
 pub(crate) const RESET_RECEIVED: &str = "Reset Stream Received";
 
@@ -293,12 +297,12 @@ impl tabled::Tabled for HttpRequestStub {
     fn headers() -> Vec<Cow<'static, str>> {
         vec![
             "ID".into(),
-            "Method".into(),
+            METHOD.into(),
             "Host".into(),
             "Path".into(),
-            "Status".into(),
-            "Response Content-Length (bytes)".into(),
-            "Response Transferred (bytes)".into(),
+            STATUS.into(),
+            RESPONSE_LENGTH.into(),
+            RESPONSE_TRANSFERRED.into(),
             "Request Discovered Time".into(),
             "Request Start Time".into(),
             "Request End Time".into(),
