@@ -83,7 +83,7 @@ pub struct HttpHeader {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Setting {
     pub name: Option<String>,
-    pub name_bytes: Option<u64>,
+    pub identifier: Option<u64>,
     pub value: u64,
 }
 
@@ -148,12 +148,12 @@ pub enum Http3Frame {
     },
 
     Reserved {
-        frame_type_bytes: u64,
+        frame_type_value: u64,
         raw: Option<RawInfo>,
     },
 
     Unknown {
-        frame_type_bytes: u64,
+        frame_type_value: u64,
         raw: Option<RawInfo>,
     },
 
@@ -180,7 +180,7 @@ pub struct Http3OriginEntry {
 impl Default for Http3Frame {
     fn default() -> Self {
         Self::Unknown {
-            frame_type_bytes: 0,
+            frame_type_value: 0,
             raw: None,
         }
     }
@@ -257,7 +257,7 @@ pub struct StreamTypeSet {
     pub initiator: Option<Initiator>,
     pub stream_id: u64,
     pub stream_type: StreamType,
-    pub stream_type_bytes: Option<u64>,
+    pub stream_type_value: Option<u64>,
     pub associated_push_id: Option<u64>,
 }
 

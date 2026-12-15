@@ -167,8 +167,8 @@ pub fn frames_to_string(frames: &[QuicFrame]) -> String {
             QuicFrame::Datagram { raw, .. } => {
                s += &format!(" DATAGRAM {{raw={raw:?}}}");
             },
-            QuicFrame::Unknown { frame_type_bytes, .. } => {
-               s += &format!(" UNKNOWN {{frame_type_bytes={frame_type_bytes:?}}}");
+            QuicFrame::Unknown { frame_type_value, .. } => {
+               s += &format!(" UNKNOWN {{frame_type_value={frame_type_value:?}}}");
             },
         }
     }
@@ -218,8 +218,8 @@ fn http_frame_to_string(frame: &Http3Frame) -> String {
         Http3Frame::Origin { .. } => {
             s += " ORIGIN {{todo}}";
         },
-        Http3Frame::Unknown { frame_type_bytes, .. } => {
-            s += &format!(" UNKNOWN {{ty={frame_type_bytes}}}");
+        Http3Frame::Unknown { frame_type_value, .. } => {
+            s += &format!(" UNKNOWN {{ty={frame_type_value}}}");
         }
     }
 

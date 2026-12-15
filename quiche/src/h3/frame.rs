@@ -387,7 +387,7 @@ impl Frame {
                 if let Some(v) = max_field_section_size {
                     settings.push(qlog::events::http3::Setting {
                         name: Some("settings_max_field_section_size".to_string()),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -397,7 +397,7 @@ impl Frame {
                         name: Some(
                             "settings_qpack_max_table_capacity".to_string(),
                         ),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -405,7 +405,7 @@ impl Frame {
                 if let Some(v) = qpack_blocked_streams {
                     settings.push(qlog::events::http3::Setting {
                         name: Some("settings_qpack_blocked_streams".to_string()),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -415,7 +415,7 @@ impl Frame {
                         name: Some(
                             "settings_enable_connect_protocol".to_string(),
                         ),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -423,7 +423,7 @@ impl Frame {
                 if let Some(v) = h3_datagram {
                     settings.push(qlog::events::http3::Setting {
                         name: Some("settings_h3_datagram".to_string()),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -431,7 +431,7 @@ impl Frame {
                 if let Some((k, v)) = grease {
                     settings.push(qlog::events::http3::Setting {
                         name: Some("reserved".to_string()),
-                        name_bytes: Some(*k),
+                        identifier: Some(*k),
                         value: *v,
                     });
                 }
@@ -447,7 +447,7 @@ impl Frame {
 
                         settings.push(qlog::events::http3::Setting {
                             name: Some(name.to_string()),
-                            name_bytes: Some(*k),
+                            identifier: Some(*k),
                             value: *v,
                         });
                     }
@@ -502,7 +502,7 @@ impl Frame {
             },
 
             Frame::Unknown { raw_type, payload } => Http3Frame::Unknown {
-                frame_type_bytes: *raw_type,
+                frame_type_value: *raw_type,
                 raw: Some(RawInfo {
                     data: None,
                     payload_length: Some(payload.len() as u64),
@@ -1465,7 +1465,7 @@ mod tests {
 
         let names: Vec<_> = settings
             .iter()
-            .map(|s| (s.name.as_deref(), s.name_bytes))
+            .map(|s| (s.name.as_deref(), s.identifier))
             .collect();
 
         assert_eq!(names, [

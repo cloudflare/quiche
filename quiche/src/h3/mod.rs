@@ -2416,7 +2416,7 @@ impl Connection {
 
         qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
             let frame = Http3Frame::Reserved {
-                frame_type_bytes: grease_frame1,
+                frame_type_value: grease_frame1,
                 raw: Some(frame::qlog_raw_info(grease_frame1, 0)),
             };
             let ev_data =
@@ -2443,7 +2443,7 @@ impl Connection {
 
         qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
             let frame = Http3Frame::Reserved {
-                frame_type_bytes: grease_frame2,
+                frame_type_value: grease_frame2,
                 raw: Some(frame::qlog_raw_info(
                     grease_frame2,
                     grease_payload.len() as u64,
@@ -2475,7 +2475,7 @@ impl Connection {
                         stream_id,
                         initiator: Some(Initiator::Local),
                         stream_type: StreamType::Unknown,
-                        stream_type_bytes: Some(ty),
+                        stream_type_value: Some(ty),
                         ..Default::default()
                     });
 
@@ -2655,7 +2655,7 @@ impl Connection {
                                 stream_id,
                                 initiator: Some(Initiator::Remote),
                                 stream_type: ty.to_qlog(),
-                                stream_type_bytes: ty_val,
+                                stream_type_value: ty_val,
                                 ..Default::default()
                             });
 
@@ -8858,13 +8858,13 @@ mod tests {
                     frame::SETTINGS_FRAME_TYPE_ID
                 },
                 Http3Frame::Reserved {
-                    frame_type_bytes, ..
+                    frame_type_value, ..
                 } |
                 Http3Frame::Unknown {
-                    frame_type_bytes, ..
+                    frame_type_value, ..
                 } => {
                     seen_grease = true;
-                    *frame_type_bytes
+                    *frame_type_value
                 },
                 _ => continue,
             };

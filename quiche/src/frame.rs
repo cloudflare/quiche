@@ -1050,6 +1050,7 @@ impl Frame {
                 reason: Some(String::from_utf8_lossy(reason).into_owned()),
                 reason_bytes: None,
                 trigger_frame_type: None, // don't know trigger type
+                trigger_frame_type_value: None,
             },
 
             Frame::ApplicationClose { error_code, reason } => {
@@ -1062,6 +1063,7 @@ impl Frame {
                     reason: Some(String::from_utf8_lossy(reason).into_owned()),
                     reason_bytes: None,
                     trigger_frame_type: None, // don't know trigger type
+                    trigger_frame_type_value: None,
                 }
             },
 

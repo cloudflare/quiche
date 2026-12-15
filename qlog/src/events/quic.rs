@@ -128,7 +128,7 @@ pub enum PacketType {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 pub struct PacketHeader {
     pub packet_type: PacketType,
-    pub packet_type_bytes: Option<u64>,
+    pub packet_type_value: Option<u64>,
     pub spin_bit: Option<bool>,
     pub key_phase: Option<u64>,
     pub key_phase_bit: Option<bool>,
@@ -638,7 +638,8 @@ pub enum QuicFrame {
         reason: Option<String>,
         reason_bytes: Option<Bytes>,
 
-        trigger_frame_type: Option<u64>,
+        trigger_frame_type: Option<String>,
+        trigger_frame_type_value: Option<u64>,
     },
 
     HandshakeDone {
@@ -646,7 +647,7 @@ pub enum QuicFrame {
     },
 
     Unknown {
-        frame_type_bytes: Option<u64>,
+        frame_type_value: Option<u64>,
         raw: Option<Box<RawInfo>>,
     },
 

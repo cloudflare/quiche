@@ -179,7 +179,7 @@ impl From<&Action> for QlogEvents {
                     initiator: Some(Initiator::Local),
                     stream_id: *stream_id,
                     stream_type: ty,
-                    stream_type_bytes: ty_val,
+                    stream_type_value: ty_val,
                     ..Default::default()
                 });
                 let mut ex = BTreeMap::new();
@@ -311,6 +311,7 @@ impl From<&Action> for QlogEvents {
                         reason,
                         reason_bytes: None,
                         trigger_frame_type: None,
+                        trigger_frame_type_value: None,
                     }]));
 
                 vec![QlogEvent::Event {
@@ -524,7 +525,7 @@ impl From<H3FrameCreatedEx> for Action {
                             raw_settings.push((0x33, s.value)),
 
                         _ =>
-                            if let Some(ty) = s.name_bytes {
+                            if let Some(ty) = s.identifier {
                                 raw_settings.push((ty, s.value));
                                 additional_settings.push((ty, s.value));
                             } else if let Ok(ty) = name.parse::<u64>() {
@@ -620,7 +621,7 @@ fn from_qlog_stream_type_set(
         qlog::events::http3::StreamType::QpackEncode => Some(0x2),
         qlog::events::http3::StreamType::QpackDecode => Some(0x3),
         qlog::events::http3::StreamType::Reserved |
-        qlog::events::http3::StreamType::Unknown => st.stream_type_bytes,
+        qlog::events::http3::StreamType::Unknown => st.stream_type_value,
         _ => None,
     };
 
