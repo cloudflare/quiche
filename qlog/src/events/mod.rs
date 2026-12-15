@@ -675,6 +675,8 @@ pub enum LogLevelEventType {
 pub enum ConnectionClosedEventError {
     TransportError(TransportError),
     CryptoError(CryptoError),
+    /// A string that is neither a known transport error nor a crypto error.
+    Other(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -683,6 +685,8 @@ pub enum ConnectionClosedFrameError {
     TransportError(TransportError),
     ApplicationError(ApplicationError),
     CryptoError(CryptoError),
+    /// A string that is not a known transport, application or crypto error.
+    Other(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -712,14 +716,36 @@ pub enum ApplicationError {
     Unknown,
 }
 
-/// A TLS alert-derived QUIC CRYPTO_ERROR code.
+/// A TLS alert-derived QUIC CRYPTO_ERROR code, holding the TLS alert.
 ///
 /// Per draft-ietf-quic-qlog-quic-events-16, this is serialized as a string
 /// of the form `crypto_error_0x1XX` where `XX` are the lowercase hexadecimal
-/// digits of the TLS alert.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(transparent)]
-pub struct CryptoError(pub String);
+/// digits of the TLS alert. Deserialization rejects any other string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CryptoError(pub u8);
+
+impl Serialize for CryptoError {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("crypto_error_0x1{:02x}", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for CryptoError {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+
+        s.strip_prefix("crypto_error_0x1")
+            .filter(|hex| {
+                hex.len() == 2 &&
+                    hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .map(CryptoError)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid crypto error: {s}"))
+            })
+    }
+}
 
 /// An IP address and port pair, or an application-defined redacted string.
 ///
@@ -870,5 +896,67 @@ mod draft_14_tests {
             EventImportance::from(EventType::from(&ev)),
             EventImportance::Extra
         ));
+    }
+
+    #[test]
+    fn crypto_error_format() {
+        let e = CryptoError(0x28);
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#""crypto_error_0x128""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CryptoError>(r#""crypto_error_0x128""#)
+                .unwrap(),
+            e
+        );
+
+        for bad in [
+            r#""bogus""#,
+            r#""crypto_error_0x12""#,
+            r#""crypto_error_0x1280""#,
+            r#""crypto_error_0x12A""#,
+            r#""crypto_error_0x2ff""#,
+        ] {
+            assert!(serde_json::from_str::<CryptoError>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_error_strings_are_not_crypto_errors() {
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(r#""bogus""#)
+                .unwrap(),
+            ConnectionClosedEventError::Other("bogus".to_string())
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedFrameError>(r#""bogus""#)
+                .unwrap(),
+            ConnectionClosedFrameError::Other("bogus".to_string())
+        );
+
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(
+                r#""crypto_error_0x128""#
+            )
+            .unwrap(),
+            ConnectionClosedEventError::CryptoError(CryptoError(0x28))
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedFrameError>(
+                r#""http_no_error""#
+            )
+            .unwrap(),
+            ConnectionClosedFrameError::ApplicationError(
+                ApplicationError::HttpNoError
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(r#""no_error""#)
+                .unwrap(),
+            ConnectionClosedEventError::TransportError(
+                quic::TransportError::NoError
+            )
+        );
     }
 }
