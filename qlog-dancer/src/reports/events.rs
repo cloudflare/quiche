@@ -223,8 +223,8 @@ fn http_frame_to_string(frame: &Http3Frame) -> String {
         }
     }
 
-    if let Some(r) = frame.raw() {
-        printyo!("len", r.length, s);
+    if let Some(len) = frame.raw().and_then(|r| r.length) {
+        s += &format!(" len={len}");
     }
 
     s
@@ -461,4 +461,22 @@ pub fn sqlog_event_list(
     }
 
     Table::builder(pp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_frame_len_is_separated() {
+        let frame = Http3Frame::Data {
+            raw: Some(qlog::events::RawInfo {
+                length: Some(12),
+                payload_length: Some(10),
+                data: None,
+            }),
+        };
+
+        assert_eq!(http_frame_to_string(&frame), " DATA len=12");
+    }
 }
