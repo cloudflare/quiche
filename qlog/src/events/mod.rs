@@ -37,11 +37,11 @@ use std::collections::BTreeMap;
 
 pub type ExData = BTreeMap<String, serde_json::Value>;
 
-pub const LOGLEVEL_URI: &str = "urn:ietf:params:qlog:events:loglevel-15";
+pub const LOGLEVEL_URI: &str = "urn:ietf:params:qlog:events:loglevel-16";
 
-pub const QUIC_URI: &str = "urn:ietf:params:qlog:events:quic-14";
-pub const HTTP3_URI: &str = "urn:ietf:params:qlog:events:http3-14";
-pub const HTTP_URI: &str = "urn:ietf:params:qlog:events:http-14";
+pub const QUIC_URI: &str = "urn:ietf:params:qlog:events:quic-16";
+pub const HTTP3_URI: &str = "urn:ietf:params:qlog:events:http3-16";
+pub const HTTP_URI: &str = "urn:ietf:params:qlog:events:http-16";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(untagged)]
@@ -725,7 +725,7 @@ pub enum ApplicationError {
 
 /// A TLS alert-derived QUIC CRYPTO_ERROR code.
 ///
-/// Per draft-ietf-quic-qlog-quic-events-14, this is serialized as a string
+/// Per draft-ietf-quic-qlog-quic-events-16, this is serialized as a string
 /// of the form `crypto_error_0x1XX` where `XX` are the lowercase hexadecimal
 /// digits of the TLS alert.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
