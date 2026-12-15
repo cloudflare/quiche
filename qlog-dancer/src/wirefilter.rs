@@ -239,6 +239,7 @@ mod tests {
             raw: Some(raw.clone()),
             datagram_payload_checksum: None,
             is_mtu_probe_packet: None,
+            tuple: None,
             send_at_time: None,
             trigger: None,
         });
@@ -261,6 +262,7 @@ mod tests {
             raw: Some(raw.clone()),
             datagram_payload_checksum: None,
             is_mtu_probe_packet: None,
+            tuple: None,
             send_at_time: None,
             trigger: None,
         });
@@ -282,6 +284,7 @@ mod tests {
             raw: Some(raw),
             datagram_payload_checksum: None,
             is_mtu_probe_packet: None,
+            tuple: None,
             send_at_time: None,
             trigger: None,
         });

@@ -919,8 +919,7 @@ impl Frame {
 
             Frame::NewToken { token } => QuicFrame::NewToken {
                 token: qlog::Token {
-                    // TODO: pick the token type some how
-                    ty: Some(qlog::TokenType::Retry),
+                    ty: Some(qlog::TokenType::NewToken),
                     raw: Some(RawInfo {
                         data: qlog::HexSlice::maybe_string(Some(token))
                             .map(Box::new),

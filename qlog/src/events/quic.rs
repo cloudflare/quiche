@@ -124,6 +124,43 @@ pub enum PacketType {
     Unknown,
 }
 
+/// A QUIC version, as its 32-bit wire value and a label.
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct QuicVersion {
+    pub value: Option<Bytes>,
+    pub name: Option<QuicVersionName>,
+}
+
+impl From<u32> for QuicVersion {
+    /// Logs `version` as 8 hex digits, labelled if it is a known version.
+    fn from(version: u32) -> Self {
+        let name = match version {
+            0 => Some(QuicVersionName::VersionNegotiation),
+            0x00000001 => Some(QuicVersionName::V1),
+            0x6b3343cf => Some(QuicVersionName::V2),
+            v if v & 0x0f0f0f0f == 0x0a0a0a0a => Some(QuicVersionName::Reserved),
+            _ => None,
+        };
+
+        QuicVersion {
+            value: Some(format!("{version:08x}")),
+            name,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicVersionName {
+    VersionNegotiation,
+    V1,
+    V2,
+    Reserved,
+    #[serde(untagged)]
+    Other(String),
+}
+
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 pub struct PacketHeader {
@@ -137,7 +174,7 @@ pub struct PacketHeader {
 
     pub token: Option<Box<Token>>,
 
-    pub version: Option<Bytes>,
+    pub version: Option<QuicVersion>,
 
     pub scil: Option<u8>,
     pub dcil: Option<u8>,
@@ -171,7 +208,7 @@ impl PacketHeader {
             None => (None, None),
         };
 
-        let version = version.map(|v| format!("{v:x?}"));
+        let version = version.map(QuicVersion::from);
 
         PacketHeader {
             packet_type,
@@ -282,6 +319,7 @@ pub enum TransportError {
     KeyUpdateError,
     AeadLimitReached,
     NoViablePath,
+    VersionNegotiationError,
     Unknown,
 }
 
@@ -291,14 +329,12 @@ pub enum QuicEventType {
     ServerListening,
     ConnectionStarted,
     ConnectionClosed,
-    ConnectionIdUpdated,
     SpinBitUpdated,
     ConnectionStateUpdated,
     TupleAssigned,
     MtuUpdated,
 
     VersionInformation,
-    AlpnInformation,
     ParametersSet,
     ParametersRestored,
     PacketSent,
@@ -318,6 +354,7 @@ pub enum QuicEventType {
     ConnectionDataBlockedUpdated,
     StreamDataBlockedUpdated,
     DatagramDataBlockedUpdated,
+    TupleValidationUpdated,
     MigrationStateUpdated,
     TimerUpdated,
 
@@ -394,15 +431,6 @@ pub struct ConnectionClosed {
     pub reason: Option<String>,
 
     pub trigger: Option<ConnectionClosedTrigger>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct ConnectionIdUpdated {
-    pub initiator: TransportInitiator,
-
-    pub old: Option<Bytes>,
-    pub new: Option<Bytes>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -668,35 +696,16 @@ pub struct PreferredAddress {
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
-pub struct AlpnIdentifier {
-    pub byte_value: Option<Bytes>,
-    pub string_value: Option<String>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct QuicVersionInformation {
-    pub server_versions: Option<Vec<Bytes>>,
-    pub client_versions: Option<Vec<Bytes>>,
-    pub chosen_version: Option<Bytes>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
-pub struct AlpnInformation {
-    pub server_alpns: Option<Vec<AlpnIdentifier>>,
-    pub client_alpns: Option<Vec<AlpnIdentifier>>,
-    pub chosen_alpn: Option<AlpnIdentifier>,
+    pub server_versions: Option<Vec<QuicVersion>>,
+    pub client_versions: Option<Vec<QuicVersion>>,
+    pub chosen_version: Option<QuicVersion>,
 }
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ParametersSet {
     pub initiator: TransportInitiator,
-
-    pub resumption_allowed: Option<bool>,
-    pub early_data_enabled: Option<bool>,
-    pub tls_cipher: Option<String>,
 
     pub original_destination_connection_id: Option<Bytes>,
     pub initial_source_connection_id: Option<Bytes>,
@@ -723,7 +732,15 @@ pub struct ParametersSet {
 
     pub max_datagram_frame_size: Option<u64>,
     pub grease_quic_bit: Option<bool>,
+    pub version_information: Option<VersionInformationParameter>,
     pub reset_stream_at: Option<bool>,
+}
+
+/// The version_information transport parameter (RFC 9368).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct VersionInformationParameter {
+    pub chosen_version: QuicVersion,
+    pub available_versions: Vec<QuicVersion>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -750,6 +767,7 @@ pub struct ParametersRestored {
 
     pub max_datagram_frame_size: Option<u64>,
     pub grease_quic_bit: Option<bool>,
+    pub reset_stream_at: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -797,10 +815,11 @@ pub struct PacketReceived {
     // so we define it there and depend on serde's preserve_order feature.
     pub stateless_reset_token: Option<Box<StatelessResetToken>>,
 
-    pub supported_versions: Option<Vec<Bytes>>,
+    pub supported_versions: Option<Vec<QuicVersion>>,
 
     pub raw: Option<RawInfo>,
     pub datagram_payload_checksum: Option<u32>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketReceivedTrigger>,
 
@@ -816,11 +835,12 @@ pub struct PacketSent {
     // so we define it there and depend on serde's preserve_order feature.
     pub stateless_reset_token: Option<Box<StatelessResetToken>>,
 
-    pub supported_versions: Option<Vec<Bytes>>,
+    pub supported_versions: Option<Vec<QuicVersion>>,
 
     pub raw: Option<RawInfo>,
     pub datagram_payload_checksum: Option<u32>,
     pub is_mtu_probe_packet: Option<bool>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketSentTrigger>,
 
@@ -837,7 +857,8 @@ pub struct PacketDropped {
     pub raw: Option<RawInfo>,
     pub datagram_payload_checksum: Option<u32>,
 
-    pub details: Option<String>,
+    pub details: Option<ExData>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketDroppedTrigger>,
 }
@@ -849,6 +870,7 @@ pub struct PacketBuffered {
 
     pub raw: Option<RawInfo>,
     pub datagram_payload_checksum: Option<u32>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketBufferedTrigger>,
 }
@@ -986,12 +1008,27 @@ pub struct DatagramDataBlockedUpdated {
     pub reason: Option<BlockedReason>,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TupleValidationState {
+    Started,
+    Succeeded,
+    Failed,
+    Abandoned,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct TupleValidationUpdated {
+    pub old: Option<TupleValidationState>,
+    pub new: TupleValidationState,
+
+    pub tuple: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrationState {
-    ProbingStarted,
-    ProbingAbandoned,
-    ProbingSuccessful,
     MigrationStarted,
     MigrationAbandoned,
     MigrationComplete,
@@ -1005,10 +1042,7 @@ pub struct MigrationStateUpdated {
     pub old: Option<MigrationState>,
     pub new: MigrationState,
 
-    pub tuple_id: Option<String>,
-
-    pub tuple_remote: Option<TupleEndpointInfo>,
-    pub tuple_local: Option<TupleEndpointInfo>,
+    pub tuple: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1079,6 +1113,9 @@ pub struct RecoveryParametersSet {
     pub minimum_congestion_window: Option<u32>,
     pub loss_reduction_factor: Option<f32>,
     pub persistent_congestion_threshold: Option<u16>,
+
+    pub congestion_controller: Option<String>,
+    pub congestion_controller_parameters: Option<ExData>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -1134,6 +1171,7 @@ pub struct PacketLost {
 
     pub frames: Option<Vec<QuicFrame>>,
     pub is_mtu_probe_packet: Option<bool>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketLostTrigger>,
 }

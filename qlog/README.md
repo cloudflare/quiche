@@ -133,7 +133,10 @@ would generate the following:
         "header": {
           "packet_type": "initial",
           "packet_number": 0,
-          "version": "1",
+          "version": {
+            "value": "00000001",
+            "name": "v1"
+          },
           "scil": 8,
           "dcil": 8,
           "scid": "7e37e4dcc6682da8",

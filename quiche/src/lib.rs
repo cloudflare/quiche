@@ -2454,7 +2454,7 @@ impl<F: BufFactory> Connection<F> {
 
         let ev_data = self
             .local_transport_params
-            .to_qlog(TransportInitiator::Local, self.handshake.cipher());
+            .to_qlog(TransportInitiator::Local);
 
         // This event occurs very early, so just mark the relative time as 0.0.
         streamer.add_event(Event::with_time(0.0, ev_data)).ok();
@@ -3610,10 +3610,9 @@ impl<F: BufFactory> Connection<F> {
         if self.is_established() {
             qlog_with_type!(QLOG_PARAMS_SET, self.qlog, q, {
                 if !self.qlog.logged_peer_params {
-                    let ev_data = self.peer_transport_params.to_qlog(
-                        TransportInitiator::Remote,
-                        self.handshake.cipher(),
-                    );
+                    let ev_data = self
+                        .peer_transport_params
+                        .to_qlog(TransportInitiator::Remote);
 
                     q.add_event_data_with_instant(ev_data, now).ok();
 

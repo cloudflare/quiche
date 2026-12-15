@@ -44,7 +44,10 @@ fn packet_sent_event_no_frames() {
     "header": {
       "packet_type": "initial",
       "packet_number": 0,
-      "version": "1",
+      "version": {
+        "value": "00000001",
+        "name": "v1"
+      },
       "scil": 8,
       "dcil": 8,
       "scid": "7e37e4dcc6682da8",
@@ -85,7 +88,10 @@ fn packet_sent_event_some_frames() {
     "header": {
       "packet_type": "initial",
       "packet_number": 0,
-      "version": "1",
+      "version": {
+        "value": "00000001",
+        "name": "v1"
+      },
       "scil": 8,
       "dcil": 8,
       "scid": "7e37e4dcc6682da8",
@@ -174,7 +180,10 @@ fn packet_header() {
     let log_string = r#"{
   "packet_type": "initial",
   "packet_number": 0,
-  "version": "1",
+  "version": {
+    "value": "00000001",
+    "name": "v1"
+  },
   "scil": 8,
   "dcil": 8,
   "scid": "7e37e4dcc6682da8",

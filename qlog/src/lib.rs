@@ -132,6 +132,7 @@
 //!         raw: Some(raw),
 //!         datagram_payload_checksum: None,
 //!         is_mtu_probe_packet: None,
+//!         tuple: None,
 //!         send_at_time: None,
 //!         trigger: None,
 //!     });
@@ -182,7 +183,10 @@
 //!         "header": {
 //!           "packet_type": "initial",
 //!           "packet_number": 0,
-//!           "version": "1",
+//!           "version": {
+//!             "value": "00000001",
+//!             "name": "v1"
+//!           },
 //!           "scil": 8,
 //!           "dcil": 8,
 //!           "scid": "7e37e4dcc6682da8",
@@ -334,6 +338,7 @@
 //!         raw: None,
 //!         datagram_payload_checksum: None,
 //!         is_mtu_probe_packet: None,
+//!         tuple: None,
 //!         send_at_time: None,
 //!         trigger: None,
 //!     });
@@ -661,7 +666,7 @@ pub struct CommonFields {
 #[serde(rename_all = "snake_case")]
 pub enum TokenType {
     Retry,
-    Resumption,
+    NewToken,
 }
 
 #[serde_with::skip_serializing_none]
@@ -670,7 +675,7 @@ pub struct Token {
     #[serde(rename(serialize = "type"))]
     pub ty: Option<TokenType>,
 
-    pub details: Option<String>,
+    pub details: Option<events::ExData>,
 
     pub raw: Option<events::RawInfo>,
 }

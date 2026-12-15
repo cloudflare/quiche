@@ -204,8 +204,6 @@ impl From<EventType> for EventImportance {
                 EventImportance::Base,
             EventType::QuicEventType(QuicEventType::ConnectionClosed) =>
                 EventImportance::Base,
-            EventType::QuicEventType(QuicEventType::ConnectionIdUpdated) =>
-                EventImportance::Base,
             EventType::QuicEventType(QuicEventType::SpinBitUpdated) =>
                 EventImportance::Base,
             EventType::QuicEventType(QuicEventType::ConnectionStateUpdated) =>
@@ -216,8 +214,6 @@ impl From<EventType> for EventImportance {
                 EventImportance::Extra,
 
             EventType::QuicEventType(QuicEventType::VersionInformation) =>
-                EventImportance::Core,
-            EventType::QuicEventType(QuicEventType::AlpnInformation) =>
                 EventImportance::Core,
             EventType::QuicEventType(QuicEventType::ParametersSet) =>
                 EventImportance::Core,
@@ -259,8 +255,10 @@ impl From<EventType> for EventImportance {
             EventType::QuicEventType(
                 QuicEventType::DatagramDataBlockedUpdated,
             ) => EventImportance::Extra,
+            EventType::QuicEventType(QuicEventType::TupleValidationUpdated) =>
+                EventImportance::Extra,
             EventType::QuicEventType(QuicEventType::MigrationStateUpdated) =>
-                EventImportance::Base,
+                EventImportance::Extra,
 
             EventType::QuicEventType(QuicEventType::KeyUpdated) =>
                 EventImportance::Base,
@@ -324,8 +322,6 @@ impl From<&EventData> for EventType {
                 EventType::QuicEventType(QuicEventType::ConnectionStarted),
             EventData::QuicConnectionClosed { .. } =>
                 EventType::QuicEventType(QuicEventType::ConnectionClosed),
-            EventData::QuicConnectionIdUpdated { .. } =>
-                EventType::QuicEventType(QuicEventType::ConnectionIdUpdated),
             EventData::QuicSpinBitUpdated { .. } =>
                 EventType::QuicEventType(QuicEventType::SpinBitUpdated),
             EventData::QuicConnectionStateUpdated { .. } =>
@@ -337,8 +333,6 @@ impl From<&EventData> for EventType {
 
             EventData::QuicVersionInformation { .. } =>
                 EventType::QuicEventType(QuicEventType::VersionInformation),
-            EventData::QuicAlpnInformation { .. } =>
-                EventType::QuicEventType(QuicEventType::AlpnInformation),
             EventData::QuicParametersSet { .. } =>
                 EventType::QuicEventType(QuicEventType::ParametersSet),
             EventData::QuicParametersRestored { .. } =>
@@ -381,6 +375,8 @@ impl From<&EventData> for EventType {
                 EventType::QuicEventType(
                     QuicEventType::DatagramDataBlockedUpdated,
                 ),
+            EventData::QuicTupleValidationUpdated { .. } =>
+                EventType::QuicEventType(QuicEventType::TupleValidationUpdated),
             EventData::QuicMigrationStateUpdated { .. } =>
                 EventType::QuicEventType(QuicEventType::MigrationStateUpdated),
 
@@ -477,9 +473,6 @@ pub enum EventData {
     #[serde(rename = "quic:connection_closed")]
     QuicConnectionClosed(quic::ConnectionClosed),
 
-    #[serde(rename = "quic:connection_id_updated")]
-    QuicConnectionIdUpdated(quic::ConnectionIdUpdated),
-
     #[serde(rename = "quic:spin_bit_updated")]
     QuicSpinBitUpdated(quic::SpinBitUpdated),
 
@@ -494,9 +487,6 @@ pub enum EventData {
 
     #[serde(rename = "quic:version_information")]
     QuicVersionInformation(quic::QuicVersionInformation),
-
-    #[serde(rename = "quic:alpn_information")]
-    QuicAlpnInformation(quic::AlpnInformation),
 
     #[serde(rename = "quic:parameters_set")]
     QuicParametersSet(Box<quic::ParametersSet>),
@@ -554,6 +544,9 @@ pub enum EventData {
 
     #[serde(rename = "quic:datagram_data_blocked_updated")]
     QuicDatagramDataBlockedUpdated(quic::DatagramDataBlockedUpdated),
+
+    #[serde(rename = "quic:tuple_validation_updated")]
+    QuicTupleValidationUpdated(quic::TupleValidationUpdated),
 
     #[serde(rename = "quic:migration_state_updated")]
     QuicMigrationStateUpdated(quic::MigrationStateUpdated),
@@ -834,6 +827,48 @@ mod draft_14_tests {
         assert!(matches!(
             EventImportance::from(EventType::from(&ev)),
             EventImportance::Base
+        ));
+    }
+
+    #[test]
+    fn quic_version_from_u32() {
+        use quic::QuicVersion;
+
+        for (version, json) in [
+            (0, r#"{"value":"00000000","name":"version_negotiation"}"#),
+            (1, r#"{"value":"00000001","name":"v1"}"#),
+            (0x6b3343cf, r#"{"value":"6b3343cf","name":"v2"}"#),
+            (0x1a2a3a4a, r#"{"value":"1a2a3a4a","name":"reserved"}"#),
+            (0xff00001d, r#"{"value":"ff00001d"}"#),
+        ] {
+            let v = QuicVersion::from(version);
+            assert_eq!(serde_json::to_string(&v).unwrap(), json);
+            assert_eq!(serde_json::from_str::<QuicVersion>(json).unwrap(), v);
+        }
+
+        let other: QuicVersion =
+            serde_json::from_str(r#"{"name":"draft-29"}"#).unwrap();
+        assert_eq!(
+            other.name,
+            Some(quic::QuicVersionName::Other("draft-29".to_string()))
+        );
+    }
+
+    #[test]
+    fn tuple_validation_updated() {
+        let ev =
+            EventData::QuicTupleValidationUpdated(quic::TupleValidationUpdated {
+                old: Some(quic::TupleValidationState::Started),
+                new: quic::TupleValidationState::Succeeded,
+                tuple: Some("1".to_string()),
+            });
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"name":"quic:tuple_validation_updated","data":{"old":"started","new":"succeeded","tuple":"1"}}"#
+        );
+        assert!(matches!(
+            EventImportance::from(EventType::from(&ev)),
+            EventImportance::Extra
         ));
     }
 }

@@ -299,17 +299,6 @@ pub fn sqlog_event_list(
                     EventData::QuicParametersSet(v) => {
                         printy_json!("initiator", &v.initiator, p.details);
                         printyo!(
-                            "resumption_allowed",
-                            &v.resumption_allowed,
-                            p.details
-                        );
-                        printyo!(
-                            "early_data_enabled",
-                            &v.early_data_enabled,
-                            p.details
-                        );
-                        printyo!("tls_cipher", &v.tls_cipher, p.details);
-                        printyo!(
                             "odcid",
                             &v.original_destination_connection_id,
                             p.details
