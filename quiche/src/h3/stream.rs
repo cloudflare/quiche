@@ -149,6 +149,10 @@ pub struct Stream {
     /// The type of the frame currently being parsed.
     frame_type: Option<u64>,
 
+    /// The encoded size of the current frame's type and length fields.
+    #[cfg(feature = "qlog")]
+    frame_header_len: usize,
+
     /// Whether the stream was created locally, or by the peer.
     is_local: bool,
 
@@ -229,6 +233,9 @@ impl Stream {
 
             frame_type: None,
 
+            #[cfg(feature = "qlog")]
+            frame_header_len: 0,
+
             is_local,
 
             remote_initialized: false,
@@ -299,6 +306,12 @@ impl Stream {
     /// Sets the frame type and transitions to the next state.
     pub fn set_frame_type(&mut self, ty: u64) -> Result<()> {
         assert_eq!(self.state, State::FrameType);
+
+        // `state_len` holds the encoded size of the frame type varint.
+        #[cfg(feature = "qlog")]
+        {
+            self.frame_header_len = self.state_len;
+        }
 
         // Only expect frames on Control, Request and Push streams.
         match self.ty {
@@ -442,9 +455,22 @@ impl Stream {
         self.frame_type
     }
 
+    /// Returns the encoded size of the current frame's type and length
+    /// fields, as received.
+    #[cfg(feature = "qlog")]
+    pub fn frame_header_len(&self) -> usize {
+        self.frame_header_len
+    }
+
     /// Sets the frame's payload length and transitions to the next state.
     pub fn set_frame_payload_len(&mut self, len: u64) -> Result<()> {
         assert_eq!(self.state, State::FramePayloadLen);
+
+        // `state_len` holds the encoded size of the frame length varint.
+        #[cfg(feature = "qlog")]
+        {
+            self.frame_header_len += self.state_len;
+        }
 
         // Only expect frames on Control, Request and Push streams.
         if !matches!(self.ty, Some(Type::Control | Type::Request | Type::Push)) {
@@ -1498,6 +1524,52 @@ mod tests {
         assert_eq!(payload, recv_buf);
 
         assert_eq!(stream.state, State::FrameType);
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    /// Track the received size of the frame type and length fields, including
+    /// varints wider than the minimal encoding.
+    fn frame_header_len() {
+        let mut stream = open_remote_request_stream();
+
+        let mut d = vec![42; 128];
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+
+        // HEADERS with its length of 12 encoded in 2 bytes.
+        b.put_varint(HEADERS_FRAME_TYPE_ID).unwrap();
+        b.put_varint_with_len(12, 2).unwrap();
+        b.put_bytes(&[0; 12]).unwrap();
+
+        // DATA with minimal encodings.
+        b.put_varint(DATA_FRAME_TYPE_ID).unwrap();
+        b.put_varint(12).unwrap();
+
+        let mut cursor = std::io::Cursor::new(d);
+
+        stream.try_fill_buffer_for_tests(&mut cursor).unwrap();
+        let frame_ty = stream.try_consume_varint().unwrap();
+        stream.set_frame_type(frame_ty).unwrap();
+
+        let frame_payload_len =
+            parse_multibyte_varint(&mut stream, &mut cursor).unwrap();
+        assert_eq!(frame_payload_len, 12);
+        stream.set_frame_payload_len(frame_payload_len).unwrap();
+        assert_eq!(stream.frame_header_len(), 3);
+
+        stream.try_fill_buffer_for_tests(&mut cursor).unwrap();
+        assert!(stream.try_consume_frame().is_ok());
+
+        // The next frame resets the header length.
+        stream.try_fill_buffer_for_tests(&mut cursor).unwrap();
+        let frame_ty = stream.try_consume_varint().unwrap();
+        stream.set_frame_type(frame_ty).unwrap();
+
+        stream.try_fill_buffer_for_tests(&mut cursor).unwrap();
+        let frame_payload_len = stream.try_consume_varint().unwrap();
+        stream.set_frame_payload_len(frame_payload_len).unwrap();
+        assert_eq!(stream.state, State::Data);
+        assert_eq!(stream.frame_header_len(), 2);
     }
 
     #[test]

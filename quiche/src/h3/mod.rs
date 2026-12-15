@@ -1548,7 +1548,7 @@ impl Connection {
 
             let frame = Http3Frame::Headers {
                 headers: qlog_headers,
-                raw: Some(frame::qlog_raw_info(
+                raw: Some(frame::qlog_raw_info_created(
                     frame::HEADERS_FRAME_TYPE_ID,
                     header_block.len() as u64,
                 )),
@@ -1782,7 +1782,7 @@ impl Connection {
 
         qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
             let frame = Http3Frame::Data {
-                raw: Some(frame::qlog_raw_info(
+                raw: Some(frame::qlog_raw_info_created(
                     frame::DATA_FRAME_TYPE_ID,
                     written as u64,
                 )),
@@ -2046,7 +2046,7 @@ impl Connection {
                 stream_id: Some(stream_id),
                 push_id: None,
                 priority_field_value: field_value.clone(),
-                raw: Some(frame::qlog_raw_info(
+                raw: Some(frame::qlog_raw_info_created(
                     frame::PRIORITY_UPDATE_FRAME_REQUEST_TYPE_ID,
                     frame_payload_len as u64,
                 )),
@@ -2258,7 +2258,7 @@ impl Connection {
 
             qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
                 let mut frame = frame.to_qlog();
-                frame.set_raw(frame::qlog_raw_info(
+                frame.set_raw(frame::qlog_raw_info_created(
                     frame::GOAWAY_FRAME_TYPE_ID,
                     octets::varint_len(id) as u64,
                 ));
@@ -2417,7 +2417,7 @@ impl Connection {
         qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
             let frame = Http3Frame::Reserved {
                 frame_type_value: grease_frame1,
-                raw: Some(frame::qlog_raw_info(grease_frame1, 0)),
+                raw: Some(frame::qlog_raw_info_created(grease_frame1, 0)),
             };
             let ev_data =
                 EventData::Http3FrameCreated(FrameCreated { stream_id, frame });
@@ -2444,7 +2444,7 @@ impl Connection {
         qlog_with_type!(QLOG_FRAME_CREATED, conn.qlog, q, {
             let frame = Http3Frame::Reserved {
                 frame_type_value: grease_frame2,
-                raw: Some(frame::qlog_raw_info(
+                raw: Some(frame::qlog_raw_info_created(
                     grease_frame2,
                     grease_payload.len() as u64,
                 )),
@@ -2814,18 +2814,32 @@ impl Connection {
 
                     // DATA frames are handled uniquely. Log them here because
                     // DATA framing is no longer visible after this point.
-                    if Some(frame::DATA_FRAME_TYPE_ID) == stream.frame_type() {
+                    let is_data =
+                        Some(frame::DATA_FRAME_TYPE_ID) == stream.frame_type();
+
+                    if is_data {
                         trace!(
                             "{} rx frm DATA stream={} wire_payload_len={}",
                             conn.trace_id(),
                             stream_id,
                             payload_len
                         );
+                    }
 
+                    let res = stream.set_frame_payload_len(payload_len);
+
+                    if let Err(e) = res {
+                        conn.close(true, e.to_wire(), b"")?;
+                        return Err(e);
+                    }
+
+                    // Log after set_frame_payload_len(), which records the
+                    // encoded size of the length field.
+                    if is_data {
                         qlog_with_type!(QLOG_FRAME_PARSED, conn.qlog, q, {
                             let frame = Http3Frame::Data {
                                 raw: Some(frame::qlog_raw_info(
-                                    frame::DATA_FRAME_TYPE_ID,
+                                    stream.frame_header_len() as u64,
                                     payload_len,
                                 )),
                             };
@@ -2838,13 +2852,6 @@ impl Connection {
 
                             q.add_event_data_now(ev_data).ok();
                         });
-                    }
-
-                    let res = stream.set_frame_payload_len(payload_len);
-
-                    if let Err(e) = res {
-                        conn.close(true, e.to_wire(), b"")?;
-                        return Err(e);
                     }
                 },
 
@@ -2872,8 +2879,17 @@ impl Connection {
                         },
                     };
 
-                    match self.process_frame(conn, stream_id, frame, payload_len)
-                    {
+                    #[cfg(feature = "qlog")]
+                    let header_len = stream.frame_header_len() as u64;
+
+                    match self.process_frame(
+                        conn,
+                        stream_id,
+                        frame,
+                        #[cfg(feature = "qlog")]
+                        header_len,
+                        payload_len,
+                    ) {
                         Ok(ev) => return Ok(ev),
 
                         Err(Error::Done) => {
@@ -3065,7 +3081,8 @@ impl Connection {
 
     fn process_frame<F: BufFactory>(
         &mut self, conn: &mut super::Connection<F>, stream_id: u64,
-        frame: frame::Frame, payload_len: u64,
+        frame: frame::Frame, #[cfg(feature = "qlog")] header_len: u64,
+        payload_len: u64,
     ) -> Result<(u64, Event)> {
         trace!(
             "{} rx frm {:?} stream={} payload_len={}",
@@ -3078,8 +3095,7 @@ impl Connection {
         qlog_with_type!(QLOG_FRAME_PARSED, conn.qlog, q, {
             // HEADERS frames are special case and will be logged below.
             if !matches!(frame, frame::Frame::Headers { .. }) {
-                let raw =
-                    frame::qlog_raw_info(frame.frame_type_id(), payload_len);
+                let raw = frame::qlog_raw_info(header_len, payload_len);
                 let mut frame = frame.to_qlog();
                 frame.set_raw(raw);
                 let ev_data =
@@ -3183,10 +3199,7 @@ impl Connection {
 
                     let frame = Http3Frame::Headers {
                         headers: qlog_headers,
-                        raw: Some(frame::qlog_raw_info(
-                            frame::HEADERS_FRAME_TYPE_ID,
-                            payload_len,
-                        )),
+                        raw: Some(frame::qlog_raw_info(header_len, payload_len)),
                     };
 
                     let ev_data = EventData::Http3FrameParsed(FrameParsed {
@@ -8889,6 +8902,37 @@ mod tests {
         assert!(seen_headers);
         assert!(seen_settings);
         assert!(seen_grease);
+
+        // A peer may encode the length wider than needed. frame_parsed logs
+        // the length as received: a 1-byte type and a 2-byte length.
+        let (stream, _) = s.send_request(false).unwrap();
+
+        let mut d = [0; 13];
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+        b.put_varint(frame::DATA_FRAME_TYPE_ID).unwrap();
+        b.put_varint_with_len(10, 2).unwrap();
+        b.put_bytes(&[0; 10]).unwrap();
+
+        s.pipe.client.stream_send(stream, &d, true).unwrap();
+        s.advance().unwrap();
+
+        let mut recv_buf = vec![0; 10];
+        while let Ok((_, ev)) = s.poll_server() {
+            if ev == Event::Data {
+                s.recv_body_server(stream, &mut recv_buf).unwrap();
+            }
+        }
+
+        let wide_raw = qlog::events::RawInfo {
+            length: Some(13),
+            payload_length: Some(10),
+            data: None,
+        };
+        assert!(
+            frame_events(&server_log).contains(&(false, Http3Frame::Data {
+                raw: Some(wide_raw)
+            }))
+        );
     }
 }
 
