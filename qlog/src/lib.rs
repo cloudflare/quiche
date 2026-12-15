@@ -396,6 +396,7 @@ use std::time::SystemTime;
 
 use crate::events::quic::PacketHeader;
 use crate::events::Event;
+use crate::events::ExData;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -499,9 +500,14 @@ pub struct Trace {
     pub description: Option<String>,
     pub common_fields: Option<CommonFields>,
     pub vantage_point: Option<VantagePoint>,
+    pub implementation: Option<Implementation>,
     pub event_schemas: Vec<String>,
 
     pub events: Vec<Event>,
+
+    /// Custom fields, serialized as members of the trace object.
+    #[serde(flatten)]
+    pub ex_data: ExData,
 }
 
 /// Helper functions for using a qlog [Trace].
@@ -517,8 +523,10 @@ impl Trace {
             description,
             common_fields,
             vantage_point,
+            implementation: None,
             event_schemas,
             events: Vec::new(),
+            ex_data: ExData::new(),
         }
     }
 
@@ -535,7 +543,12 @@ pub struct TraceSeq {
     pub description: Option<String>,
     pub common_fields: Option<CommonFields>,
     pub vantage_point: Option<VantagePoint>,
+    pub implementation: Option<Implementation>,
     pub event_schemas: Vec<String>,
+
+    /// Custom fields, serialized as members of the trace object.
+    #[serde(flatten)]
+    pub ex_data: ExData,
 }
 
 /// Helper functions for using a qlog [TraceSeq].
@@ -551,7 +564,9 @@ impl TraceSeq {
             description,
             common_fields,
             vantage_point,
+            implementation: None,
             event_schemas,
+            ex_data: ExData::new(),
         }
     }
 }
@@ -565,6 +580,18 @@ pub struct VantagePoint {
     pub ty: VantagePointType,
 
     pub flow: Option<VantagePointFlow>,
+}
+
+/// The software that produced a trace.
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+pub struct Implementation {
+    pub name: Option<String>,
+    pub version: Option<String>,
+
+    /// Custom fields, serialized as members of the implementation object.
+    #[serde(flatten)]
+    pub ex_data: ExData,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
@@ -625,7 +652,6 @@ impl ReferenceTime {
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 pub struct CommonFields {
-    pub tuple: Option<String>,
     pub time_format: Option<TimeFormat>,
     pub reference_time: Option<ReferenceTime>,
     pub group_id: Option<String>,
@@ -709,5 +735,41 @@ mod tests {
         assert_eq!(map["clock_type"], "monotonic");
         assert_eq!(map["epoch"], "unknown");
         assert!(!map.contains_key("wall_clock_time"));
+    }
+
+    #[test]
+    fn trace_seq_implementation_and_custom_fields() {
+        let mut trace = super::TraceSeq::new(None, None, None, None, vec![]);
+        trace.implementation = Some(super::Implementation {
+            name: Some("quiche".to_string()),
+            version: Some("0.1.0".to_string()),
+            ..Default::default()
+        });
+        trace
+            .ex_data
+            .insert("build_id".to_string(), serde_json::json!("abc"));
+
+        let json = serde_json::to_string(&trace).unwrap();
+        assert_eq!(
+            json,
+            r#"{"implementation":{"name":"quiche","version":"0.1.0"},"event_schemas":[],"build_id":"abc"}"#
+        );
+
+        let de: super::TraceSeq = serde_json::from_str(&json).unwrap();
+        assert_eq!(de, trace);
+    }
+
+    #[test]
+    fn trace_custom_fields() {
+        let mut trace = super::Trace::new(None, None, None, None, vec![]);
+        trace
+            .ex_data
+            .insert("build_id".to_string(), serde_json::json!("abc"));
+
+        let json = serde_json::to_string(&trace).unwrap();
+        assert_eq!(json, r#"{"event_schemas":[],"events":[],"build_id":"abc"}"#);
+
+        let de: super::Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(de, trace);
     }
 }

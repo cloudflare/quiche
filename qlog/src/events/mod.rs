@@ -87,8 +87,6 @@ pub struct Event {
     #[serde(flatten)]
     pub ex_data: Box<ExData>,
 
-    pub tuple: Option<Box<String>>,
-
     pub time_format: Option<TimeFormat>,
 
     pub group_id: Option<Box<String>>,
@@ -112,7 +110,6 @@ impl Event {
             time,
             data,
             ex_data: Box::new(ex_data),
-            tuple: Default::default(),
             time_format: Default::default(),
             group_id: Default::default(),
             system_info: Default::default(),
@@ -137,7 +134,6 @@ impl PartialEq for Event {
         self.time == other.time &&
             self.data == other.data &&
             self.ex_data == other.ex_data &&
-            self.tuple == other.tuple &&
             self.time_format == other.time_format &&
             self.group_id == other.group_id &&
             self.system_info == other.system_info
