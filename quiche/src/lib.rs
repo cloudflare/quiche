@@ -9464,8 +9464,12 @@ impl<F: BufFactory> Connection<F> {
         self.set_active_path(new_pid, now)?;
 
         if no_spare_dcid {
-            self.paths.get_mut(new_pid)?.active_dcid_seq =
+            let active_dcid_seq =
                 self.paths.get_mut(active_path_id)?.active_dcid_seq;
+            self.paths.get_mut(new_pid)?.active_dcid_seq = active_dcid_seq;
+            if let Some(dcid_seq) = active_dcid_seq {
+                self.ids.link_dcid_to_path_id(dcid_seq, new_pid)?;
+            }
         }
 
         // A migration to a path that still needs validation completes when

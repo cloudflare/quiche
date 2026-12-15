@@ -12735,6 +12735,61 @@ fn repeated_passive_migration_reuses_path(
 }
 
 #[rstest]
+fn connection_migration_reused_dcid_relinked(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 0);
+
+    let spoofed_client_addr = "127.0.0.1:5678".parse().unwrap();
+
+    // A flight from a new address moves the server to an unvalidated path.
+    // There is no spare DCID, so the server reuses the original path's DCID.
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = spoofed_client_addr);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let (active_pid, active_path) =
+        pipe.server.paths.get_active_with_pid().unwrap();
+    assert_eq!(active_path.peer_addr(), spoofed_client_addr);
+    assert!(!active_path.validated());
+    let dcid_seq = active_path.active_dcid_seq.unwrap();
+    assert_eq!(
+        pipe.server.ids.get_dcid(dcid_seq).unwrap().path_id,
+        Some(active_pid)
+    );
+
+    // The client retires the reused DCID while the new path is not validated.
+    let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&cid, reset_token, false), Ok(1));
+    let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&cid, reset_token, true), Ok(2));
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = spoofed_client_addr);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    assert!(pipe.server.ids.get_dcid(dcid_seq).is_err());
+    let (active_pid, active_path) =
+        pipe.server.paths.get_active_with_pid().unwrap();
+    assert_ne!(active_path.active_dcid_seq, Some(dcid_seq));
+    assert_eq!(
+        pipe.server.ids.get_dcid(active_path.active_dcid_seq.unwrap())
+            .unwrap()
+            .path_id,
+        Some(active_pid)
+    );
+    assert_eq!(pipe.server.send_ack_eliciting(), Ok(()));
+    assert!(test_utils::emit_flight(&mut pipe.server).is_ok());
+}
+
+#[rstest]
 fn connection_migration_zero_length_cid(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
