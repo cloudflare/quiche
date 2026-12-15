@@ -839,8 +839,8 @@ impl Frame {
         match self {
             Frame::Padding { len } => QuicFrame::Padding {
                 raw: Some(Box::new(RawInfo {
-                    length: None,
-                    payload_length: Some(*len as u64),
+                    length: Some(*len as u64),
+                    payload_length: None,
                     data: None,
                 })),
             },
@@ -1439,6 +1439,20 @@ mod tests {
 
         let mut b = octets::Octets::with_slice(&d);
         assert!(Frame::from_bytes(&mut b, packet::Type::Handshake).is_ok());
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn padding_qlog() {
+        let frame = Frame::Padding { len: 128 };
+
+        let QuicFrame::Padding { raw: Some(raw) } = frame.to_qlog() else {
+            panic!("expected PADDING with raw info");
+        };
+
+        // The PADDING frame count goes in raw.length.
+        assert_eq!(raw.length, Some(128));
+        assert_eq!(raw.payload_length, None);
     }
 
     #[test]
