@@ -333,6 +333,10 @@ impl<F: BufFactory> SendBuf<F> {
 
     /// Writes data from the send buffer into the given output buffer.
     pub fn emit(&mut self, out: &mut [u8]) -> Result<(usize, bool)> {
+        while self.data.get(self.pos).is_some_and(|b| b.is_empty()) {
+            self.pos += 1;
+        }
+
         let mut out_len = out.len();
         let out_off = self.off_front();
 
