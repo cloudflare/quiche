@@ -1047,6 +1047,49 @@ fn amplification_limited_stat() {
     );
 }
 
+#[test]
+fn amplification_limit_accounts_for_initial_padding() {
+    const FACTOR: usize = 2;
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    config
+        .load_cert_chain_from_pem_file("examples/cert-big.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_max_amplification_factor(FACTOR);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // Deliver a multi-packet PQ ClientHello one Initial datagram at a time so
+    // the server emits a short Initial ACK padded up to MIN_CLIENT_INITIAL_LEN.
+    let client_flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(client_flight.len() >= 2);
+
+    let mut client_sent = 0usize;
+    let mut server_sent = 0usize;
+    for (pkt, info) in client_flight {
+        client_sent += pkt.len();
+        test_utils::process_flight(&mut pipe.server, vec![(pkt, info)]).unwrap();
+        if let Ok(flight) = test_utils::emit_flight(&mut pipe.server) {
+            server_sent += flight.iter().map(|p| p.0.len()).sum::<usize>();
+        }
+    }
+
+    assert!(
+        server_sent <= client_sent * FACTOR,
+        "server sent {} bytes exceeding {}x limit ({}) for {} client bytes",
+        server_sent,
+        FACTOR,
+        client_sent * FACTOR,
+        client_sent
+    );
+    assert_eq!(pipe.server.stats().sent_bytes, server_sent as u64);
+}
+
 #[rstest]
 #[case::cubic("cubic")]
 #[case::bbr2_gcongestion("bbr2_gcongestion")]
