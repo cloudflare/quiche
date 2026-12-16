@@ -895,7 +895,11 @@ impl RecoveryOps for GRecovery {
             &mut self.recovery_stats,
         );
 
-        self.pto_count = 0;
+        // Reset pto_count unless the client is unsure if the server has
+        // validated the client's address.
+        if handshake_status.peer_verified_address {
+            self.pto_count = 0;
+        }
         self.lost_count += lost_packets;
 
         self.set_loss_detection_timer(handshake_status, now);

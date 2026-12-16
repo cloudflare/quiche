@@ -1089,6 +1089,91 @@ mod tests {
     }
 
     #[rstest]
+    fn initial_ack_does_not_reset_pto_count_before_address_validation(
+        #[values(
+            CongestionControlAlgorithm::CUBIC,
+            CongestionControlAlgorithm::Bbr2Gcongestion
+        )]
+        algo: CongestionControlAlgorithm,
+    ) {
+        let mut r = recovery_for_alg(algo);
+        let mut now = Instant::now();
+        let unverified = HandshakeStatus {
+            has_handshake_keys: false,
+            peer_verified_address: false,
+            completed: false,
+        };
+
+        let pkt = test_utils::helper_packet_sent(0, now, 1200);
+        r.on_packet_sent(pkt, packet::Epoch::Initial, unverified, now, "");
+
+        let mut ranges = RangeSet::default();
+        for expected_pto in 1..=2_u32 {
+            now = r.loss_detection_timer().unwrap();
+            r.on_loss_detection_timeout(unverified, now, "");
+            assert_eq!(r.pto_count(), expected_pto);
+
+            let pn = expected_pto as u64;
+            let pkt = test_utils::helper_packet_sent(pn, now, 1200);
+            r.on_packet_sent(pkt, packet::Epoch::Initial, unverified, now, "");
+            now += Duration::from_millis(20);
+            ranges.insert(0..(pn + 1));
+            r.on_ack_received(
+                &ranges,
+                0,
+                packet::Epoch::Initial,
+                unverified,
+                now,
+                None,
+                "",
+            )
+            .unwrap();
+            assert_eq!(r.bytes_in_flight(), 0);
+            assert_eq!(r.pto_count(), expected_pto);
+            assert_eq!(
+                r.loss_detection_timer(),
+                Some(now + r.pto() * 2_u32.pow(expected_pto))
+            );
+        }
+
+        // Discarding Initial space resets pto_count (RFC 9002 Appendix A.11).
+        let hs_unverified = HandshakeStatus {
+            has_handshake_keys: true,
+            ..unverified
+        };
+        let pkt = test_utils::helper_packet_sent(0, now, 1200);
+        r.on_packet_sent(pkt, packet::Epoch::Handshake, hs_unverified, now, "");
+        r.on_pkt_num_space_discarded(packet::Epoch::Initial, hs_unverified, now);
+        assert_eq!(r.pto_count(), 0);
+        assert_eq!(r.loss_detection_timer(), Some(now + r.pto()));
+
+        // Once peer_verified_address flips true on Handshake ACK, pto_count
+        // resets to 0 and the timer clears with no packets in flight.
+        now = r.loss_detection_timer().unwrap();
+        r.on_loss_detection_timeout(hs_unverified, now, "");
+        assert_eq!(r.pto_count(), 1);
+        now += Duration::from_millis(20);
+        let verified = HandshakeStatus {
+            peer_verified_address: true,
+            ..hs_unverified
+        };
+        let mut hs_ranges = RangeSet::default();
+        hs_ranges.insert(0..1);
+        r.on_ack_received(
+            &hs_ranges,
+            0,
+            packet::Epoch::Handshake,
+            verified,
+            now,
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(r.pto_count(), 0);
+        assert!(r.loss_detection_timer().is_none());
+    }
+
+    #[rstest]
     fn unchecked_window_configuration_does_not_change_other_algorithms(
         #[values("reno", "cubic", "bbr2_gcongestion")] algorithm: &str,
     ) {
