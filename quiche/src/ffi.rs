@@ -215,6 +215,26 @@ pub extern "C" fn quiche_config_set_curves_list(
 }
 
 #[no_mangle]
+pub extern "C" fn quiche_config_set_verify_algorithm_prefs(
+    config: &mut Config, prefs: *const u16, num_prefs: size_t,
+) -> c_int {
+    let prefs = if num_prefs == 0 {
+        &[]
+    } else if prefs.is_null() {
+        return Error::InvalidState.to_c() as c_int;
+    } else {
+        // The caller supplies num_prefs contiguous uint16_t values.
+        unsafe { slice::from_raw_parts(prefs, num_prefs) }
+    };
+
+    match config.set_verify_algorithm_prefs(prefs) {
+        Ok(()) => 0,
+
+        Err(e) => e.to_c() as c_int,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn quiche_config_verify_peer(config: &mut Config, v: bool) {
     config.verify_peer(v);
 }
@@ -2239,6 +2259,28 @@ mod tests {
     use libc::c_void;
     #[cfg(windows)]
     use windows_sys::Win32::Networking::WinSock::inet_ntop;
+
+    #[test]
+    fn verify_algorithm_prefs() {
+        let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+        let prefs = [0x0807, 0x0804];
+        assert_eq!(
+            quiche_config_set_verify_algorithm_prefs(
+                &mut config,
+                prefs.as_ptr(),
+                prefs.len(),
+            ),
+            0
+        );
+        assert_eq!(
+            quiche_config_set_verify_algorithm_prefs(&mut config, ptr::null(), 0),
+            0
+        );
+        assert!(
+            quiche_config_set_verify_algorithm_prefs(&mut config, ptr::null(), 1) <
+                0
+        );
+    }
 
     #[test]
     fn pmtu_updated_path_event() {

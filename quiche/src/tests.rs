@@ -325,6 +325,28 @@ fn verify_custom_root() {
 }
 
 #[test]
+fn verify_algorithm_prefs() {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    config.set_application_protos(&[b"proto1"]).unwrap();
+    config.verify_peer(true);
+    config
+        .load_verify_locations_from_file("examples/rootca.crt")
+        .unwrap();
+
+    let mut handshake = |prefs: &[u16]| {
+        config.set_verify_algorithm_prefs(prefs).unwrap();
+        let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
+        pipe.handshake()
+    };
+
+    // The server has an RSA certificate. Exclude RSA-PSS, then check that
+    // clearing the override allows the server's signature again.
+    assert_eq!(handshake(&[0x0807, 0x0804]), Ok(()));
+    assert_eq!(handshake(&[0x0807]), Err(Error::TlsFail));
+    assert_eq!(handshake(&[]), Ok(()));
+}
+
+#[test]
 fn verify_client_invalid() {
     let mut server_config = Config::new(PROTOCOL_VERSION).unwrap();
     server_config

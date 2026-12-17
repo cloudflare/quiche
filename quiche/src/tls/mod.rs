@@ -336,6 +336,17 @@ impl Context {
         })
     }
 
+    pub fn set_verify_algorithm_prefs(&mut self, prefs: &[u16]) -> Result<()> {
+        // BoringSSL copies the preferences into the context.
+        map_result(unsafe {
+            SSL_CTX_set_verify_algorithm_prefs(
+                self.as_mut_ptr(),
+                prefs.as_ptr(),
+                prefs.len(),
+            )
+        })
+    }
+
     pub fn set_curves_list(&mut self, curves: &str) -> Result<()> {
         // Note: BoringSSL exports `SSL_CTX_set1_groups_list` as a real
         // function; OpenSSL (and openssl-quictls) defines it as a macro
