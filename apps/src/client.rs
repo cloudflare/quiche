@@ -26,6 +26,9 @@
 
 use crate::args::*;
 use crate::common::*;
+use crate::sendto::enable_ecn_reporting;
+use crate::sendto::recv_from;
+use crate::sendto::send_one;
 
 use std::io::prelude::*;
 
@@ -156,6 +159,15 @@ pub fn connect(
         .set_cc_algorithm_name(&conn_args.cc_algorithm)
         .unwrap();
 
+    if conn_args.enable_ecn {
+        config.enable_ecn(true);
+        enable_ecn_reporting(&socket);
+        migrate_socket.iter().for_each(enable_ecn_reporting);
+    }
+
+    // Without ECN, datagrams are read as before, without their ECN bits.
+    let read_ecn = conn_args.enable_ecn;
+
     if conn_args.disable_hystart {
         config.enable_hystart(false);
     }
@@ -231,7 +243,9 @@ pub fn connect(
 
     let (write, send_info) = conn.send(&mut out).expect("initial send failed");
 
-    while let Err(e) = socket.send_to(&out[..write], send_info.to) {
+    while let Err(e) =
+        send_one(&socket, &out[..write], send_info.to, send_info.ecn)
+    {
         if e.kind() == std::io::ErrorKind::WouldBlock {
             trace!(
                 "{} -> {}: send() would block",
@@ -281,7 +295,8 @@ pub fn connect(
 
             let local_addr = socket.local_addr().unwrap();
             'read: loop {
-                let (len, from) = match socket.recv_from(&mut buf) {
+                let (len, from, ecn) = match recv_from(socket, &mut buf, read_ecn)
+                {
                     Ok(v) => v,
 
                     Err(e) => {
@@ -311,10 +326,8 @@ pub fn connect(
 
                 pkt_count += 1;
 
-                let recv_info = quiche::RecvInfo {
-                    to: local_addr,
-                    from,
-                };
+                let recv_info =
+                    quiche::RecvInfo::new(from, local_addr).with_ecn(ecn);
 
                 // Process potentially coalesced packets.
                 let read = match conn.recv(&mut buf[..len], recv_info) {
@@ -527,7 +540,12 @@ pub fn connect(
                         },
                     };
 
-                    if let Err(e) = socket.send_to(&out[..write], send_info.to) {
+                    if let Err(e) = send_one(
+                        socket,
+                        &out[..write],
+                        send_info.to,
+                        send_info.ecn,
+                    ) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             trace!(
                                 "{} -> {}: send() would block",

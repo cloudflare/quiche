@@ -368,20 +368,29 @@ impl<F: BufFactory> Pipe<F> {
 
     pub fn client_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
         let server_path = &self.server.paths.get_active().unwrap();
-        let info = RecvInfo {
-            to: server_path.peer_addr(),
-            from: server_path.local_addr(),
-        };
+        let info =
+            RecvInfo::new(server_path.local_addr(), server_path.peer_addr());
 
         self.client.recv(buf, info)
     }
 
     pub fn server_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
         let client_path = &self.client.paths.get_active().unwrap();
-        let info = RecvInfo {
-            to: client_path.peer_addr(),
-            from: client_path.local_addr(),
-        };
+        let info =
+            RecvInfo::new(client_path.local_addr(), client_path.peer_addr());
+
+        self.server.recv(buf, info)
+    }
+
+    /// Same as `server_recv()`, for a packet that arrives with `ecn` in its
+    /// IP header.
+    pub fn server_recv_marked(
+        &mut self, buf: &mut [u8], ecn: EcnCodepoint,
+    ) -> Result<usize> {
+        let client_path = &self.client.paths.get_active().unwrap();
+        let info =
+            RecvInfo::new(client_path.local_addr(), client_path.peer_addr())
+                .with_ecn(ecn);
 
         self.server.recv(buf, info)
     }
@@ -429,10 +438,7 @@ pub fn recv_send<F: BufFactory>(
     conn: &mut Connection<F>, buf: &mut [u8], len: usize,
 ) -> Result<usize> {
     let active_path = conn.paths.get_active()?;
-    let info = RecvInfo {
-        to: active_path.local_addr(),
-        from: active_path.peer_addr(),
-    };
+    let info = RecvInfo::new(active_path.peer_addr(), active_path.local_addr());
 
     conn.recv(&mut buf[..len], info)?;
 
@@ -449,14 +455,12 @@ pub fn recv_send<F: BufFactory>(
     Ok(off)
 }
 
+/// Delivers `flight` to `conn`, over a network that keeps the ECN marks.
 pub fn process_flight<F: BufFactory>(
     conn: &mut Connection<F>, flight: Vec<(Vec<u8>, SendInfo)>,
 ) -> Result<()> {
     for (mut pkt, si) in flight {
-        let info = RecvInfo {
-            to: si.to,
-            from: si.from,
-        };
+        let info = RecvInfo::new(si.from, si.to).with_ecn(si.ecn);
 
         conn.recv(&mut pkt, info)?;
     }
@@ -651,6 +655,7 @@ pub fn helper_packet_sent(pkt_num: u64, now: Instant, size: usize) -> Sent {
         lost: 0,
         has_data: true,
         is_pmtud_probe: false,
+        ecn: EcnCodepoint::NotEct,
     }
 }
 
@@ -692,10 +697,10 @@ pub fn trigger_ack_based_loss<F: BufFactory>(
         sender.send_ack_eliciting().unwrap();
         let (len, _) = sender.send(&mut buf).unwrap();
 
-        let info = RecvInfo {
-            to: receiver.paths.get_active().unwrap().local_addr(),
-            from: receiver.paths.get_active().unwrap().peer_addr(),
-        };
+        let info = RecvInfo::new(
+            receiver.paths.get_active().unwrap().peer_addr(),
+            receiver.paths.get_active().unwrap().local_addr(),
+        );
         receiver.recv(&mut buf[..len], info).unwrap();
     }
 
@@ -703,9 +708,9 @@ pub fn trigger_ack_based_loss<F: BufFactory>(
     let (ack_len, _) = receiver.send(&mut buf).unwrap();
 
     // Sender receives ACK, triggering loss detection.
-    let info = RecvInfo {
-        to: sender.paths.get_active().unwrap().local_addr(),
-        from: sender.paths.get_active().unwrap().peer_addr(),
-    };
+    let info = RecvInfo::new(
+        sender.paths.get_active().unwrap().peer_addr(),
+        sender.paths.get_active().unwrap().local_addr(),
+    );
     sender.recv(&mut buf[..ack_len], info).unwrap();
 }

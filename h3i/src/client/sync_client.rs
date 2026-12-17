@@ -321,10 +321,7 @@ pub fn connect_with_early_data(
                     },
                 };
 
-                let recv_info = quiche::RecvInfo {
-                    to: local_addr,
-                    from,
-                };
+                let recv_info = quiche::RecvInfo::new(from, local_addr);
 
                 // Process potentially coalesced packets.
                 let _read = match conn.recv(&mut buf[..len], recv_info) {

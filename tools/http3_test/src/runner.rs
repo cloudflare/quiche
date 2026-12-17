@@ -184,10 +184,7 @@ pub fn run(
 
             debug!("got {len} bytes");
 
-            let recv_info = quiche::RecvInfo {
-                from,
-                to: local_addr,
-            };
+            let recv_info = quiche::RecvInfo::new(from, local_addr);
 
             // Process potentially coalesced packets.
             let read = match conn.recv(&mut buf[..len], recv_info) {

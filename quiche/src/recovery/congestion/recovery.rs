@@ -31,9 +31,12 @@ use std::time::Instant;
 
 use std::collections::VecDeque;
 
+use super::CongestionEventCause;
 use super::RecoveryConfig;
 use super::Sent;
 
+use crate::ecn::EcnAck;
+use crate::ecn::NewlyAckedEct0;
 use crate::packet::Epoch;
 use crate::ranges::RangeSet;
 use crate::recovery::Bandwidth;
@@ -106,6 +109,8 @@ struct AckedDetectionResult {
     spurious_pkt_thresh: Option<u64>,
     has_ack_eliciting: bool,
     has_in_flight_spurious_loss: bool,
+    /// When the last packet acked after being declared lost was sent.
+    spurious_time_sent: Option<Instant>,
 }
 
 struct LossDetectionResult {
@@ -129,6 +134,7 @@ impl RecoveryEpoch {
         let mut spurious_pkt_thresh = None;
         let mut has_ack_eliciting = false;
         let mut has_in_flight_spurious_loss = false;
+        let mut spurious_time_sent = None;
 
         let largest_ack_received = peer_sent_ack_ranges
             .last()
@@ -176,6 +182,7 @@ impl RecoveryEpoch {
                     spurious_pkt_thresh
                         .get_or_insert(largest_acked - unacked.pkt_num + 1);
                     unacked.time_acked = Some(now);
+                    spurious_time_sent = Some(unacked.time_sent);
 
                     if unacked.in_flight {
                         has_in_flight_spurious_loss = true;
@@ -196,6 +203,7 @@ impl RecoveryEpoch {
                         delivered_time: unacked.delivered_time,
                         first_sent_time: unacked.first_sent_time,
                         is_app_limited: unacked.is_app_limited,
+                        ecn: unacked.ecn,
                     });
 
                     trace!("{} packet newly acked {}", trace_id, unacked.pkt_num);
@@ -217,6 +225,7 @@ impl RecoveryEpoch {
             spurious_pkt_thresh,
             has_ack_eliciting,
             has_in_flight_spurious_loss,
+            spurious_time_sent,
         })
     }
 
@@ -573,15 +582,11 @@ impl LegacyRecovery {
         );
 
         if let Some(pkt) = loss.largest_lost_pkt {
-            if !self.congestion.in_congestion_recovery(pkt.time_sent) {
-                (self.congestion.cc_ops.checkpoint)(&mut self.congestion);
-            }
-
-            (self.congestion.cc_ops.congestion_event)(
-                &mut self.congestion,
+            self.congestion.on_congestion_event(
                 self.bytes_in_flight.get(),
                 loss.lost_bytes,
-                &pkt,
+                pkt.time_sent,
+                CongestionEventCause::Loss,
                 now,
             );
 
@@ -700,7 +705,7 @@ impl RecoveryOps for LegacyRecovery {
     fn on_ack_received(
         &mut self, peer_sent_ack_ranges: &RangeSet, ack_delay: u64, epoch: Epoch,
         handshake_status: HandshakeStatus, now: Instant, skip_pn: Option<u64>,
-        trace_id: &str,
+        ecn: Option<EcnAck<'_>>, trace_id: &str,
     ) -> Result<OnAckReceivedOutcome> {
         let AckedDetectionResult {
             acked_bytes,
@@ -708,6 +713,7 @@ impl RecoveryOps for LegacyRecovery {
             spurious_pkt_thresh,
             has_ack_eliciting,
             has_in_flight_spurious_loss,
+            spurious_time_sent,
         } = self.epochs[epoch].detect_and_remove_acked_packets(
             now,
             peer_sent_ack_ranges,
@@ -730,10 +736,33 @@ impl RecoveryOps for LegacyRecovery {
         }
 
         if self.newly_acked.is_empty() {
+            // Nothing of this path was newly acked: the ACK acks packets of
+            // other paths, or packets already declared lost, or repeats an
+            // earlier one. Its counts become the baseline unchecked, or they
+            // would look new at this path's next ACK. CE marks are only
+            // congestion here for packets declared lost, as the others are
+            // not this path's, and only once the path is ECN capable.
+            if let Some(EcnAck { sender, counts }) = ecn {
+                let congestion = sender.set_baseline(epoch, counts);
+
+                if let Some(time_sent) = spurious_time_sent.filter(|_| congestion)
+                {
+                    self.congestion.on_congestion_event(
+                        self.bytes_in_flight.get(),
+                        0,
+                        time_sent,
+                        CongestionEventCause::Ecn,
+                        now,
+                    );
+                }
+            }
+
             return Ok(OnAckReceivedOutcome::default());
         }
 
         let largest_newly_acked = self.newly_acked.last().unwrap();
+
+        let largest_acked_before = self.epochs[epoch].largest_acked_packet;
 
         // Update `largest_acked_packet` based on the validated `newly_acked`
         // value.
@@ -754,6 +783,52 @@ impl RecoveryOps for LegacyRecovery {
                 now,
                 handshake_status.completed,
             );
+        }
+
+        // Check the ECN counts before detecting losses and growing the
+        // congestion window (RFC 9002 Appendix A.7). After a CE cut, the
+        // packets acked here belong to the new recovery period, so they don't
+        // grow the window, and a loss reported by the same ACK doesn't start
+        // the period as a loss.
+        //
+        // Only an ACK that raises the largest acked packet number is checked,
+        // so that a reordered ACK can't fail the check (RFC 9000 Section
+        // 13.4.2.1). Its CE marks are still a congestion signal, once the path
+        // is ECN capable (RFC 9002 Section 7.1).
+        if let Some(EcnAck { sender, counts }) = ecn {
+            let time_sent = largest_newly_acked.time_sent;
+
+            let ce_time_sent = if Some(largest_acked_pkt_num) >
+                largest_acked_before
+            {
+                let mut ect0 = NewlyAckedEct0::default();
+
+                for a in self
+                    .newly_acked
+                    .iter()
+                    .filter(|a| a.ecn == crate::EcnCodepoint::Ect0)
+                {
+                    ect0.count += 1;
+                    ect0.largest_pkt_num = ect0.largest_pkt_num.max(a.pkt_num);
+                }
+
+                sender.validate(epoch, counts, ect0, time_sent)
+            } else {
+                sender.set_baseline(epoch, counts).then_some(time_sent)
+            };
+
+            // Nothing changes if the packet was sent before the current
+            // recovery period started: one reduction per round trip, even for
+            // CE marks seen while the path was tested.
+            if let Some(ce_time_sent) = ce_time_sent {
+                self.congestion.on_congestion_event(
+                    self.bytes_in_flight.get(),
+                    0,
+                    ce_time_sent,
+                    CongestionEventCause::Ecn,
+                    now,
+                );
+            }
         }
 
         // Detect and mark lost packets without removing them from the sent
@@ -1013,9 +1088,12 @@ impl RecoveryOps for LegacyRecovery {
         0
     }
 
-    #[cfg(test)]
     fn pto_count(&self) -> u32 {
         self.pto_count
+    }
+
+    fn supports_ecn(&self) -> bool {
+        self.congestion.cc_ops.supports_ecn
     }
 
     #[cfg(test)]
@@ -1178,6 +1256,9 @@ pub struct Acked {
     pub first_sent_time: Instant,
 
     pub is_app_limited: bool,
+
+    /// The ECN codepoint the packet was sent with.
+    pub ecn: crate::EcnCodepoint,
 }
 
 #[cfg(test)]

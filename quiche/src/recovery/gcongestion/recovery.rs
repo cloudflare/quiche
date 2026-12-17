@@ -1,3 +1,4 @@
+use crate::ecn::EcnAck;
 use crate::packet;
 use crate::recovery::OnLossDetectionTimeoutOutcome;
 use crate::recovery::INITIAL_TIME_THRESHOLD_OVERHEAD;
@@ -823,10 +824,13 @@ impl RecoveryOps for GRecovery {
     }
 
     // `peer_sent_ack_ranges` should not be used without validation.
+    //
+    // BBR2 does not respond to ECN-CE marks, so packets are not marked and
+    // `_ecn` is not checked (see `supports_ecn()`).
     fn on_ack_received(
         &mut self, peer_sent_ack_ranges: &RangeSet, ack_delay: u64,
         epoch: packet::Epoch, handshake_status: HandshakeStatus, now: Instant,
-        skip_pn: Option<u64>, trace_id: &str,
+        skip_pn: Option<u64>, _ecn: Option<EcnAck<'_>>, trace_id: &str,
     ) -> Result<OnAckReceivedOutcome> {
         let prior_in_flight = self.bytes_in_flight.get();
 
@@ -1149,9 +1153,12 @@ impl RecoveryOps for GRecovery {
             .to_bytes_per_period(Duration::from_secs(1))
     }
 
-    #[cfg(test)]
     fn pto_count(&self) -> u32 {
         self.pto_count
+    }
+
+    fn supports_ecn(&self) -> bool {
+        false
     }
 
     #[cfg(test)]

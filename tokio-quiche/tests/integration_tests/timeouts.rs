@@ -177,10 +177,7 @@ async fn test_handshake_timeout_with_one_client_flight() {
 
     // Receive Retry packet
     let (len, from) = socket.recv_from(&mut out).await.unwrap();
-    let recv_info = quiche::RecvInfo {
-        from,
-        to: socket.local_addr().unwrap(),
-    };
+    let recv_info = quiche::RecvInfo::new(from, socket.local_addr().unwrap());
     let _ = quiche_conn.recv(&mut out[..len], recv_info);
 
     // Send second Initial packet, which will spawn the TQ Handshake IOW
@@ -193,10 +190,8 @@ async fn test_handshake_timeout_with_one_client_flight() {
         async move {
             loop {
                 let (len, from) = socket.recv_from(&mut out).await.unwrap();
-                let recv_info = quiche::RecvInfo {
-                    from,
-                    to: socket.local_addr().unwrap(),
-                };
+                let recv_info =
+                    quiche::RecvInfo::new(from, socket.local_addr().unwrap());
                 let _ = quiche_conn.recv(&mut out[..len], recv_info);
 
                 if let Some(e) = quiche_conn.peer_error().cloned() {
