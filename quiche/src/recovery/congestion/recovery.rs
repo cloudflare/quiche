@@ -121,6 +121,7 @@ struct LossDetectionResult {
 
 impl RecoveryEpoch {
     // `peer_sent_ack_ranges` should not be used without validation.
+    #[allow(clippy::too_many_arguments)]
     fn detect_and_remove_acked_packets(
         &mut self, now: Instant, peer_sent_ack_ranges: &RangeSet,
         newly_acked: &mut Vec<Acked>, rtt_stats: &RttStats, skip_pn: Option<u64>,
@@ -464,6 +465,25 @@ impl LegacyRecovery {
     #[cfg(test)]
     pub fn new(config: &crate::Config) -> Self {
         Self::new_with_config(&RecoveryConfig::from_config(config))
+    }
+
+    /// Returns how many packets were declared lost since the congestion
+    /// controller last saved its state, and how many of those were spurious.
+    #[cfg(test)]
+    pub(crate) fn losses_since_checkpoint(&self) -> (usize, usize) {
+        (self.lost_since_checkpoint, self.spurious_since_checkpoint)
+    }
+
+    /// Returns the packet's loss time if its loss record is still retained.
+    #[cfg(test)]
+    pub(crate) fn time_lost(
+        &self, epoch: Epoch, pkt_num: u64,
+    ) -> Option<Instant> {
+        self.epochs[epoch]
+            .sent_packets
+            .iter()
+            .find(|p| p.pkt_num == pkt_num)
+            .and_then(|p| p.time_lost)
     }
 
     fn loss_time_and_space(&self) -> (Option<Instant>, Epoch) {
