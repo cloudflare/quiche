@@ -200,6 +200,10 @@ fn make_quiche_config(
         config.set_max_pacing_rate(max_pacing_rate);
     }
 
+    if let Some(prefs) = &quic_settings.verify_algorithm_prefs {
+        config.set_verify_algorithm_prefs(prefs)?;
+    }
+
     if quic_settings.verify_peer {
         config.verify_peer(quic_settings.verify_peer);
     }
@@ -329,6 +333,17 @@ mod tests {
     use crate::settings::ConnectionParams;
     use crate::settings::QuicSettings;
     use std::net::SocketAddr;
+
+    #[test]
+    fn invalid_verify_algorithm_prefs_without_client_certificate() {
+        let settings = QuicSettings {
+            verify_algorithm_prefs: Some(vec![0xffff]),
+            ..QuicSettings::default()
+        };
+        let params =
+            ConnectionParams::new_client(settings, None, Default::default());
+        assert!(make_quiche_config(&params, false).is_err());
+    }
 
     #[test]
     fn unchecked_congestion_window_reaches_connections() {

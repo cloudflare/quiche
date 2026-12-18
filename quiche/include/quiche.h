@@ -171,6 +171,12 @@ int quiche_config_load_verify_locations_from_directory(quiche_config *config,
 // Configures the TLS curve preference list (colon-separated, e.g. "X25519MLKEM768:X25519:P-256:P-384").
 int quiche_config_set_curves_list(quiche_config *config, const char *curves);
 
+// Sets TLS signature schemes for verifying peer handshake signatures, in
+// preference order (host-order IDs). A zero count restores the defaults.
+int quiche_config_set_verify_algorithm_prefs(quiche_config *config,
+                                             const uint16_t *prefs,
+                                             size_t num_prefs);
+
 // Configures whether to verify the peer's certificate.
 void quiche_config_verify_peer(quiche_config *config, bool v);
 

@@ -317,6 +317,10 @@ extern "C" {
         ctx: *mut SSL_CTX, groups: *const c_char,
     ) -> c_int;
 
+    pub(super) fn SSL_CTX_set_verify_algorithm_prefs(
+        ctx: *mut SSL_CTX, prefs: *const u16, num_prefs: usize,
+    ) -> c_int;
+
     pub(super) fn SSL_CTX_set_session_cache_mode(
         ctx: *mut SSL_CTX, mode: c_int,
     ) -> c_int;

@@ -285,6 +285,13 @@ pub struct QuicSettings {
     /// [`verify_peer()`]: https://docs.rs/quiche/latest/quiche/struct.Config.html#method.verify_peer
     pub verify_peer: bool,
 
+    /// TLS SignatureScheme IDs for verifying peer handshake signatures, in
+    /// preference order. For example, `Some(vec![0x0807])` accepts only
+    /// Ed25519. By default the TLS context's preferences are left unchanged.
+    ///
+    /// See [`quiche::Config::set_verify_algorithm_prefs()`].
+    pub verify_algorithm_prefs: Option<Vec<u16>>,
+
     /// The maximum size of the receiver connection flow control window.
     ///
     /// Defaults to 24MB.

@@ -784,6 +784,20 @@ impl Config {
         self.tls_ctx.set_curves_list(curves)
     }
 
+    /// Sets the TLS signature schemes used to verify the peer's handshake
+    /// signature, in order of preference.
+    ///
+    /// The values are TLS SignatureScheme IDs in host byte order. For example,
+    /// `&[0x0807, 0x0403, 0x0804]` allows Ed25519, ECDSA P-256 with SHA-256,
+    /// and RSA-PSS with an RSA key and SHA-256. This replaces the entire list.
+    /// An empty slice restores BoringSSL's defaults.
+    ///
+    /// This does not change certificate validation or the algorithms used
+    /// to sign with the local key.
+    pub fn set_verify_algorithm_prefs(&mut self, prefs: &[u16]) -> Result<()> {
+        self.tls_ctx.set_verify_algorithm_prefs(prefs)
+    }
+
     /// Configures whether to verify the peer's certificate.
     ///
     /// This should usually be `true` for client-side connections and `false`
