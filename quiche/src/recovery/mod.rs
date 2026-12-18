@@ -309,6 +309,10 @@ pub trait RecoveryOps {
     #[cfg(test)]
     fn pto_count(&self) -> u32;
 
+    /// Whether the bandwidth samples of new packets are app-limited.
+    #[cfg(test)]
+    fn samples_app_limited(&self) -> bool;
+
     // This value might be `None` when the `enable_relaxed_loss_threshold`
     // experiment is enabled for gcongestion.
     #[cfg(test)]

@@ -817,6 +817,11 @@ impl BBRv2NetworkModel {
             .force_update(self.min_rtt(), self.min_rtt_timestamp().add(duration));
     }
 
+    #[cfg(test)]
+    pub(super) fn samples_app_limited(&self) -> bool {
+        self.bandwidth_sampler.is_app_limited()
+    }
+
     pub(super) fn on_app_limited(&mut self) {
         self.bandwidth_sampler.on_app_limited()
     }

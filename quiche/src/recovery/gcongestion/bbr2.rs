@@ -668,6 +668,11 @@ impl BBRv2 {
     pub(crate) fn rtt_persistent_jump_count(&self) -> u64 {
         self.mode.network_model().rtt_persistent_jump_count()
     }
+
+    #[cfg(test)]
+    pub(super) fn samples_app_limited(&self) -> bool {
+        self.mode.network_model().samples_app_limited()
+    }
 }
 
 impl CongestionControl for BBRv2 {
