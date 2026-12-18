@@ -907,11 +907,12 @@ mod tests {
         assert_eq!(bbr2.cwnd, INIT_WINDOW_PACKETS * INIT_PACKET_SIZE);
     }
 
-    #[test]
-    fn first_rtt_sample_replaces_initial_min_rtt() {
-        // An initial RTT below the path's, as an application that remembers a
-        // faster path could set.
-        let initial_rtt = Duration::from_millis(10);
+    #[rstest]
+    fn first_rtt_sample_replaces_initial_min_rtt(
+        // Below and above the path's RTT.
+        #[values(10, 333)] initial_rtt: u64,
+    ) {
+        let initial_rtt = Duration::from_millis(initial_rtt);
         let mut bbr2 = BBRv2::new(10, 10000, 1200, initial_rtt, None);
         assert_eq!(bbr2.mode.network_model().min_rtt(), initial_rtt);
 

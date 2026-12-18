@@ -88,6 +88,10 @@ impl MinRttFilter {
         self.min_rtt
     }
 
+    fn get_timestamps(&self) -> Instant {
+        self.min_rtt_timestamp
+    }
+
     fn update(&mut self, sample_rtt: Duration, now: Instant) {
         // The first sample replaces the initial RTT even if it is larger, as
         // in Google's MinRttFilter. Otherwise an initial RTT below the path's
@@ -102,11 +106,6 @@ impl MinRttFilter {
     fn force_update(&mut self, sample_rtt: Duration, now: Instant) {
         self.min_rtt = sample_rtt;
         self.min_rtt_timestamp = now;
-        self.has_sample = true;
-    }
-
-    fn postpone(&mut self, duration: Duration) {
-        self.min_rtt_timestamp = self.min_rtt_timestamp.add(duration);
     }
 }
 
@@ -290,6 +289,10 @@ impl BBRv2NetworkModel {
 
     pub(super) fn min_rtt(&self) -> Duration {
         self.min_rtt_filter.get()
+    }
+
+    pub(super) fn min_rtt_timestamp(&self) -> Instant {
+        self.min_rtt_filter.get_timestamps()
     }
 
     pub(super) fn max_bandwidth(&self) -> Bandwidth {
@@ -810,7 +813,8 @@ impl BBRv2NetworkModel {
     }
 
     pub(super) fn postpone_min_rtt_timestamp(&mut self, duration: Duration) {
-        self.min_rtt_filter.postpone(duration);
+        self.min_rtt_filter
+            .force_update(self.min_rtt(), self.min_rtt_timestamp().add(duration));
     }
 
     pub(super) fn on_app_limited(&mut self) {
