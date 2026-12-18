@@ -506,8 +506,12 @@ impl Path {
 
         if self.state == PathState::ValidatingMTU {
             if self.max_challenge_size >= crate::MIN_CLIENT_INITIAL_LEN {
-                // Path MTU is sufficient for QUIC traffic.
+                // Path MTU is sufficient for QUIC traffic; clear any leftover
+                // pre-validation challenges and pending re-probe requests.
                 self.promote_to(PathState::Validated);
+                self.in_flight_challenges.clear();
+                self.last_probe_lost_time = None;
+                self.challenge_requested = false;
                 return true;
             }
 
@@ -1313,6 +1317,28 @@ mod tests {
         );
         assert_eq!(path_mgr.pop_event(), None);
 
+        // Lose one probe and leave another unanswered; validation must not
+        // keep them around.
+        let now = Instant::now();
+        let lost = rand::rand_u64().to_be_bytes();
+        path_mgr.get_mut(pid).unwrap().add_challenge_sent(
+            lost,
+            MIN_CLIENT_INITIAL_LEN,
+            now,
+        );
+        path_mgr.get_mut(pid).unwrap().on_loss_detection_timeout(
+            HandshakeStatus::default(),
+            now,
+            false,
+            "",
+        );
+        let unanswered = rand::rand_u64().to_be_bytes();
+        path_mgr.get_mut(pid).unwrap().add_challenge_sent(
+            unanswered,
+            MIN_CLIENT_INITIAL_LEN,
+            Instant::now(),
+        );
+
         // Fake sending of PathChallenge in a packet of MIN_CLIENT_INITIAL_LEN
         // bytes.
         let data = rand::rand_u64().to_be_bytes();
@@ -1322,8 +1348,13 @@ mod tests {
             Instant::now(),
         );
 
+        // A validation request still pending when the response arrives.
+        path_mgr.get_mut(pid).unwrap().request_validation();
+
         path_mgr.on_response_received(data).unwrap();
 
+        assert!(path_mgr.get(pid).unwrap().in_flight_challenges.is_empty());
+        assert!(path_mgr.get(pid).unwrap().last_probe_lost_time.is_none());
         assert!(!path_mgr.get_mut(pid).unwrap().validation_requested());
         assert!(!path_mgr.get_mut(pid).unwrap().probing_required());
         assert!(!path_mgr.get_mut(pid).unwrap().under_validation());
