@@ -338,7 +338,7 @@ pub extern "C" fn quiche_config_set_max_ack_delay(config: &mut Config, v: u64) {
 
 #[no_mangle]
 pub extern "C" fn quiche_config_set_initial_rtt(config: &mut Config, v: u64) {
-    // A zero RTT would give a zero PTO and an infinite initial pacing rate.
+    // A zero RTT would leave BBRv2 with a zero min RTT, and so a zero BDP.
     config.set_initial_rtt(Duration::from_millis(v.max(1)));
 }
 
