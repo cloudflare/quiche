@@ -13832,6 +13832,7 @@ fn pmtud_probe_retry_after_loss(
     config.set_max_send_udp_payload_size(1400);
     config.discover_pmtu(true);
     config.set_pmtud_max_probes(2);
+    config.set_pmtud_raise_timer(Duration::from_millis(50));
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
@@ -13944,6 +13945,90 @@ fn pmtud_probe_retry_after_loss(
     assert!(pmtus.len() > 1);
     assert!(pmtus.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(pmtus.last(), Some(&current_mtu));
+
+    // Once the raise timer expires, the path re-enters the Search Phase and
+    // probes the maximum supported MTU again.
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert!(pmtud.should_probe());
+    assert_eq!(pmtud.get_probe_size(), 1400);
+
+    assert_eq!(pipe.advance(), Ok(()));
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert_eq!(pmtud.get_pmtu(), Some(1400));
+    assert_eq!(pmtud.raise_timer(), None);
+    assert_eq!(
+        pipe.client.path_event_next(),
+        Some(PathEvent::PmtuUpdated {
+            local: path_stats.local_addr,
+            peer: path_stats.peer_addr,
+            pmtu: 1400,
+        })
+    );
+    assert_eq!(pipe.client.path_event_next(), None);
+}
+
+#[rstest]
+/// PMTUD never probes above the peer's `max_udp_payload_size`, and a PMTU
+/// capped by it leaves nothing for the raise timer to raise.
+fn pmtud_capped_by_peer_max_udp_payload_size(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut client_config = Config::new(PROTOCOL_VERSION).unwrap();
+    client_config
+        .set_cc_algorithm_name(cc_algorithm_name)
+        .unwrap();
+    client_config.set_application_protos(&[b"proto1"]).unwrap();
+    client_config.verify_peer(false);
+    client_config.set_max_send_udp_payload_size(1400);
+    client_config.discover_pmtu(true);
+    client_config.set_pmtud_raise_timer(Duration::from_millis(50));
+
+    let mut server_config = Config::new(PROTOCOL_VERSION).unwrap();
+    server_config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    server_config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    server_config.set_application_protos(&[b"proto1"]).unwrap();
+    server_config.set_max_recv_udp_payload_size(1300);
+
+    let mut pipe = test_utils::Pipe::with_client_and_server_config(
+        &mut client_config,
+        &mut server_config,
+    )
+    .unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let pmtud = pipe
+        .client
+        .paths
+        .get_active()
+        .unwrap()
+        .pmtud
+        .as_ref()
+        .unwrap();
+    assert_eq!(pmtud.get_pmtu(), Some(1300));
+    assert_eq!(pmtud.raise_timer(), None);
 }
 
 #[cfg(feature = "boringssl-boring-crate")]
