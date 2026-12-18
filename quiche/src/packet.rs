@@ -567,11 +567,11 @@ impl std::fmt::Debug for Header<'_> {
 }
 
 pub fn pkt_num_len(pn: u64, largest_acked: u64) -> usize {
-    let num_unacked: u64 = pn.saturating_sub(largest_acked) + 1;
-    // computes ceil of num_unacked.log2() + 1
+    let num_unacked: u64 = pn.saturating_sub(largest_acked);
+    // computes floor(num_unacked.log2()) + 2 (== ceil(log2(num_unacked + 1)) + 1)
     let min_bits = u64::BITS - num_unacked.leading_zeros() + 1;
-    // get the num len in bytes
-    min_bits.div_ceil(8) as usize
+    // get the num len in bytes, clamped to MAX_PKT_NUM_LEN (4)
+    min_bits.div_ceil(8).clamp(1, MAX_PKT_NUM_LEN as u32) as usize
 }
 
 pub fn decrypt_hdr(
@@ -2331,4 +2331,37 @@ mod tests {
         // Skip pn after handshake complete
         assert!(skip_manager.should_skip_pn(handshake_completed));
     }
+
+    #[test]
+fn path_probe_after_2_pow_31_packets() {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    config.load_cert_chain_from_pem_file("examples/cert.crt").unwrap();
+    config.load_priv_key_from_pem_file("examples/cert.key").unwrap();
+    config.set_application_protos(&[b"proto1"]).unwrap();
+    config.verify_peer(false);
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let (c_cid, c_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&c_cid, c_reset_token, true), Ok(1));
+    let (s_cid, s_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.server.new_scid(&s_cid, s_reset_token, true), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Simulate a long-lived connection reaching 2^31 - 1 sent packets.
+    pipe.client.next_pkt_num = 2_147_483_647;
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+
+    // Without the pkt_num_len fix, pipe.client.send() fails with Err(Error::InvalidPacket).
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(
+        pipe.client.path_event_next(),
+        Some(PathEvent::Validated(client_addr_2, server_addr)),
+    );
+}
 }
