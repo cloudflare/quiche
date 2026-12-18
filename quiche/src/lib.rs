@@ -1478,6 +1478,10 @@ where
     /// Number of stream data bytes that can be buffered.
     tx_cap: usize,
 
+    /// The last stream whose data did not fit in `tx_cap`. The application may
+    /// be waiting for capacity to write more to it.
+    tx_cap_blocked: Option<u64>,
+
     /// The send capacity factor.
     tx_cap_factor: f64,
 
@@ -2188,6 +2192,7 @@ impl<F: BufFactory> Connection<F> {
             should_send_max_streams_uni: false,
 
             tx_cap: 0,
+            tx_cap_blocked: None,
             tx_cap_factor: config.tx_cap_factor,
 
             tx_data: 0,
@@ -4195,7 +4200,27 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        let pkt_type = self.write_pkt_type(send_pid)?;
+        let pkt_type = match self.write_pkt_type(send_pid) {
+            Err(Error::Done) => {
+                // Nothing left to send: report it here too, as no packet is
+                // built for the check in `send_single_for_type()` to run.
+                let recovery = &mut self.paths.get_mut(send_pid)?.recovery;
+
+                if recovery.cwnd_available() > LEGACY_APP_LIMITED_BYTE_THRESHOLD &&
+                    !is_tx_cap_blocked(
+                        self.tx_cap_blocked,
+                        &self.streams,
+                        self.max_tx_data.saturating_sub(self.tx_data),
+                    )
+                {
+                    recovery.on_app_limited();
+                }
+
+                return Err(Error::Done);
+            },
+
+            res => res?,
+        };
         let epoch = pkt_type.to_epoch()?;
         let send_path = self.paths.get(send_pid)?;
 
@@ -5473,7 +5498,12 @@ impl<F: BufFactory> Connection<F> {
         if !has_data &&
             !stream_data_skipped &&
             !dgram_emitted &&
-            send_limit_from_cwnd > LEGACY_APP_LIMITED_BYTE_THRESHOLD
+            send_limit_from_cwnd > LEGACY_APP_LIMITED_BYTE_THRESHOLD &&
+            !is_tx_cap_blocked(
+                self.tx_cap_blocked,
+                &self.streams,
+                self.max_tx_data.saturating_sub(self.tx_data),
+            )
         {
             path.recovery.on_app_limited();
         }
@@ -6235,6 +6265,8 @@ impl<F: BufFactory> Connection<F> {
         // When the cap is zero, the method returns Ok(0) *only* when the passed
         // buffer is empty. We return Error::Done otherwise.
         if cap == 0 && len > 0 {
+            self.tx_cap_blocked = Some(stream_id);
+
             if was_writable {
                 // When `stream_writable_next()` returns a stream, the writable
                 // mark is removed, but because the stream is blocked by the
@@ -6301,6 +6333,15 @@ impl<F: BufFactory> Connection<F> {
         }
 
         self.tx_cap -= sent;
+
+        // An empty write doesn't tell whether there is more data to come.
+        if fin || sent > 0 {
+            if !fin && self.tx_cap <= LEGACY_APP_LIMITED_BYTE_THRESHOLD {
+                self.tx_cap_blocked = Some(stream_id);
+            } else if self.tx_cap_blocked == Some(stream_id) {
+                self.tx_cap_blocked = None;
+            }
+        }
 
         self.tx_data += sent as u64;
 
@@ -6714,7 +6755,13 @@ impl<F: BufFactory> Connection<F> {
                 stream.send.update_blocked_at(Some(max_off));
                 self.streams.insert_blocked(stream_id, max_off);
             }
-        } else if is_writable {
+
+            return Ok(false);
+        }
+
+        self.tx_cap_blocked = Some(stream_id);
+
+        if is_writable {
             // When `stream_writable_next()` returns a stream, the writable
             // mark is removed, but because the stream is blocked by the
             // connection-level send capacity it won't be marked as writable
@@ -9681,6 +9728,23 @@ impl<F: BufFactory> AsMut<boring::ssl::SslRef> for Connection<F> {
     fn as_mut(&mut self) -> &mut boring::ssl::SslRef {
         self.handshake.ssl_mut()
     }
+}
+
+/// Returns true if the application may have more data to write, but was held
+/// back by the send capacity derived from the congestion window.
+///
+/// This matters when it calls `send()` before writing again: the sender is not
+/// app-limited then, even if all the buffered data was sent.
+fn is_tx_cap_blocked<F: BufFactory>(
+    blocked_stream: Option<u64>, streams: &stream::StreamMap<F>,
+    max_data_left: u64,
+) -> bool {
+    // The peer's flow control also limits `tx_cap`, but then it is not the
+    // congestion window that holds data back.
+    max_data_left > LEGACY_APP_LIMITED_BYTE_THRESHOLD as u64 &&
+        blocked_stream
+            .and_then(|id| streams.get(id))
+            .is_some_and(|s| !s.send.is_fin() && !s.send.is_reset())
 }
 
 /// Maps an `Error` to `Error::Done`, or itself.

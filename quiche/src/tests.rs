@@ -8079,6 +8079,166 @@ fn app_limited_not_changed_on_no_new_frames(
         .app_limited());
 }
 
+/// Returns an established pipe using BBRv2.
+fn bbr2_pipe(max_data: u64) -> test_utils::Pipe {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name("bbr2_gcongestion"), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(max_data);
+    config.set_initial_max_stream_data_bidi_local(10_000_000);
+    config.set_initial_max_stream_data_bidi_remote(10_000_000);
+    config.set_initial_max_streams_bidi(10);
+    config.verify_peer(false);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    pipe
+}
+
+#[test]
+fn app_limited_small_exchanges() {
+    let mut pipe = bbr2_pipe(10_000_000);
+
+    // Small request/response exchanges, each end answering at once, so its
+    // ACK rides with its data and no ACK-only packet is built. The sender
+    // only learns that it ran out of data when nothing is left to send.
+    let mut buf = [0; 64];
+    assert_eq!(pipe.client.stream_send(0, b"ping", false), Ok(4));
+
+    for _ in 0..20 {
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        assert!(samples_app_limited(&pipe.client));
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let (len, _) = pipe.server.stream_recv(0, &mut buf).unwrap();
+        assert_eq!(pipe.server.stream_send(0, &buf[..len], false), Ok(len));
+
+        let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+        assert!(samples_app_limited(&pipe.server));
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+        let (len, _) = pipe.client.stream_recv(0, &mut buf).unwrap();
+        assert_eq!(pipe.client.stream_send(0, &buf[..len], false), Ok(len));
+    }
+
+    // BBR must not take those rounds for a bandwidth plateau, nor leave
+    // STARTUP at the rate they deliver.
+    for conn in [&pipe.client, &pipe.server] {
+        let recovery = &conn.paths.get_active().expect("no active").recovery;
+        assert_eq!(recovery.startup_exit(), None);
+    }
+}
+
+#[rstest]
+fn app_limited_bulk_write_after_send(
+    // How the application finds out how much it can write.
+    #[values("stream_send", "stream_capacity", "stream_writable")] check: &str,
+    // What it also writes to other streams.
+    #[values("nothing", "a byte", "empty fin")] other_stream: &str,
+) {
+    const CHUNK: usize = 5000;
+
+    let mut pipe = bbr2_pipe(10_000_000);
+    let data = vec![0; 4_000_000];
+    let mut drained_with_room = false;
+
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+    assert_eq!(pipe.client.stream_send(4, b"a", false), Ok(1));
+
+    for round in 0..6 {
+        // The application writes only after `send()` returned `Done`.
+        match check {
+            "stream_send" => {
+                pipe.client.stream_send(0, &data, false).unwrap();
+            },
+
+            "stream_capacity" => {
+                let cap = pipe.client.stream_capacity(0).unwrap();
+                pipe.client.stream_send(0, &data[..cap], false).unwrap();
+            },
+
+            _ =>
+                while pipe.client.stream_writable(0, CHUNK).unwrap() {
+                    pipe.client.stream_send(0, &data[..CHUNK], false).unwrap();
+                },
+        }
+
+        if other_stream == "empty fin" {
+            assert_eq!(pipe.client.stream_send(8 + 4 * round, b"", true), Ok(0));
+        }
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+        stream_recv_discard(&mut pipe.server, false, 0).unwrap();
+        // Something for the client to acknowledge, maybe in an ACK-only packet.
+        assert_eq!(pipe.server.stream_send(4, b"b", false), Ok(1));
+        let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+        if other_stream == "a byte" {
+            assert_eq!(pipe.client.stream_send(4, b"a", false), Ok(1));
+        }
+
+        // Drains what did not fit in the congestion window before.
+        if let Ok(flight) = test_utils::emit_flight(&mut pipe.client) {
+            test_utils::process_flight(&mut pipe.server, flight).unwrap();
+        }
+
+        let path = pipe.client.paths.get_active().expect("no active");
+        drained_with_room |= !pipe.client.streams.has_flushable() &&
+            path.recovery.cwnd_available() > 1200;
+
+        // A connection starts app-limited, until it fills a round.
+        if round > 1 {
+            assert!(!samples_app_limited(&pipe.client), "round {round}");
+        }
+    }
+
+    assert!(drained_with_room);
+
+    // Once it has nothing else to write, it is app-limited.
+    pipe.advance().unwrap();
+    assert_eq!(pipe.client.stream_send(0, b"end", true), Ok(3));
+    test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(samples_app_limited(&pipe.client));
+}
+
+#[test]
+fn app_limited_by_flow_control() {
+    let mut pipe = bbr2_pipe(20000);
+    let data = [0; 100_000];
+
+    // Fills the congestion window.
+    let sent = pipe.client.stream_send(0, &data, false).unwrap();
+    assert!(sent < 20000);
+    pipe.advance().unwrap();
+    assert!(!samples_app_limited(&pipe.client));
+
+    // Then the peer's flow control cuts the write, so more data would not be
+    // sent either.
+    assert_eq!(pipe.client.stream_send(0, &data, false), Ok(20000 - sent));
+    test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(samples_app_limited(&pipe.client));
+}
+
+fn samples_app_limited(conn: &Connection) -> bool {
+    conn.paths
+        .get_active()
+        .expect("no active")
+        .recovery
+        .samples_app_limited()
+}
+
 #[rstest]
 fn limit_ack_ranges(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

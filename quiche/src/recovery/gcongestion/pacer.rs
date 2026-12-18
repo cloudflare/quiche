@@ -283,6 +283,11 @@ impl Pacer {
         self.sender.ssthresh()
     }
 
+    #[cfg(test)]
+    pub fn samples_app_limited(&self) -> bool {
+        self.sender.samples_app_limited()
+    }
+
     #[cfg(any(test, feature = "qlog"))]
     pub fn is_app_limited(&self, bytes_in_flight: usize) -> bool {
         !self.is_cwnd_limited(bytes_in_flight)

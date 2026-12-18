@@ -79,6 +79,8 @@ impl RoundTripCounter {
 struct MinRttFilter {
     min_rtt: Duration,
     min_rtt_timestamp: Instant,
+    /// Whether `min_rtt` comes from a sample, and not from the initial RTT.
+    has_sample: bool,
 }
 
 impl MinRttFilter {
@@ -91,9 +93,13 @@ impl MinRttFilter {
     }
 
     fn update(&mut self, sample_rtt: Duration, now: Instant) {
-        if sample_rtt < self.min_rtt {
+        // The first sample replaces the initial RTT even if it is larger, as
+        // in Google's MinRttFilter. Otherwise an initial RTT below the path's
+        // would stay as the min RTT until it expires.
+        if sample_rtt < self.min_rtt || !self.has_sample {
             self.min_rtt = sample_rtt;
             self.min_rtt_timestamp = now;
+            self.has_sample = true;
         }
     }
 
@@ -215,6 +221,7 @@ impl BBRv2NetworkModel {
             min_rtt_filter: MinRttFilter {
                 min_rtt: initial_rtt,
                 min_rtt_timestamp: Instant::now(),
+                has_sample: false,
             },
             max_bandwidth_filter: MaxBandwidthFilter {
                 max_bandwidth: [Bandwidth::zero(), Bandwidth::zero()],
@@ -808,6 +815,11 @@ impl BBRv2NetworkModel {
     pub(super) fn postpone_min_rtt_timestamp(&mut self, duration: Duration) {
         self.min_rtt_filter
             .force_update(self.min_rtt(), self.min_rtt_timestamp().add(duration));
+    }
+
+    #[cfg(test)]
+    pub(super) fn samples_app_limited(&self) -> bool {
+        self.bandwidth_sampler.is_app_limited()
     }
 
     pub(super) fn on_app_limited(&mut self) {

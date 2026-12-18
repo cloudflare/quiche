@@ -1051,6 +1051,12 @@ impl RecoveryOps for LegacyRecovery {
         self.epochs[epoch].test_largest_sent_pkt_num_on_path
     }
 
+    #[cfg(test)]
+    fn samples_app_limited(&self) -> bool {
+        // Not implemented for legacy recovery.
+        false
+    }
+
     #[cfg(any(test, feature = "qlog"))]
     fn app_limited(&self) -> bool {
         self.congestion.app_limited

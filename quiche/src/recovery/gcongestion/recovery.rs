@@ -1183,6 +1183,11 @@ impl RecoveryOps for GRecovery {
         self.epochs[epoch].test_largest_sent_pkt_num_on_path
     }
 
+    #[cfg(test)]
+    fn samples_app_limited(&self) -> bool {
+        self.pacer.samples_app_limited()
+    }
+
     #[cfg(any(test, feature = "qlog"))]
     fn app_limited(&self) -> bool {
         self.pacer.is_app_limited(self.bytes_in_flight.get())
