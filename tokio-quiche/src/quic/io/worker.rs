@@ -24,6 +24,7 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -551,7 +552,15 @@ where
                     current_deadline = None;
                     sleep.as_mut().reset((now + DEFAULT_SLEEP).into());
                 }
-                Some(pkt) = incoming_recv.recv() => ctx.in_pkt = Some(pkt),
+                pkt = incoming_recv.recv() => match pkt {
+                    Some(pkt) => ctx.in_pkt = Some(pkt),
+                    // The packet router has stopped, so no more packets
+                    // will arrive.
+                    None => return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "packet router stopped",
+                    ).into()),
+                },
                 directive = self.wait_for_data_or_handshake(qconn, application) => {
                     match directive? {
                         WaitForDataOrHandshakeDirective::Flush(send_buf) => {

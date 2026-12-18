@@ -55,6 +55,7 @@ use quiche::MAX_CONN_ID_LEN;
 use std::default::Default;
 use std::future::Future;
 use std::io;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -524,7 +525,6 @@ where
         {
             use libc::SOL_SOCKET;
             use libc::SO_MARK;
-            use nix::errno::Errno;
             use nix::sys::socket::*;
             use std::net::SocketAddrV4;
             use std::net::SocketAddrV6;
@@ -561,7 +561,10 @@ where
 
                         let address = match r.address {
                             Some(inner) => inner,
-                            _ => return Poll::Ready(Err(Errno::EINVAL.into())),
+                            _ =>
+                                return Poll::Ready(Err(
+                                    io::ErrorKind::InvalidData.into(),
+                                )),
                         };
 
                         let peer_addr = match address.family() {
@@ -574,7 +577,9 @@ where
                             )
                             .into(),
                             _ => {
-                                return Poll::Ready(Err(Errno::EINVAL.into()));
+                                return Poll::Ready(Err(
+                                    io::ErrorKind::InvalidData.into(),
+                                ));
                             },
                         };
 
@@ -721,12 +726,15 @@ where
         }
     }
 
-    fn poll_process_packet(&mut self, cx: &mut Context) -> Poll<()> {
+    fn poll_process_packet(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         let pkt_data = match ready!(self.poll_recv_and_rx_time(cx)) {
             Ok(v) => v,
             Err(e) => {
-                log::error!("Incoming packet router encountered recvmsg error"; "error" => e);
-                return Poll::Ready(());
+                log::error!("Incoming packet router encountered recvmsg error"; "error" => &e);
+                return Poll::Ready(match e.kind() {
+                    ErrorKind::InvalidInput => Err(e),
+                    _ => Ok(()),
+                });
             },
         };
 
@@ -760,7 +768,7 @@ where
         // Only error handling below - if `on_incoming` was successful,
         // we return here
         let Err(e) = res else {
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         };
 
         let err_type = initial_packet_error_type(&e);
@@ -786,7 +794,7 @@ where
             let _ = self.accept_sink.try_send(Err(e));
         }
 
-        Poll::Ready(())
+        Poll::Ready(Ok(()))
     }
 
     fn poll_conn_map_commands(&mut self, cx: &mut Context) -> Poll<()> {
@@ -904,7 +912,7 @@ where
             // Finally, process up to `PACKET_RX_YIELD_AFTER` packet batches. If
             // no more packets are available, wait to be woken again.
             for _ in 0..PACKET_RX_YIELD_AFTER {
-                ready!(self.poll_process_packet(cx));
+                ready!(self.poll_process_packet(cx))?;
             }
         }
     }
@@ -1134,6 +1142,139 @@ mod tests {
         // NOTE: this is a smoke test - in case of issues `closed()` future will
         // never resolve hanging the test.
         incoming_tx.closed().await;
+    }
+
+    /// Receives one datagram from `socket`, fails each later receive with the
+    /// next queued error, then stays pending.
+    struct FailingRecv {
+        socket: Arc<UdpSocket>,
+        received: bool,
+        errors: std::collections::VecDeque<io::Error>,
+    }
+
+    impl DatagramSocketRecv for FailingRecv {
+        fn poll_recv(
+            &mut self, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_recv_from(cx, buf).map_ok(|_| ())
+        }
+
+        fn poll_recv_from(
+            &mut self, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<SocketAddr>> {
+            if !self.received {
+                let addr = ready!(self.socket.poll_recv_from(cx, buf))?;
+                self.received = true;
+                return Poll::Ready(Ok(addr));
+            }
+
+            match self.errors.pop_front() {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_router_and_workers_exit_on_einval() {
+        // Without timeouts, only the router stopping can end the worker.
+        let quic_settings = QuicSettings {
+            disable_client_ip_validation: true,
+            handshake_timeout: None,
+            max_idle_timeout: None,
+            ..Default::default()
+        };
+        let params = ConnectionParams::new_server(
+            quic_settings,
+            TlsCertificatePaths {
+                cert: TEST_CERT_FILE,
+                private_key: TEST_KEY_FILE,
+                kind: crate::settings::CertificateKind::X509,
+            },
+            Hooks::default(),
+        );
+        let config = Config::new(&params, SocketCapabilities::default()).unwrap();
+
+        let socket_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket_tx.local_addr().unwrap();
+        let acceptor = ConnectionAcceptor::new(
+            ConnectionAcceptorConfig {
+                disable_client_ip_validation: config.disable_client_ip_validation,
+                enable_per_connection_dscp: false,
+                qlog_dir: None,
+                qlog_compression: config.qlog_compression,
+                keylog_file: None,
+                #[cfg(target_os = "linux")]
+                with_pktinfo: false,
+            },
+            Arc::clone(&socket_tx),
+            Default::default(),
+            Arc::new(SimpleConnectionIdGenerator),
+            DefaultMetrics,
+        );
+
+        // A refused receive is transient and must not stop the router; EINVAL
+        // means the socket is unusable and must.
+        let socket_rx = FailingRecv {
+            socket: Arc::clone(&socket_tx),
+            received: false,
+            errors: [
+                io::Error::from(ErrorKind::ConnectionRefused),
+                io::Error::from(ErrorKind::InvalidInput),
+            ]
+            .into(),
+        };
+
+        let (router, mut incoming) = InboundPacketRouter::new(
+            config,
+            socket_tx,
+            socket_rx,
+            local_addr,
+            acceptor,
+            DefaultMetrics,
+        );
+        let router = tokio::spawn(router);
+
+        // Send a client Initial so the router starts a connection.
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client_config =
+            quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_config
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_config.verify_peer(false);
+        let mut client = quiche::connect(
+            None,
+            &ConnectionId::from_ref(&[0xba; MAX_CONN_ID_LEN]),
+            client_socket.local_addr().unwrap(),
+            local_addr,
+            &mut client_config,
+        )
+        .unwrap();
+        let mut buf = [0; MAX_DATAGRAM_SIZE];
+        let (len, _) = client.send(&mut buf).unwrap();
+        client_socket
+            .send_to(&buf[..len], local_addr)
+            .await
+            .unwrap();
+
+        let iqc = incoming.recv().await.unwrap().unwrap();
+
+        let err = time::timeout(Duration::from_secs(5), router)
+            .await
+            .expect("router should exit on EINVAL")
+            .unwrap()
+            .expect_err("router should fail on EINVAL");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let (h3_driver, mut h3_controller) =
+            ServerH3Driver::new(Http3Settings::default());
+        let _conn = iqc.start(h3_driver);
+        time::timeout(Duration::from_secs(5), async {
+            while h3_controller.event_receiver_mut().recv().await.is_some() {}
+        })
+        .await
+        .expect("worker should exit once the router stops");
     }
 
     #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
