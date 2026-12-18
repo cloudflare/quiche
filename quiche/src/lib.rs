@@ -8960,7 +8960,14 @@ impl<F: BufFactory> Connection<F> {
                     self.data_blocked_recv_count.saturating_add(1);
             },
 
-            frame::Frame::StreamDataBlocked { .. } => {
+            frame::Frame::StreamDataBlocked { stream_id, .. } => {
+                // Peer can't send on our unidirectional streams.
+                if !stream::is_bidi(stream_id) &&
+                    stream::is_local(stream_id, self.is_server)
+                {
+                    return Err(Error::InvalidStreamState(stream_id));
+                }
+
                 self.stream_data_blocked_recv_count =
                     self.stream_data_blocked_recv_count.saturating_add(1);
             },
