@@ -3381,6 +3381,312 @@ mod tests {
             "No packets should be marked as lost - PTO only retransmits"
         );
     }
+    /// Drives a CUBIC recovery into congestion avoidance, with packets 0 to 33
+    /// acknowledged or lost. Returns the recovery and the time of the last
+    /// acknowledgment.
+    fn cubic_in_congestion_avoidance() -> (Recovery, Instant) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm(CongestionControlAlgorithm::CUBIC);
+
+        let mut r = Recovery::new(&cfg);
+        let mut now = Instant::now();
+        let rtt = Duration::from_millis(50);
+
+        // Slow start: one window, fully acknowledged.
+        send_test_packets(&mut r, 0..10, false, now);
+        now += rtt;
+        ack_test_packets(&mut r, &[0..10], now);
+
+        // A first loss event (packets 10 to 12) ends slow start.
+        send_test_packets(&mut r, 10..30, false, now);
+        now += rtt;
+        ack_test_packets(&mut r, &[13..30], now);
+        assert_eq!(r.lost_count(), 3);
+
+        // Congestion avoidance: a few packets sent after the cut are
+        // acknowledged.
+        send_test_packets(&mut r, 30..34, false, now);
+        now += rtt;
+        ack_test_packets(&mut r, &[30..34], now);
+
+        (r, now)
+    }
+
+    /// Drives a CUBIC recovery into congestion avoidance and sends packets 34
+    /// to 47, one round trip before the returned time. Returns the recovery,
+    /// that time, and the congestion window before any of them is lost.
+    fn cubic_after_real_losses() -> (Recovery, Instant, usize) {
+        let (mut r, mut now) = cubic_in_congestion_avoidance();
+        let rtt = Duration::from_millis(50);
+
+        let cwnd_before = r.cwnd();
+
+        // The packets of the loss event under test.
+        send_test_packets(&mut r, 34..48, false, now);
+        now += rtt;
+
+        (r, now, cwnd_before)
+    }
+
+    fn send_test_packets(
+        r: &mut Recovery, pkt_nums: std::ops::Range<u64>, is_pmtud_probe: bool,
+        now: Instant,
+    ) {
+        for pkt_num in pkt_nums {
+            let p = Sent {
+                pkt_num,
+                frames: smallvec![],
+                time_sent: now,
+                time_acked: None,
+                time_lost: None,
+                size: 1200,
+                ack_eliciting: true,
+                in_flight: true,
+                delivered: 0,
+                delivered_time: now,
+                first_sent_time: now,
+                is_app_limited: false,
+                tx_in_flight: 0,
+                lost: 0,
+                has_data: true,
+                is_pmtud_probe,
+            };
+
+            r.on_packet_sent(
+                p,
+                packet::Epoch::Application,
+                HandshakeStatus::default(),
+                now,
+                "",
+            );
+        }
+    }
+
+    fn ack_test_packets(
+        r: &mut Recovery, ranges: &[std::ops::Range<u64>], now: Instant,
+    ) {
+        let mut acked = RangeSet::default();
+        for range in ranges {
+            acked.insert(range.clone());
+        }
+
+        r.on_ack_received(
+            &acked,
+            0,
+            packet::Epoch::Application,
+            HandshakeStatus::default(),
+            now,
+            None,
+            "",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cubic_spurious_loss_among_real_losses_keeps_cwnd_cut() {
+        let (mut r, mut now, cwnd_before) = cubic_after_real_losses();
+
+        // Packets 34 to 37 are lost for good and packet 38 is only late: it is
+        // declared lost with them.
+        ack_test_packets(&mut r, &[39..48], now);
+        assert_eq!(r.lost_count(), 8);
+
+        let cwnd_cut = r.cwnd();
+        assert!(cwnd_cut < cwnd_before);
+
+        // Packet 38 arrives after all. The four real losses stand, so the
+        // window reduction stands too.
+        now += Duration::from_millis(5);
+        ack_test_packets(&mut r, &[38..48], now);
+        assert_eq!(r.lost_spurious_count(), 1);
+        assert_eq!(r.cwnd(), cwnd_cut);
+    }
+
+    #[test]
+    fn cubic_only_spurious_losses_roll_back_cwnd_cut() {
+        let (mut r, mut now, cwnd_before) = cubic_after_real_losses();
+
+        // Packets 34 to 37 are only late: all four are declared lost.
+        ack_test_packets(&mut r, &[38..48], now);
+        assert_eq!(r.lost_count(), 7);
+        assert!(r.cwnd() < cwnd_before);
+
+        // All four arrive after all, so the window reduction is undone.
+        now += Duration::from_millis(5);
+        ack_test_packets(&mut r, &[34..48], now);
+        assert_eq!(r.lost_spurious_count(), 4);
+        assert_eq!(r.cwnd(), cwnd_before);
+    }
+
+    #[test]
+    fn cubic_late_pmtud_probe_keeps_cwnd_cut() {
+        let (mut r, mut now, cwnd_before) = cubic_after_real_losses();
+
+        // Packets 34 to 37 are lost for good.
+        ack_test_packets(&mut r, &[38..48], now);
+        assert_eq!(r.lost_count(), 7);
+
+        let cwnd_cut = r.cwnd();
+        assert!(cwnd_cut < cwnd_before);
+
+        // A PMTUD probe is overtaken by three later packets and declared lost,
+        // which is not a congestion event.
+        send_test_packets(&mut r, 48..49, true, now);
+        send_test_packets(&mut r, 49..52, false, now);
+        now += Duration::from_millis(50);
+        ack_test_packets(&mut r, &[49..52], now);
+        assert_eq!(r.lost_count(), 7);
+
+        let cwnd_cut = cwnd_cut.max(r.cwnd());
+
+        // The probe arrives after all. It caused no window reduction, so its
+        // acknowledgment must not undo the earlier one.
+        now += Duration::from_millis(5);
+        ack_test_packets(&mut r, &[48..52], now);
+        assert_eq!(r.lost_spurious_count(), 1);
+        assert!(r.cwnd() <= cwnd_cut);
+        assert!(r.cwnd() < cwnd_before);
+    }
+
+    /// The state of a CUBIC recovery after two window reductions.
+    struct TwoCwndCuts {
+        r: Recovery,
+        now: Instant,
+        /// When the first reduction happened.
+        first_cut_time: Instant,
+        /// When the second reduction happened.
+        second_cut_time: Instant,
+        /// The congestion window the second reduction started from.
+        cwnd_before_second_cut: usize,
+    }
+
+    fn legacy(r: &Recovery) -> &LegacyRecovery {
+        match r {
+            Recovery::Legacy(r) => r,
+            Recovery::GCongestion(_) => panic!("not a legacy recovery"),
+        }
+    }
+
+    /// Drives a CUBIC recovery through two window reductions, each caused by
+    /// one packet lost by the packet threshold: packet 34, then packet 38
+    /// 35ms later. Both records are still kept on return, and the counts
+    /// cover the second reduction only.
+    fn cubic_after_two_cwnd_cuts() -> TwoCwndCuts {
+        let (mut r, mut now) = cubic_in_congestion_avoidance();
+        assert_eq!(r.pkt_thresh(), Some(3));
+
+        let cwnd_before = r.cwnd();
+        let lost_before = r.lost_count();
+
+        // Only packet 37 of 34 to 37 is acknowledged, so packet 34 is declared
+        // lost. Packets 35 and 36 stay in flight.
+        send_test_packets(&mut r, 34..38, false, now);
+        now += Duration::from_millis(50);
+        ack_test_packets(&mut r, &[37..38], now);
+        assert_eq!(r.lost_count(), lost_before + 1);
+        assert!(r.cwnd() < cwnd_before);
+
+        let first_cut_time = now;
+        assert_eq!(
+            legacy(&r).congestion.congestion_recovery_start_time,
+            Some(first_cut_time)
+        );
+
+        // Packets 38 to 41 are sent after the first reduction, so a loss
+        // among them is a new congestion event.
+        now += Duration::from_millis(1);
+        send_test_packets(&mut r, 38..42, false, now);
+
+        // Packets 35 and 36 arrive, which leaves packet 34 as the only loss
+        // of the first event.
+        now += Duration::from_millis(2);
+        // No loss timer is due yet, so packets 35 and 36 are not lost by the
+        // time threshold.
+        assert!(r.loss_detection_timer().unwrap() > now);
+        ack_test_packets(&mut r, &[35..38], now);
+        assert_eq!(r.lost_count(), lost_before + 1);
+
+        let cwnd_before_second_cut = r.cwnd();
+
+        // Only packet 41 of 38 to 41 is acknowledged, so packet 38 is the one
+        // new loss.
+        now += Duration::from_millis(32);
+        ack_test_packets(&mut r, &[35..38, 41..42], now);
+        assert_eq!(r.lost_count(), lost_before + 2);
+        assert!(r.cwnd() < cwnd_before_second_cut);
+
+        let second_cut_time = now;
+        assert_eq!(
+            legacy(&r).congestion.congestion_recovery_start_time,
+            Some(second_cut_time)
+        );
+
+        // The record of each loss is still kept, and only packet 38 counts
+        // against the state saved ahead of the second reduction.
+        let epoch = packet::Epoch::Application;
+        assert_eq!(legacy(&r).time_lost(epoch, 34), Some(first_cut_time));
+        assert_eq!(legacy(&r).time_lost(epoch, 38), Some(second_cut_time));
+        assert_eq!(legacy(&r).losses_since_checkpoint(), (1, 0));
+        assert_eq!(r.lost_spurious_count(), 0);
+
+        TwoCwndCuts {
+            r,
+            now,
+            first_cut_time,
+            second_cut_time,
+            cwnd_before_second_cut,
+        }
+    }
+
+    #[test]
+    fn cubic_late_ack_of_earlier_loss_keeps_later_cwnd_cut() {
+        let TwoCwndCuts {
+            mut r,
+            mut now,
+            second_cut_time,
+            ..
+        } = cubic_after_two_cwnd_cuts();
+
+        let cwnd_cut = r.cwnd();
+
+        // Packet 34 arrives after all. Its loss belongs to the first
+        // reduction, so it is not counted against the second one, whose only
+        // loss (packet 38) stands.
+        now += Duration::from_millis(5);
+        ack_test_packets(&mut r, &[34..38, 41..42], now);
+        assert_eq!(r.lost_spurious_count(), 1);
+        assert_eq!(legacy(&r).losses_since_checkpoint(), (1, 0));
+
+        assert_eq!(r.cwnd(), cwnd_cut);
+        assert_eq!(
+            legacy(&r).congestion.congestion_recovery_start_time,
+            Some(second_cut_time)
+        );
+    }
+
+    #[test]
+    fn cubic_late_ack_of_current_loss_rolls_back_later_cwnd_cut() {
+        let TwoCwndCuts {
+            mut r,
+            mut now,
+            first_cut_time,
+            cwnd_before_second_cut,
+            ..
+        } = cubic_after_two_cwnd_cuts();
+
+        // Packet 38 arrives after all. It is the only loss of the second
+        // reduction, which is undone. The first one stands.
+        now += Duration::from_millis(5);
+        ack_test_packets(&mut r, &[35..39, 41..42], now);
+        assert_eq!(r.lost_spurious_count(), 1);
+        assert_eq!(legacy(&r).losses_since_checkpoint(), (1, 1));
+
+        assert_eq!(r.cwnd(), cwnd_before_second_cut);
+        assert_eq!(
+            legacy(&r).congestion.congestion_recovery_start_time,
+            Some(first_cut_time)
+        );
+    }
 }
 
 mod bandwidth;
