@@ -407,7 +407,7 @@ mod tests {
             sender.send_to(&payload, router.local_addr).await.unwrap();
 
             let packet = recv(router).await.unwrap();
-            assert_eq!(packet.buf, payload);
+            assert_eq!(packet.buf[..], payload);
             assert_eq!(packet.src_addr, sender.local_addr().unwrap());
             assert_eq!(packet.gro, None);
         }
@@ -420,7 +420,7 @@ mod tests {
 
             let dropped = recv(&mut v4).await.unwrap_err();
             assert_eq!(dropped.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(recv(&mut v4).await.unwrap().buf, [1; 100]);
+            assert_eq!(recv(&mut v4).await.unwrap().buf[..], [1; 100]);
         }
         assert_eq!(coalesced_size(&v4), 0);
         assert_ne!(coalesced_size(&v6), 0);

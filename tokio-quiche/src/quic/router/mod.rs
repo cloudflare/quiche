@@ -46,6 +46,7 @@ use crate::quic::connection::IncomingPacketReceiver;
 use crate::quic::connection::SharedConnectionIdGenerator;
 use crate::quic::DscpHandle;
 use crate::settings::Config;
+use bytes::BytesMut;
 use datagram_socket::DatagramSocketRecv;
 use datagram_socket::DatagramSocketSend;
 use foundations::telemetry::log;
@@ -113,7 +114,7 @@ mod listener_stage_timer {
 
 #[derive(Debug)]
 struct PollRecvData {
-    buf: Vec<u8>,
+    buf: BytesMut,
     // The packet's source, e.g., the peer's address
     src_addr: SocketAddr,
     // The packet's original destination. If the original destination is
@@ -281,6 +282,61 @@ where
             },
             accept_stream,
         )
+    }
+
+    /// Routes each run of consecutive datagrams in `incoming` that share a
+    /// DCID through [`Self::route_run`], splitting its buffer without
+    /// copying.
+    fn route_by_dcid(&mut self, mut incoming: Incoming) {
+        let gro_size = incoming
+            .gro
+            .and_then(|gro| usize::try_from(gro).ok())
+            .filter(|&gro_size| gro_size > 0);
+
+        loop {
+            let len = same_dcid_len(&incoming.buf, gro_size);
+            if len == incoming.buf.len() {
+                return self.route_run(incoming);
+            }
+
+            self.route_run(Incoming {
+                buf: incoming.buf.split_to(len),
+                ..incoming
+            });
+        }
+    }
+
+    /// Routes one run of datagrams through [`Self::on_incoming`]. A rejected
+    /// run is counted, and an unexpected error is forwarded to the accept
+    /// stream.
+    fn route_run(&mut self, incoming: Incoming) {
+        let peer_addr = incoming.peer_addr;
+        let Err(e) = self.on_incoming(incoming) else {
+            return;
+        };
+
+        let err_type = initial_packet_error_type(&e);
+        self.metrics
+            .rejected_initial_packet_count(err_type.clone())
+            .inc();
+
+        if self.config.enable_expensive_packet_count_metrics {
+            if let Some(peer_ip) =
+                quic_expensive_metrics_ip_reduce(peer_addr.ip())
+            {
+                self.metrics
+                    .expensive_rejected_initial_packet_count(
+                        err_type.clone(),
+                        peer_ip,
+                    )
+                    .inc();
+            }
+        }
+
+        if matches!(err_type, labels::QuicInvalidInitialPacketError::Unexpected) {
+            // don't block packet routing on errors
+            let _ = self.accept_sink.try_send(Err(e));
+        }
     }
 
     fn on_incoming(&mut self, mut incoming: Incoming) -> io::Result<()> {
@@ -454,9 +510,9 @@ where
     fn poll_recv_from(
         &mut self, cx: &mut Context<'_>,
     ) -> Poll<io::Result<PollRecvData>> {
-        let mut buf = Vec::with_capacity(datagram_socket::MAX_DATAGRAM_SIZE);
+        let mut buf = BytesMut::with_capacity(datagram_socket::MAX_DATAGRAM_SIZE);
         // We use ReadBuf's ability to write to uninitialized memory to avoid
-        // the cost of having to initialize the Vec.
+        // the cost of having to initialize the buffer.
         let mut read_buf = tokio::io::ReadBuf::uninit(buf.spare_capacity_mut());
         let addr = ready!(self.socket_rx.poll_recv_from(cx, &mut read_buf))?;
         let n = read_buf.filled().len();
@@ -504,7 +560,7 @@ where
                 }) {
                     Ok(received) =>
                         return Poll::Ready(Ok(PollRecvData {
-                            buf: self.buf[..received.len].to_vec(),
+                            buf: BytesMut::from(&self.buf[..received.len]),
                             src_addr: received.peer,
                             dst_addr_override: None,
                             rx_time: None,
@@ -562,8 +618,11 @@ where
                     .map_err(|x| x.into())
                 }) {
                     Ok(r) => {
-                        let filled_buf =
-                            r.iovs().next().map(Vec::from).unwrap_or_default();
+                        let filled_buf = r
+                            .iovs()
+                            .next()
+                            .map(BytesMut::from)
+                            .unwrap_or_default();
                         // Verify that the `recvmsg` slices total `r.bytes`.
                         debug_assert_eq!(r.bytes, filled_buf.len());
 
@@ -755,7 +814,7 @@ where
             self.local_addr
         };
 
-        let res = self.on_incoming(Incoming {
+        self.route_by_dcid(Incoming {
             peer_addr,
             local_addr: send_from,
             buf,
@@ -764,35 +823,6 @@ where
             #[cfg(target_os = "linux")]
             so_mark_data,
         });
-
-        // Only error handling below - if `on_incoming` was successful,
-        // we return here
-        let Err(e) = res else {
-            return Poll::Ready(());
-        };
-
-        let err_type = initial_packet_error_type(&e);
-        self.metrics
-            .rejected_initial_packet_count(err_type.clone())
-            .inc();
-
-        if self.config.enable_expensive_packet_count_metrics {
-            if let Some(peer_ip) =
-                quic_expensive_metrics_ip_reduce(peer_addr.ip())
-            {
-                self.metrics
-                    .expensive_rejected_initial_packet_count(
-                        err_type.clone(),
-                        peer_ip,
-                    )
-                    .inc();
-            }
-        }
-
-        if matches!(err_type, labels::QuicInvalidInitialPacketError::Unexpected) {
-            // don't block packet routing on errors
-            let _ = self.accept_sink.try_send(Err(e));
-        }
 
         Poll::Ready(())
     }
@@ -836,6 +866,36 @@ fn short_dcid(buf: &[u8]) -> Option<ConnectionId<'_>> {
     } else {
         None
     }
+}
+
+/// The DCID the router routes `dgram` by, without allocating.
+fn dgram_dcid(dgram: &[u8]) -> Option<ConnectionId<'_>> {
+    short_dcid(dgram).or_else(|| {
+        // In a long header, the DCID length is at offset 5, after the first
+        // byte and the 4-byte version, and the DCID follows it at offset 6.
+        let len = usize::from(*dgram.get(5)?);
+        dgram.get(6..6 + len).map(ConnectionId::from_ref)
+    })
+}
+
+/// The length of the leading datagrams of `buf` that share the first one's
+/// DCID, where `buf` holds datagrams of `gro_size` bytes, or is a single
+/// datagram if `gro_size` is `None`.
+fn same_dcid_len(buf: &[u8], gro_size: Option<usize>) -> usize {
+    let Some(gro_size) = gro_size else {
+        return buf.len();
+    };
+    let mut dgrams = buf.chunks(gro_size);
+    let Some(first) = dgrams.next() else {
+        return 0;
+    };
+
+    let dcid = dgram_dcid(first);
+    first.len() +
+        dgrams
+            .take_while(|dgram| dgram_dcid(dgram) == dcid)
+            .map(<[u8]>::len)
+            .sum::<usize>()
 }
 
 /// Converts an [`Instant`] to a [`SystemTime`], based on the current delta
@@ -1361,6 +1421,141 @@ mod tests {
         assert!(ipr.conn_map_cmd_rx.is_empty());
     }
 
+    #[test]
+    fn test_gro_batch_routed_per_dcid() {
+        let tls_cert_settings = TlsCertificatePaths {
+            cert: TEST_CERT_FILE,
+            private_key: TEST_KEY_FILE,
+            kind: crate::settings::CertificateKind::X509,
+        };
+        let params = ConnectionParams::new_server(
+            QuicSettings::default(),
+            tls_cert_settings,
+            Hooks::default(),
+        );
+        let config = Config::new(&params, SocketCapabilities::default()).unwrap();
+        let local_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+
+        let (mut ipr, _accept_stream) = InboundPacketRouter::new(
+            config,
+            Arc::new(NoopDatagramSender),
+            AlwaysReadyReceiver,
+            local_addr,
+            NoopInitialHandler,
+            DefaultMetrics,
+        );
+
+        let cid_a = SimpleConnectionIdGenerator.new_connection_id();
+        let cid_b = SimpleConnectionIdGenerator.new_connection_id();
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        ipr.conns.insert((&cid_a).into(), tx_a);
+        ipr.conns.insert((&cid_b).into(), tx_b);
+
+        const SEGMENT_SIZE: usize = 32;
+        let dgram = |cid: &ConnectionId, payload: u8, len: usize| {
+            let mut dgram = vec![0x40];
+            dgram.extend_from_slice(cid);
+            dgram.resize(len, payload);
+            dgram
+        };
+        let a1 = dgram(&cid_a, 1, SEGMENT_SIZE);
+        let b1 = dgram(&cid_b, 2, SEGMENT_SIZE);
+        let b2 = dgram(&cid_b, 3, SEGMENT_SIZE);
+        let a2 = dgram(&cid_a, 4, SEGMENT_SIZE - 5);
+        let batch = |dgrams: &[&[u8]]| Incoming {
+            peer_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 4433),
+            local_addr,
+            rx_time: None,
+            buf: BytesMut::from(&dgrams.concat()[..]),
+            gro: Some(SEGMENT_SIZE as i32),
+            #[cfg(target_os = "linux")]
+            so_mark_data: None,
+        };
+
+        ipr.route_by_dcid(batch(&[&a1, &b1, &b2, &a2]));
+
+        let got = rx_b.try_recv().expect("b1 and b2 routed to B");
+        assert_eq!(got.buf, [b1, b2].concat());
+        assert_eq!(got.gro, Some(SEGMENT_SIZE as i32));
+        for want in [&a1, &a2] {
+            let got = rx_a.try_recv().expect("a1 and a2 routed to A");
+            assert_eq!(got.buf, *want);
+        }
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        let single = batch(&[&a1, &a1, &a2]);
+        let single_buf = single.buf.as_ptr();
+        ipr.route_by_dcid(single);
+        let got = rx_a.try_recv().expect("single-DCID batch routed to A");
+        assert_eq!(got.buf.as_ptr(), single_buf);
+        assert_eq!(got.gro, Some(SEGMENT_SIZE as i32));
+    }
+
+    struct FailingInitialHandler;
+    impl InitialPacketHandler for FailingInitialHandler {
+        fn handle_initials(
+            &mut self, _incoming: Incoming, _hdr: Header<'static>,
+            _quiche_config: &mut quiche::Config,
+        ) -> io::Result<Option<NewConnection>> {
+            Err(io::Error::other("handshake failed"))
+        }
+    }
+
+    #[test]
+    fn test_gro_batch_reports_unexpected_error_after_rejected_run() {
+        let tls_cert_settings = TlsCertificatePaths {
+            cert: TEST_CERT_FILE,
+            private_key: TEST_KEY_FILE,
+            kind: crate::settings::CertificateKind::X509,
+        };
+        let params = ConnectionParams::new_server(
+            QuicSettings::default(),
+            tls_cert_settings,
+            Hooks::default(),
+        );
+        let config = Config::new(&params, SocketCapabilities::default()).unwrap();
+        let local_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+
+        let (mut ipr, mut accept_stream) = InboundPacketRouter::new(
+            config,
+            Arc::new(NoopDatagramSender),
+            AlwaysReadyReceiver,
+            local_addr,
+            FailingInitialHandler,
+            DefaultMetrics,
+        );
+
+        const SEGMENT_SIZE: usize = 32;
+        // A long header whose DCID length exceeds the datagram fails to parse.
+        let mut malformed = vec![0xc0, 0, 0, 0, 1, 0xff];
+        malformed.resize(SEGMENT_SIZE, 0);
+        // A Handshake packet for an unknown DCID reaches the initial handler.
+        let cid = SimpleConnectionIdGenerator.new_connection_id();
+        let mut handshake = vec![0xe0, 0, 0, 0, 1, cid.len() as u8];
+        handshake.extend_from_slice(&cid);
+        handshake.push(0);
+        handshake.resize(SEGMENT_SIZE, 0);
+
+        ipr.route_by_dcid(Incoming {
+            peer_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 4433),
+            local_addr,
+            rx_time: None,
+            buf: BytesMut::from(&[malformed, handshake].concat()[..]),
+            gro: Some(SEGMENT_SIZE as i32),
+            #[cfg(target_os = "linux")]
+            so_mark_data: None,
+        });
+
+        let err = accept_stream
+            .try_recv()
+            .expect("unexpected error forwarded to the accept stream")
+            .err()
+            .expect("an error, not a connection");
+        assert_eq!(err.to_string(), "handshake failed");
+    }
+
     #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
     #[rstest::rstest]
     #[case::ipv4("0.0.0.0:0", "127.0.0.1:0")]
@@ -1468,7 +1663,7 @@ mod tests {
         .expect("timed out receiving the GRO datagram")
         .unwrap();
 
-        assert_eq!(packet.buf, payload);
+        assert_eq!(packet.buf[..], payload);
         assert_eq!(packet.gro, Some(i32::from(SEGMENT_SIZE)));
         assert!(router.udp_drop_count > 0, "receive queue did not overflow");
         assert!(packet.rx_time.is_some());

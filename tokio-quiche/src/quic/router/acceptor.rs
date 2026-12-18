@@ -281,6 +281,7 @@ mod tests {
     use crate::quic::connection::SimpleConnectionIdGenerator;
     use crate::quic::io::gso::test::enable_tos;
     use crate::quic::io::gso::test::recv_tos;
+    use bytes::BytesMut;
     use nix::sys::socket::setsockopt;
     use nix::sys::socket::sockopt;
     use tokio::net::UdpSocket;
@@ -317,7 +318,7 @@ mod tests {
             peer_addr: receiver.local_addr().unwrap(),
             local_addr: sender.local_addr().unwrap(),
             rx_time: None,
-            buf: Vec::new(),
+            buf: BytesMut::new(),
             gro: None,
             so_mark_data: None,
         };
