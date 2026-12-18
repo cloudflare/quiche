@@ -2331,37 +2331,17 @@ mod tests {
         // Skip pn after handshake complete
         assert!(skip_manager.should_skip_pn(handshake_completed));
     }
-
     #[test]
-fn path_probe_after_2_pow_31_packets() {
-    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
-    config.load_cert_chain_from_pem_file("examples/cert.crt").unwrap();
-    config.load_priv_key_from_pem_file("examples/cert.key").unwrap();
-    config.set_application_protos(&[b"proto1"]).unwrap();
-    config.verify_peer(false);
-    config.set_active_connection_id_limit(2);
-
-    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
-    assert_eq!(pipe.handshake(), Ok(()));
-
-    let (c_cid, c_reset_token) = test_utils::create_cid_and_reset_token(16);
-    assert_eq!(pipe.client.new_scid(&c_cid, c_reset_token, true), Ok(1));
-    let (s_cid, s_reset_token) = test_utils::create_cid_and_reset_token(16);
-    assert_eq!(pipe.server.new_scid(&s_cid, s_reset_token, true), Ok(1));
-    assert_eq!(pipe.advance(), Ok(()));
-
-    // Simulate a long-lived connection reaching 2^31 - 1 sent packets.
-    pipe.client.next_pkt_num = 2_147_483_647;
-
-    let server_addr = test_utils::Pipe::server_addr();
-    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
-    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
-
-    // Without the pkt_num_len fix, pipe.client.send() fails with Err(Error::InvalidPacket).
-    assert_eq!(pipe.advance(), Ok(()));
-    assert_eq!(
-        pipe.client.path_event_next(),
-        Some(PathEvent::Validated(client_addr_2, server_addr)),
-    );
-}
+    fn pkt_num_len_boundaries() {
+        assert_eq!(pkt_num_len(0, 0), 1);
+        assert_eq!(pkt_num_len(127, 0), 1);
+        assert_eq!(pkt_num_len(128, 0), 2);
+        assert_eq!(pkt_num_len(32_767, 0), 2);
+        assert_eq!(pkt_num_len(32_768, 0), 3);
+        assert_eq!(pkt_num_len(8_388_607, 0), 3);
+        assert_eq!(pkt_num_len(8_388_608, 0), 4);
+        assert_eq!(pkt_num_len(2_147_483_647, 0), 4);
+        assert_eq!(pkt_num_len(octets::MAX_VAR_INT, 0), 4);
+    }
+    
 }
