@@ -106,6 +106,15 @@ impl Pmtud {
             self.smallest_failed_probe_size != Some(MIN_PLPMTU)
     }
 
+    /// Lowers the maximum supported MTU to `mtu`, such as the peer's
+    /// `max_udp_payload_size`. A no-op if `mtu` is not lower.
+    pub fn limit_maximum_supported_mtu(&mut self, mtu: usize) {
+        if mtu < self.maximum_supported_mtu {
+            self.maximum_supported_mtu = mtu;
+            self.set_probe_size(self.probe_size);
+        }
+    }
+
     /// Sets the PMTUD probe size.
     fn set_probe_size(&mut self, probe_size: usize) {
         self.probe_size = std::cmp::min(probe_size, self.maximum_supported_mtu);

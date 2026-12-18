@@ -8239,6 +8239,12 @@ impl<F: BufFactory> Connection<F> {
 
         active_path.recovery.update_max_ack_delay(max_ack_delay);
 
+        if let Some(pmtud) = active_path.pmtud.as_mut() {
+            pmtud.limit_maximum_supported_mtu(
+                self.recovery_config.max_send_udp_payload_size,
+            );
+        }
+
         if active_path
             .pmtud
             .as_ref()
