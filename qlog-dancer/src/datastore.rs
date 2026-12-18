@@ -41,6 +41,7 @@ use qlog::events::EventData;
 use qlog::events::RawInfo;
 
 use regex::Regex;
+#[cfg(feature = "reports")]
 use tabled::Tabled;
 
 use crate::request_stub::find_header_value;
@@ -82,7 +83,7 @@ pub struct StreamAccess {
     pub length: u64,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct PrintStatsConfig {
     pub rx_flow_control: bool,
     pub tx_flow_control: bool,
@@ -164,33 +165,35 @@ impl Display for ApplicationProto {
     }
 }
 
-#[derive(Debug, Default, Tabled)]
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "reports", derive(Tabled))]
 pub struct QuicSessionClose {
-    #[tabled(rename = "ID")]
+    #[cfg_attr(feature = "reports", tabled(rename = "ID"))]
     pub session_id: i64,
-    #[tabled(rename = "SNI")]
+    #[cfg_attr(feature = "reports", tabled(rename = "SNI"))]
     pub sni: String,
-    #[tabled(rename = "Error")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Error"))]
     pub quic_error: i64,
-    #[tabled(rename = "Description")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Description"))]
     pub quic_error_pretty: NaOption<String>,
-    #[tabled(rename = "From peer")]
+    #[cfg_attr(feature = "reports", tabled(rename = "From peer"))]
     pub from_peer: bool,
-    #[tabled(rename = "Additional Details")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Additional Details"))]
     pub details: String,
 }
 
-#[derive(Debug, Default, Tabled)]
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "reports", derive(Tabled))]
 pub struct H2SessionClose {
-    #[tabled(rename = "ID")]
+    #[cfg_attr(feature = "reports", tabled(rename = "ID"))]
     pub session_id: i64,
-    #[tabled(rename = "SNI")]
+    #[cfg_attr(feature = "reports", tabled(rename = "SNI"))]
     pub sni: String,
-    #[tabled(rename = "Error")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Error"))]
     pub net_err: i64,
-    #[tabled(rename = "Description")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Description"))]
     pub net_err_pretty: NaOption<String>,
-    #[tabled(rename = "Additional Details")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Additional Details"))]
     pub details: String,
 }
 
@@ -1702,13 +1705,15 @@ impl Datastore {
     }
 }
 
-#[derive(Tabled)]
+#[cfg_attr(feature = "reports", derive(Tabled))]
 pub struct NetlogSession {
-    #[tabled(rename = "ID")]
+    // Only the session table reads this.
+    #[cfg_attr(not(feature = "reports"), allow(dead_code))]
+    #[cfg_attr(feature = "reports", tabled(rename = "ID"))]
     session_id: i64,
-    #[tabled(rename = "Protocol")]
+    #[cfg_attr(feature = "reports", tabled(rename = "Protocol"))]
     application_proto: ApplicationProto,
-    #[tabled(rename = "SNI")]
+    #[cfg_attr(feature = "reports", tabled(rename = "SNI"))]
     host: String,
     start_time: u64,
 }

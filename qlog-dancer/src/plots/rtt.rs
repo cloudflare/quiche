@@ -120,7 +120,7 @@ pub fn plot_rtt_plot<'a>(
 ) -> ChartContext<'a, CanvasBackend, Cartesian2d<RangedCoordf64, RangedCoordf32>>
 {
     let root =
-        make_chart_canvas_area(&canvas_id, params.colors, params.chart_margin);
+        make_chart_canvas_area(canvas_id, params.colors, params.chart_margin);
 
     let cwnd_y_max = if let Some(y_max) = params.cwnd_y_max {
         y_max

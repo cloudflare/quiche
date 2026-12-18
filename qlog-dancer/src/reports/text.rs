@@ -35,7 +35,7 @@ use tabled::settings::Modify;
 use tabled::settings::Style;
 use tabled::Table;
 
-use crate::config::AppConfig;
+use super::ReportOptions;
 use crate::datastore::Datastore;
 use crate::datastore::PrintStatsConfig;
 use crate::request_stub::*;
@@ -43,7 +43,7 @@ use crate::stringify_last;
 use crate::LogFileData;
 
 pub fn request_timing_table(
-    lf: &LogFileData, config: &AppConfig,
+    lf: &LogFileData, config: &ReportOptions,
 ) -> Option<Table> {
     let mut table = Table::new(lf.datastore.http_requests.values());
     table.with(Modify::new(Segment::all()).with(Alignment::right()));

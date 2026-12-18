@@ -36,6 +36,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTTOOLCHAIN }}
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - name: Install qlog-dancer dependencies
         run: |
@@ -85,6 +86,14 @@ jobs:
 
       - name: Run cargo clippy on examples
         run: cargo clippy --examples ${{ env.DEFAULT_OPTIONS }} -- -D warnings
+
+      - name: Run cargo clippy on the qlog-dancer library without features
+        if: matrix.boring_version == 'latest'
+        run: cargo clippy -p qlog-dancer --all-targets --no-default-features -- -D warnings
+
+      - name: Run cargo clippy on the qlog-dancer web app for wasm
+        if: matrix.boring_version == 'latest'
+        run: cargo clippy -p qlog-dancer --target wasm32-unknown-unknown --no-default-features --features charts,reports -- -D warnings
 
       - name: Run cargo doc
         run: cargo doc --no-deps --all-features --document-private-items
