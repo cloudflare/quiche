@@ -81,18 +81,26 @@ fn run() -> i32 {
                 SerializationFormat::QlogJson => {
                     warn!("Failed to parse as qlog: {}, trying sqlog", e);
                     config.log_format = SerializationFormat::QlogJsonSeq;
-                    parse_log_file(&config).unwrap()
                 },
 
                 SerializationFormat::QlogJsonSeq => {
                     warn!("Failed to parse as sqlog: {}, trying qlog", e);
                     config.log_format = SerializationFormat::QlogJson;
-                    parse_log_file(&config).unwrap()
                 },
 
                 _ => {
                     error!("Can't parse your file sorry. Check the extension");
                     return -1;
+                },
+            }
+
+            match parse_log_file(&config) {
+                Ok(log) => log,
+                Err(fallback) => {
+                    error!(
+                        "Failed to parse log: {e}. Alternate format: {fallback}"
+                    );
+                    return 1;
                 },
             }
         },

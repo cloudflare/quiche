@@ -150,6 +150,28 @@ pub struct VantagePointTypeShim {
     pub inner: qlog::VantagePointType,
 }
 
+impl VantagePointTypeShim {
+    fn require_endpoint(&self) -> Result<(), &'static str> {
+        match self.inner {
+            qlog::VantagePointType::Client | qlog::VantagePointType::Server =>
+                Ok(()),
+            _ => Err("qlog-dancer requires a client or server vantage point"),
+        }
+    }
+}
+
+#[test]
+fn only_endpoint_vantage_points_can_label_traffic() {
+    use qlog::VantagePointType::*;
+
+    for inner in [Client, Server] {
+        assert!(VantagePointTypeShim { inner }.require_endpoint().is_ok());
+    }
+    for inner in [Unknown, Network] {
+        assert!(VantagePointTypeShim { inner }.require_endpoint().is_err());
+    }
+}
+
 impl Default for VantagePointTypeShim {
     fn default() -> Self {
         VantagePointTypeShim {
@@ -205,6 +227,7 @@ pub fn parse_log_file(
             };
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
+            details.qlog_vantage_point_type.require_endpoint()?;
             println!("populating datastore...");
             let mark = std::time::Instant::now();
             // TODO: support more than one trace in a file
@@ -233,6 +256,7 @@ pub fn parse_log_file(
 
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
+            details.qlog_vantage_point_type.require_endpoint()?;
             println!("populating datastore...");
             let mark = std::time::Instant::now();
             let events: Vec<qlog::reader::Event> =
@@ -304,20 +328,43 @@ pub fn read_qlog_from_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<Qlog, Box<dyn Error>> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    read_qlog(BufReader::new(file))
+}
 
-    let qlog = serde_json::from_reader(reader)?;
+fn read_qlog(reader: impl std::io::Read) -> Result<Qlog, Box<dyn Error>> {
+    let qlog: Qlog = serde_json::from_reader(reader)?;
+    // The report and datastore both need the first trace.
+    if qlog.traces.is_empty() {
+        return Err("qlog contains no traces".into());
+    }
 
     Ok(qlog)
+}
+
+#[test]
+fn empty_trace_list_is_a_parse_error() {
+    let input = br#"{
+        "file_schema": "urn:ietf:params:qlog:file:contained",
+        "serialization_format": "application/qlog+json",
+        "traces": []
+    }"#;
+    let err = read_qlog(&input[..]).err().expect("empty qlog accepted");
+    assert_eq!(err.to_string(), "qlog contains no traces");
 }
 
 pub fn qlog_seq_reader(
     config: &AppConfig,
 ) -> Result<(QlogSeqReader<'static>, LogFileDetails), Box<dyn Error>> {
-    let qlog_reader =
-        QlogSeqReader::with_file(config.file.clone()).map_err(|e| {
+    let qlog_reader = if config.file.ends_with(".qlog") {
+        // The CLI retries JSON-SEQ on plain .qlog files. with_file rejects
+        // that suffix before checking the header.
+        let reader = BufReader::new(File::open(&config.file)?);
+        QlogSeqReader::new(Box::new(reader))?
+    } else {
+        QlogSeqReader::with_file(&config.file).map_err(|e| {
             std::io::Error::other(format!("problem reading file! {}", e))
-        })?;
+        })?
+    };
 
     let vp = qlog_reader
         .qlog
