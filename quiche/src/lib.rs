@@ -2064,11 +2064,22 @@ impl<F: BufFactory> Connection<F> {
             // other.
             return Err(Error::InvalidDcidInitialization);
         }
+
+        // Long headers carry at most MAX_CONN_ID_LEN bytes per connection ID.
+        // See https://datatracker.ietf.org/doc/html/rfc9000#section-17.2
+        //
+        // The check does not depend on the configured version. A client
+        // created with a reserved version to force Version Negotiation goes on
+        // in QUIC v1 with the same SCID, so an overlong SCID is refused here.
+        if scid.len() > MAX_CONN_ID_LEN {
+            return Err(Error::InvalidPacket);
+        }
+
         #[cfg(feature = "custom-client-dcid")]
         if let Some(client_dcid) = client_dcid {
-            // The Minimum length is 8.
+            // The Minimum length is 8, the maximum is 20.
             // See https://datatracker.ietf.org/doc/html/rfc9000#section-7.2-3
-            if client_dcid.to_vec().len() < 8 {
+            if !(8..=MAX_CONN_ID_LEN).contains(&client_dcid.len()) {
                 return Err(Error::InvalidDcidInitialization);
             }
         }
