@@ -102,51 +102,86 @@ function setupCanvas(div_id, canvas_id) {
         canvas.height = div.clientHeight;
 }
 
+let activeReader = null;
+let drawn = {};
+
 async function loadLog(event) {
+    const file = event.target.files[0];
+    if (!file) return;
 
-    if (!event || !event.target || !event.target.files || event.target.files.length === 0) {
-        console.log("big problem happened loading log");
-        return;
-    }
-
-    let file = event.target.files[0];
-    console.log(`Loading ${file.name}`);
-    var loading = document.getElementById("loading");
+    const loading = document.getElementById("loading");
+    const error = document.getElementById("load-error");
     loading.style.display = "block";
+    error.hidden = true;
 
-    qlog_dancer = new_qlog_dancer(file.name);
+    // Invalidate the previous read even if opening the new stream fails.
+    const previous = activeReader;
+    activeReader = null;
+    previous?.cancel().catch(cause => {
+        console.warn("Could not cancel previous read", cause);
+    });
 
-    const start = Date.now();
-    const reader = file.stream().getReader();
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        qlog_dancer.process_chunk(value);
+    let reader = null;
+    let next;
+    let ready = false;
+    try {
+        reader = file.stream().getReader();
+        activeReader = reader;
+        next = new_qlog_dancer(file.name);
+        while (true) {
+            const { done, value } = await reader.read();
+            if (reader !== activeReader) return;
+            if (done) break;
+            next.process_chunk(value);
+        }
+        next.populate_datastore();
+        next.populate_seriesstore();
+        ready = true;
+    } catch (cause) {
+        if (reader === activeReader) {
+            // Let the user select the same file again to retry.
+            event.target.value = "";
+            const message = cause?.message ?? cause;
+            error.textContent = `Could not load ${file.name}: ${message}`;
+            error.hidden = false;
+        }
+        return;
+    } finally {
+        reader?.releaseLock();
+        if (!ready) next?.free();
+        if (reader === activeReader) {
+            activeReader = null;
+            loading.style.display = "none";
+        }
     }
-    const end = Date.now();
-    console.log(`Log read duration: ${end - start} ms`);
 
-    const ds_pop_start = Date.now();
-    qlog_dancer.populate_datastore();
-    const ds_pop_end = Date.now();
-    console.log(`populate datastore duration: ${ds_pop_end - ds_pop_start} ms`);
+    qlog_dancer?.free();
+    qlog_dancer = next;
+    drawn = {};
+    for (const canvas of canvasMap.values()) {
+        canvas.x_start = null;
+        canvas.x_end = null;
+    }
+    resetEvents();
+    document.getElementById("loaded-trace").textContent = `Loaded ${file.name}.`;
+    document.getElementById("load-complete").style.display = "block";
 
-    const packets_sent = qlog_dancer.total_packets_sent();
-    console.log(`packet sent events total = ${packets_sent}`);
-
-    const start_pop = Date.now();
-    qlog_dancer.populate_seriesstore();
-    const end_pop = Date.now();
-    console.log(`data processing of charts duration: ${end_pop - start_pop} ms`);
-
-    //setupCanvas("overview_container", "overview_canvas")
-
-    // Default to draw overview page
-    toggleOverview()
-
-    var comp = document.getElementById("load-complete");
-    loading.style.display = "none";
-    comp.style.display = "block";
+    // Keep visible panels open and defer hidden charts until they are shown.
+    if (document.getElementById("overview").style.display === "none") {
+        toggleOverview();
+    } else {
+        drawOverview();
+    }
+    for (const [id, draw] of [
+        ["flow-control", drawFlowControl],
+        ["pkt-rx", drawPacketReceived],
+        ["pkt-tx", drawPacketSent],
+        ["stream-multiplex", drawStreamMultiplex],
+        ["abs-dl", drawSparks],
+        ["pending", drawPending],
+    ]) {
+        if (document.getElementById(id).style.display !== "none") draw();
+    }
 }
 
 function toggleElem(e) {
@@ -211,7 +246,7 @@ function redrawByCanvasId(canvas_id) {
 }
 
 function drawOverview(resize) {
-    if (resize || !window.overviewDrawn) {
+    if (resize || !drawn.overview) {
         let sub_start_draw = Date.now();
         let overview_canvas = canvasMap.get(OVERVIEW_CANVAS);
         qlog_dancer.draw_connection_overview(OVERVIEW_CANVAS, overview_canvas.show_legend, overview_canvas.x_start, overview_canvas.x_end);
@@ -220,7 +255,7 @@ function drawOverview(resize) {
         let rtt_canvas = canvasMap.get(RTT_CANVAS);
         qlog_dancer.draw_rtt_plot(RTT_CANVAS, cc_canvas.show_legend, rtt_canvas.x_start, cc_canvas.x_end);
         console.log(`complete conn overview draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.overviewDrawn = true;
+        drawn.overview = true;
         setupCanvasInteraction(OVERVIEW_CANVAS);
         setupCanvasInteraction(CC_CANVAS);
         setupCanvasInteraction(RTT_CANVAS);
@@ -230,11 +265,11 @@ function drawOverview(resize) {
 }
 
 function drawFlowControl(resize) {
-    if (resize || !window.flowControlDrawn) {
+    if (resize || !drawn.flowControl) {
         let sub_start_draw = Date.now();
         qlog_dancer.draw_flow_control(FLOW_CONTROL_CANVAS, showFcLegend);
         console.log(`flow control draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.flowControlDrawn = true;
+        drawn.flowControl = true;
         setupCanvasInteraction(FLOW_CONTROL_CANVAS);
     } else {
     console.log("no need to redraw flow control")
@@ -242,11 +277,11 @@ function drawFlowControl(resize) {
 }
 
 function drawPacketReceived(resize) {
-    if (resize || !window.packetReceivedDrawn) {
+    if (resize || !drawn.packetReceived) {
         let sub_start_draw = Date.now();
         qlog_dancer.draw_packet_received(PKT_RX_CANVAS, showPktRxLegend);
         console.log(`packet received draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.packetReceivedDrawn = true;
+        drawn.packetReceived = true;
         setupCanvasInteraction(PKT_RX_CANVAS);
     } else {
     console.log("no need to redraw pkt rx")
@@ -254,7 +289,7 @@ function drawPacketReceived(resize) {
 }
 
 function drawPacketSent(resize) {
-    if (resize || !window.packetSentDrawn) {
+    if (resize || !drawn.packetSent) {
         let sub_start_draw = Date.now();
         let pkt_sent_canvas = canvasMap.get(PKT_TX_CANVAS);
         qlog_dancer.draw_packet_sent_plot(PKT_TX_CANVAS, pkt_sent_canvas.show_legend, pkt_sent_canvas.x_start, pkt_sent_canvas.x_end);
@@ -265,7 +300,7 @@ function drawPacketSent(resize) {
         let pkt_sent_pacing_canvas = canvasMap.get(PKT_TX_PACING_CANVAS);
         qlog_dancer.draw_packet_sent_pacing_plot(PKT_TX_PACING_CANVAS, pkt_sent_pacing_canvas.show_legend, pkt_sent_pacing_canvas.x_start, pkt_sent_pacing_canvas.x_end);
         console.log(`packet sent draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.packetSentDrawn = true;
+        drawn.packetSent = true;
         setupCanvasInteraction(PKT_TX_CANVAS);
         setupCanvasInteraction(PKT_TX_COUNTS_CANVAS);
         setupCanvasInteraction(PKT_TX_DELTA_CANVAS);
@@ -283,12 +318,12 @@ function drawStreamMultiplex(resize) {
         return;
     }
 
-    if (!window.streamMultiplexDrawn) {
+    if (!drawn.streamMultiplex) {
         //setupCanvas("stream-multiplex-canvas");
         let sub_start_draw = Date.now();
         qlog_dancer.draw_stream_multiplexing("stream-multiplex-canvas");
         console.log(`stream multiplex draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.streamMultiplexDrawn = true;
+        drawn.streamMultiplex = true;
     } else {
     console.log("no need to redraw stream multiplex")
     }
@@ -302,11 +337,11 @@ function drawSparks(resize) {
         return;
     }
 
-    if (!window.streamSparksDrawn) {
+    if (!drawn.streamSparks) {
         let sub_start_draw = Date.now();
         qlog_dancer.draw_sparks("abs_dl_canvas", "rel_dl_canvas", "abs_ul_canvas", "rel_ul_canvas")
         console.log(`sparks draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.streamSparksDrawn = true;
+        drawn.streamSparks = true;
     } else {
         console.log("no need to redraw")
     }
@@ -320,11 +355,11 @@ function drawPending(resize) {
         return;
     }
 
-    if (!window.pendingDrawn) {
+    if (!drawn.pending) {
         let sub_start_draw = Date.now();
         qlog_dancer.draw_pending("pending_canvas");
         console.log(`pending draw duration: ${Date.now() - sub_start_draw} ms`);
-        window.pendingDrawn = true;
+        drawn.pending = true;
     } else {
         console.log("no need to redraw")
     }
@@ -412,7 +447,20 @@ function toggleSparks() {
     }
 }
 
-let recalc_events = true;
+const eventTableSelector = "#events-container table.log-dancer-table";
+
+function resetEvents(table = document.querySelector(eventTableSelector)) {
+    if (table && typeof DataTable === "function") {
+        try {
+            // A constructor can register the table before an init callback throws.
+            new DataTable.Api(table).destroy(true);
+        } catch (cause) {
+            console.warn("Could not dispose of event table controls", cause);
+        }
+    }
+    document.getElementById("events-container").replaceChildren();
+    document.getElementById("events-loading").style.display = "none";
+}
 
 function toggleEventList() {
 if (document.getElementById("event-list-btn").innerText == "Events shown") {
@@ -425,46 +473,39 @@ if (document.getElementById("event-list-btn").innerText == "Events shown") {
     }
 }
 
-function render_events_table() {
-    if (recalc_events) {
-        var loading = document.getElementById("events-loading");
-        loading.style.display = "block";
+async function render_events_table() {
+    if (drawn.events) return;
+    drawn.events = true;
+    const trace = qlog_dancer;
+    const loading = document.getElementById("events-loading");
+    loading.style.display = "block";
 
-        // Use intersection observer to detect when div is actually visible
-        const observer = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting) {
-                observer.disconnect();
+    // Give the spinner a frame to paint even if it falls below the viewport.
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    if (trace !== qlog_dancer) return;
 
-                // Div is definitely visible now
-                setTimeout(() => {
-                    populate_event_table();
-
-                    setupTable();
-                    loading.style.display = "none";
-                }, 0);
+    try {
+        trace.populate_event_table("events-container");
+        if (typeof DataTable === "function") {
+            const table = document.querySelector(eventTableSelector);
+            try {
+                new DataTable(table, {
+                    paging: false,
+                    dom: '<"center" flpti  >',
+                });
+            } catch (cause) {
+                // DataTables may already have moved rows into its own wrapper.
+                console.warn("Showing events without DataTables", cause);
+                resetEvents(table);
+                trace.populate_event_table("events-container");
             }
-        });
-
-        observer.observe(loading);
-
-
+        }
+    } catch (cause) {
+        drawn.events = false;
+        document.getElementById("events-container").textContent = `Could not render events: ${cause.message}`;
+    } finally {
+        loading.style.display = "none";
     }
-}
-
-function populate_event_table() {
-    if (recalc_events) {
-        qlog_dancer.populate_event_table("events-container");
-        recalc_events = false;
-
-    }
-}
-
-function setupTable() {
-    new DataTable('table.log-dancer-table',
-        {
-            paging: false,
-            dom: '<"center" flpti  >'
-        });
 }
 
 function findCanvasIdInDiv(event) {
@@ -599,6 +640,9 @@ function canvasToPlotCoords(canvasX, canvasY, chartBounds, plotRanges) {
 }
 
 function setupCanvasInteraction(canvasId) {
+    const state = canvasMap.get(canvasId);
+    if (state.interactive) return;
+    state.interactive = true;
     const canvas = document.getElementById(canvasId);
     const container = canvas.parentElement;
     const tooltip = document.getElementById('tooltip');
