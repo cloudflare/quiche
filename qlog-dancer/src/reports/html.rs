@@ -40,69 +40,41 @@ use crate::AppConfig;
 use crate::LogFileParseResult;
 use std::io::Write;
 
-const HTML_INCLUDES: &str = r#"
-<script src="https://code.jquery.com/jquery-3.7.0.js"></script>
-<script src="https://cdn.datatables.net/1.13.7/js/jquery.dataTables.min.js"></script>
-<script src="https://cdn.datatables.net/1.13.7/js/dataTables.bootstrap5.min.js"></script>
+const REPORT_HEADER: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script defer src="https://code.jquery.com/jquery-3.7.0.js"></script>
+<script defer src="https://cdn.datatables.net/1.13.7/js/jquery.dataTables.min.js"></script>
+<script defer src="https://cdn.datatables.net/1.13.7/js/dataTables.bootstrap5.min.js"></script>
 <link rel="stylesheet" type="text/css" href="https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/5.3.0/css/bootstrap.min.css">
 <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.7/css/dataTables.bootstrap5.min.css">
 <link rel="stylesheet" type="text/css" href="https://cdn.datatables.net/1.13.7/css/jquery.dataTables.min.css">
-"#;
-
-const TABLE_INIT_SCRIPT: &str = r#"
 <script type="text/javascript">
-    window.addEventListener("load", (event) => {
-
-        let prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        let html = document.querySelector('html');
-
+    window.addEventListener("DOMContentLoaded", () => {
+        const prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        const html = document.documentElement;
         html.classList.add(prefers);
         html.setAttribute('data-bs-theme', prefers);
 
-        new DataTable('table.log-dancer-table',
-        {
+        // Local reports remain readable when the CDN is unavailable.
+        if (typeof DataTable !== 'function') {
+            return;
+        }
+
+        // Optional columns shift the indices. Give DataTables plain sort
+        // values so n/a does not turn a numeric column into a text column.
+        for (const cell of document.querySelectorAll('#request-tables tbody td')) {
+            const value = cell.textContent.trim();
+            cell.dataset.order = value === 'n/a' ? '' : value;
+        }
+
+        new DataTable('table.log-dancer-table', {
             paging: false,
             dom: '<"center" flpti  >'
         });
-
-        let loading = document.getElementById("loading");
-        loading.style.visibility = 'hidden';
-
-        let tables = document.getElementById("tables");
-        tables.style.visibility = 'visible';
     });
 </script>
-"#;
-
-const REQUEST_TABLE_INIT_SCRIPT: &str = r#"
-<script type="text/javascript">
-    window.addEventListener("load", (event) => {
-
-        let prefers = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        let html = document.querySelector('html');
-
-        html.classList.add(prefers);
-        html.setAttribute('data-bs-theme', prefers);
-
-        new DataTable('table.log-dancer-table',
-        {
-            paging: false,
-            dom: '<"center" flpti  >',
-            columnDefs: [
-                {targets: [0,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19], type: 'html-num'}
-            ]
-        });
-
-        let loading = document.getElementById("loading");
-        loading.style.visibility = 'hidden';
-
-        let tables = document.getElementById("tables");
-        tables.style.visibility = 'visible';
-    });
-</script>
-"#;
-
-const SESSIONS_STYLES: &str = r#"
 <style>
     .center {
   margin: auto;
@@ -122,7 +94,11 @@ const SESSIONS_STYLES: &str = r#"
     color: limegreen
 }
 </style>
+</head>
+<body>
 "#;
+
+const REPORT_FOOTER: &str = "</body>\n</html>\n";
 
 fn inject_table_id_class(
     input: &HtmlTable, id: Option<String>, class: Option<String>,
@@ -159,12 +135,8 @@ pub fn overview(log_file: &LogFileParseResult, config: &AppConfig) {
     let filename = format!("{}-reports/overview.html", config.filename);
     let mut file = create_file_recursive(&filename).unwrap();
 
-    file.write_all(HTML_INCLUDES.as_bytes()).unwrap();
-    file.write_all(TABLE_INIT_SCRIPT.as_bytes()).unwrap();
-    file.write_all(SESSIONS_STYLES.as_bytes()).unwrap();
-    file.write_all(r#"<html>
-    <head><head>
-    <body>
+    file.write_all(REPORT_HEADER.as_bytes()).unwrap();
+    file.write_all(r#"
         <div>
             <h1 class="center">Session Overview</h1>
             <p class="center">This page lists all the sessions (aka connections)
@@ -191,14 +163,8 @@ pub fn overview(log_file: &LogFileParseResult, config: &AppConfig) {
     )
     .unwrap();
 
-    file.write_all(
-        r#"
-        </div>
-    </body>
-    <html>"#
-            .as_bytes(),
-    )
-    .unwrap();
+    file.write_all(b"</div>\n").unwrap();
+    file.write_all(REPORT_FOOTER.as_bytes()).unwrap();
 }
 
 pub fn closures(log_file: &LogFileParseResult, config: &AppConfig) {
@@ -218,12 +184,8 @@ pub fn closures(log_file: &LogFileParseResult, config: &AppConfig) {
     let filename = format!("{}-reports/closures.html", config.filename);
     let mut file = create_file_recursive(&filename).unwrap();
 
-    file.write_all(HTML_INCLUDES.as_bytes()).unwrap();
-    file.write_all(TABLE_INIT_SCRIPT.as_bytes()).unwrap();
-    file.write_all(SESSIONS_STYLES.as_bytes()).unwrap();
-    file.write_all(r#"<html>
-    <head><head>
-    <body>
+    file.write_all(REPORT_HEADER.as_bytes()).unwrap();
+    file.write_all(r#"
         <div>
             <h1 class="center">Session Overview</h1>
             <p class="center">This page lists all the sessions (aka connections)
@@ -275,14 +237,8 @@ pub fn closures(log_file: &LogFileParseResult, config: &AppConfig) {
     )
     .unwrap();
 
-    file.write_all(
-        r#"
-        </div>
-    </body>
-    <html>"#
-            .as_bytes(),
-    )
-    .unwrap();
+    file.write_all(b"</div>\n").unwrap();
+    file.write_all(REPORT_FOOTER.as_bytes()).unwrap();
 }
 
 pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
@@ -290,20 +246,10 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
 
     let mut file = create_file_recursive(&filename).unwrap();
 
-    file.write_all(HTML_INCLUDES.as_bytes()).unwrap();
-    file.write_all(REQUEST_TABLE_INIT_SCRIPT.as_bytes())
-        .unwrap();
-    file.write_all(SESSIONS_STYLES.as_bytes()).unwrap();
+    file.write_all(REPORT_HEADER.as_bytes()).unwrap();
     file.write_all(
-        r#"<html>
-    <head><head>
-    <body>
+        r#"
         <h1 class="center">Summary of All HTTP Requests</h1>
-        <div class="center" id="loading">
-            <strong>Loading data...</strong>
-            <div class="spinner-border" role="status">
-            </div>
-        </div>
         <div class="center">
             <p>This page provides information about the requests & responses in a connection.</p>
             <p> Each individual table represents an HTTP session with a unique ID. Each session is bound
@@ -340,7 +286,7 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
                 </p>
             </details>
         </div>
-        <div id="tables" style="visibility: hidden;">
+        <div id="request-tables">
             "#
             .as_bytes(),
     )
@@ -384,14 +330,8 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
         .unwrap();
     }
 
-    file.write_all(
-        r#"
-        </div>
-    </body>
-    <html>"#
-            .as_bytes(),
-    )
-    .unwrap();
+    file.write_all(b"</div>\n").unwrap();
+    file.write_all(REPORT_FOOTER.as_bytes()).unwrap();
 }
 
 pub fn event_list_html_from_sqlog(events: &[qlog::reader::Event]) -> String {
@@ -410,13 +350,9 @@ pub fn event_list(log_file: &LogFileParseResult, config: &AppConfig) {
     let filename = format!("{}-reports/event-list.html", config.filename);
     let mut file = create_file_recursive(&filename).unwrap();
 
-    file.write_all(HTML_INCLUDES.as_bytes()).unwrap();
-    file.write_all(TABLE_INIT_SCRIPT.as_bytes()).unwrap();
-    file.write_all(SESSIONS_STYLES.as_bytes()).unwrap();
+    file.write_all(REPORT_HEADER.as_bytes()).unwrap();
     file.write_all(
-        r#"<html>
-    <head><head>
-    <body>
+        r#"
         <div>
             <h1 class="center">List of events</h1>
             <p class="center">This page lists all the events
@@ -440,14 +376,8 @@ pub fn event_list(log_file: &LogFileParseResult, config: &AppConfig) {
         }
     }
 
-    file.write_all(
-        r#"
-        </div>
-    </body>
-    <html>"#
-            .as_bytes(),
-    )
-    .unwrap();
+    file.write_all(b"</div>\n").unwrap();
+    file.write_all(REPORT_FOOTER.as_bytes()).unwrap();
 }
 
 fn table_cell_value(cell: &HtmlElement) -> Option<String> {
