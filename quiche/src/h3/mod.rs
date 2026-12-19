@@ -2610,6 +2610,22 @@ impl Connection {
     fn process_readable_stream<F: BufFactory>(
         &mut self, conn: &mut super::Connection<F>, stream_id: u64, polling: bool,
     ) -> Result<(u64, Event)> {
+        // RFC 9114 Section 6.1: no extension is negotiated that allows the
+        // server to open bidirectional streams.
+        if !self.is_server &&
+            crate::stream::is_bidi(stream_id) &&
+            !crate::stream::is_local(stream_id, self.is_server) &&
+            !self.streams.contains_key(&stream_id)
+        {
+            conn.close(
+                true,
+                Error::StreamCreationError.to_wire(),
+                b"Received server-initiated bidirectional stream",
+            )?;
+
+            return Err(Error::StreamCreationError);
+        }
+
         self.streams.entry(stream_id).or_insert_with(|| {
             <stream::Stream>::new(
                 stream_id,
@@ -4901,6 +4917,23 @@ mod tests {
         s.advance().ok();
 
         assert_eq!(s.poll_server(), Err(Error::StreamCreationError));
+    }
+
+    #[test]
+    /// Clients must reject bidirectional streams opened by the server.
+    fn bidi_stream_from_server() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        // HEADERS frame with ":status: 200" (QPACK static index 25).
+        s.pipe
+            .server
+            .stream_send(1, &[0x01, 0x03, 0x00, 0x00, 0xd9], false)
+            .unwrap();
+
+        s.advance().ok();
+
+        assert_eq!(s.poll_client(), Err(Error::StreamCreationError));
     }
 
     #[test]
