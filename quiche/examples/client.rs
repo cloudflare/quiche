@@ -119,18 +119,28 @@ fn main() {
         hex_dump(&scid)
     );
 
-    let (write, send_info) = conn.send(&mut out).expect("initial send failed");
+    // Send the whole initial flight before waiting for the server, as the
+    // ClientHello might not fit in a single packet.
+    loop {
+        let (write, send_info) = match conn.send(&mut out) {
+            Ok(v) => v,
 
-    while let Err(e) = socket.send_to(&out[..write], send_info.to) {
-        if e.kind() == std::io::ErrorKind::WouldBlock {
-            debug!("send() would block");
-            continue;
+            Err(quiche::Error::Done) => break,
+
+            Err(e) => panic!("initial send failed: {e:?}"),
+        };
+
+        while let Err(e) = socket.send_to(&out[..write], send_info.to) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                debug!("send() would block");
+                continue;
+            }
+
+            panic!("send() failed: {e:?}");
         }
 
-        panic!("send() failed: {e:?}");
+        debug!("written {write}");
     }
-
-    debug!("written {write}");
 
     let req_start = std::time::Instant::now();
 
