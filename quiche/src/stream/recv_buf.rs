@@ -41,6 +41,13 @@ use crate::flowcontrol;
 
 use crate::range_buf::RangeBuf;
 
+/// Maximum number of buffered out-of-order fragments per receive buffer.
+///
+/// Caps per-stream `BTreeMap` metadata growth against sparse, non-contiguous
+/// frames (e.g. 1-byte fragments with gaps) while remaining large enough to
+/// hold a full `MAX_STREAM_WINDOW` (16 MiB) of typical QUIC stream frames.
+pub(crate) const MAX_RECV_BUF_FRAGMENTS: usize = 16_384;
+
 /// Receive-side stream buffer.
 ///
 /// Stream data received by the peer is buffered in a list of data chunks
@@ -118,10 +125,7 @@ impl RecvBuf {
         }
 
         let new_fin = buf.fin() && self.fin_off.is_none();
-
-        if new_fin {
-            self.fin_off = Some(buf.max_off());
-        }
+        let new_fin_off = new_fin.then(|| buf.max_off());
 
         // No need to store empty buffer that doesn't carry the fin flag, but
         // its offset still advances the largest received offset used by flow
@@ -151,6 +155,12 @@ impl RecvBuf {
 
         let mut tmp_bufs = VecDeque::with_capacity(2);
         tmp_bufs.push_back(buf);
+
+        // Stage non-overlapping chunks so exceeding `MAX_RECV_BUF_FRAGMENTS`
+        // leaves `RecvBuf` untouched without allocating on the common single-
+        // chunk path.
+        let mut first_buf: Option<RangeBuf> = None;
+        let mut extra_bufs: Vec<RangeBuf> = Vec::new();
 
         'tmp: while let Some(mut buf) = tmp_bufs.pop_front() {
             // Discard incoming data below current stream offset. Bytes up to
@@ -195,6 +205,23 @@ impl RecvBuf {
                 }
             }
 
+            let pending = usize::from(first_buf.is_some()) + extra_bufs.len();
+            if !self.drain && self.data.len() + pending >= MAX_RECV_BUF_FRAGMENTS {
+                return Err(Error::FlowControl);
+            }
+
+            if first_buf.is_none() {
+                first_buf = Some(buf);
+            } else {
+                extra_bufs.push(buf);
+            }
+        }
+
+        if let Some(fin_off) = new_fin_off {
+            self.fin_off = Some(fin_off);
+        }
+
+        for buf in first_buf.into_iter().chain(extra_bufs) {
             self.len = cmp::max(self.len, buf.max_off());
 
             if !self.drain {
@@ -1415,5 +1442,66 @@ mod tests {
 
         assert_emit_discard_done(&mut recv, true);
         assert_emit_discard_done(&mut recv, false);
+    }
+
+    #[test]
+    fn recv_sparse_fragment_limit() {
+        let mut recv =
+            RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW, DEFAULT_STREAM_WINDOW);
+
+        for i in 0..MAX_RECV_BUF_FRAGMENTS {
+            let off = (i as u64) * 2 + 1;
+            let buf = RangeBuf::from(b"a", off, false);
+            assert_eq!(recv.write(buf), Ok(()));
+        }
+
+        assert_eq!(recv.data.len(), MAX_RECV_BUF_FRAGMENTS);
+        let len_at_cap = recv.len;
+
+        // One more distinct sparse fragment must fail with FlowControl and
+        // leave buffer length and state unchanged.
+        let extra = RangeBuf::from(b"b", (MAX_RECV_BUF_FRAGMENTS as u64) * 2 + 1, false);
+        assert_eq!(recv.write(extra), Err(Error::FlowControl));
+        assert_eq!(recv.data.len(), MAX_RECV_BUF_FRAGMENTS);
+        assert_eq!(recv.len, len_at_cap);
+
+        // Duplicate retransmissions of already-buffered fragments still succeed.
+        let dup = RangeBuf::from(b"a", 1, false);
+        assert_eq!(recv.write(dup), Ok(()));
+        assert_eq!(recv.data.len(), MAX_RECV_BUF_FRAGMENTS);
+    }
+
+    #[test]
+    fn recv_sparse_fragment_limit_fin_and_split_atomic() {
+        let mut recv =
+            RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW, DEFAULT_STREAM_WINDOW);
+
+        // Fill up to MAX_RECV_BUF_FRAGMENTS - 1 sparse entries at offsets 1, 3, ...
+        for i in 0..(MAX_RECV_BUF_FRAGMENTS - 1) {
+            let off = (i as u64) * 2 + 1;
+            assert_eq!(recv.write(RangeBuf::from(b"a", off, false)), Ok(()));
+        }
+
+        let len_before = recv.len;
+
+        // A single frame [0..3) overlaps [1..2) and splits into 2 fragments
+        // ([0..1) and [2..3)), which would exceed MAX_RECV_BUF_FRAGMENTS by 1.
+        // It must fail atomically without inserting the first split fragment.
+        assert_eq!(
+            recv.write(RangeBuf::from(b"xyz", 0, false)),
+            Err(Error::FlowControl)
+        );
+        assert_eq!(recv.data.len(), MAX_RECV_BUF_FRAGMENTS - 1);
+        assert_eq!(recv.len, len_before);
+
+        // Fill the final slot.
+        let last_off = ((MAX_RECV_BUF_FRAGMENTS - 1) as u64) * 2 + 1;
+        assert_eq!(recv.write(RangeBuf::from(b"a", last_off, false)), Ok(()));
+        assert_eq!(recv.data.len(), MAX_RECV_BUF_FRAGMENTS);
+
+        // A rejected FIN fragment must not poison `fin_off`.
+        let fin_buf = RangeBuf::from(b"z", last_off + 2, true);
+        assert_eq!(recv.write(fin_buf), Err(Error::FlowControl));
+        assert_eq!(recv.fin_off, None);
     }
 }
