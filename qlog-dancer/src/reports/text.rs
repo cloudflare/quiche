@@ -384,98 +384,109 @@ pub fn print_flow_control(data: &[LogFileData]) {
     }
 }
 
+fn write_packet_loss(
+    ds: &Datastore, mut out: impl std::io::Write,
+) -> std::io::Result<()> {
+    // An ACK describes packets traveling in the opposite direction.
+    let sent = &ds.netlog_ack_received_missing_packet;
+    let received = &ds.netlog_ack_sent_missing_packet;
+    // Sent ACKs are filed under Unknown until the next packet supplies its
+    // type.
+    let show_received =
+        received.keys().any(|ty| *ty != crate::PacketType::Unknown);
+    if !sent.is_empty() || show_received {
+        writeln!(
+            out,
+            "Session={}, host={}",
+            ds.session_id.unwrap_or(-1),
+            ds.host.as_deref().unwrap_or("ERROR UNKNOWN")
+        )?;
+    }
+
+    for (show, heading, direction, missing, packets) in [
+        (
+            !sent.is_empty(),
+            "Packets sent and lost",
+            "tx",
+            sent,
+            &ds.packet_sent,
+        ),
+        (
+            show_received,
+            "Packet lost and not received",
+            "rx",
+            received,
+            &ds.packet_received,
+        ),
+    ] {
+        if !show {
+            continue;
+        }
+
+        writeln!(out, "  {heading}")?;
+        writeln!(out, "    Packet Type, Packet {direction} count, Packet lost count, Packet loss %, Packets lost")?;
+        for (ty, numbers) in missing {
+            let Some(pkts) = packets.get(ty) else {
+                continue;
+            };
+            if numbers.is_empty() || pkts.is_empty() {
+                continue;
+            }
+
+            let loss = numbers.len() as f64 / pkts.len() as f64;
+            writeln!(
+                out,
+                "    {ty:?}, {}, {}, {:.2}, {numbers:?}",
+                pkts.len(),
+                numbers.len(),
+                loss * 100.0
+            )?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ack_loss_uses_packet_counts_from_the_opposite_direction() {
+    use crate::datastore::PacketInfoStub;
+    use crate::PacketType::OneRtt;
+
+    let packets = |count| {
+        (0..count)
+            .map(|number| {
+                (number, PacketInfoStub {
+                    acked: None,
+                    raw: None,
+                    created_time: 0.0,
+                    send_at_time: None,
+                    ty: OneRtt,
+                    number,
+                })
+            })
+            .collect()
+    };
+    let mut ds = Datastore::default();
+    ds.packet_sent.insert(OneRtt, packets(8));
+    ds.packet_received.insert(OneRtt, packets(2));
+    ds.netlog_ack_received_missing_packet
+        .insert(OneRtt, [3, 5].into());
+    ds.netlog_ack_sent_missing_packet.insert(OneRtt, [2].into());
+
+    let mut out = Vec::new();
+    write_packet_loss(&ds, &mut out).unwrap();
+    let report = String::from_utf8(out).unwrap();
+    assert!(report.contains("OneRtt, 8, 2, 25.00, {3, 5}"));
+    assert!(report.contains("OneRtt, 2, 1, 50.00, {2}"));
+}
+
 pub fn print_packet_loss(data: &[LogFileData]) {
     // TODO make this a proper table
     println!("================");
     println!("QUIC packet loss");
     println!("================");
     for lf in data {
-        let is_received_some = lf
-            .datastore
-            .netlog_ack_sent_missing_packet
-            .contains_key(&crate::PacketType::Handshake) ||
-            lf.datastore
-                .netlog_ack_sent_missing_packet
-                .contains_key(&crate::PacketType::Initial) ||
-            lf.datastore
-                .netlog_ack_sent_missing_packet
-                .contains_key(&crate::PacketType::OneRtt) ||
-            lf.datastore
-                .netlog_ack_sent_missing_packet
-                .contains_key(&crate::PacketType::ZeroRtt) ||
-            lf.datastore
-                .netlog_ack_sent_missing_packet
-                .contains_key(&crate::PacketType::Retry) ||
-            lf.datastore
-                .netlog_ack_sent_missing_packet
-                .contains_key(&crate::PacketType::VersionNegotiation);
-
-        if !lf.datastore.netlog_ack_received_missing_packet.is_empty() ||
-            is_received_some
-        {
-            println!(
-                "Session={}, host={}",
-                lf.datastore.session_id.unwrap_or(-1),
-                lf.datastore
-                    .host
-                    .clone()
-                    .unwrap_or("ERROR UNKNOWN".to_string())
-            );
-        }
-
-        if !lf.datastore.netlog_ack_received_missing_packet.is_empty() {
-            println!("  Packets sent and lost");
-            println!("    Packet Type, Packet tx count, Packet lost count, Packet loss %, Packets lost");
-
-            for (pkt_type, pkt_nums) in
-                &lf.datastore.netlog_ack_received_missing_packet
-            {
-                if let Some(pkts) = lf.datastore.packet_received.get(pkt_type) {
-                    let total_pkts_tx = pkts.len();
-                    let pkt_loss = pkt_nums.len() as f64 / total_pkts_tx as f64;
-
-                    if !pkt_nums.is_empty() {
-                        println!(
-                            "    {:?}, {}, {}, {:.2}, {:?}",
-                            pkt_type,
-                            total_pkts_tx,
-                            pkt_nums.len(),
-                            pkt_loss * 100f64,
-                            pkt_nums
-                        );
-                    }
-                }
-            }
-
-            println!();
-        }
-
-        if is_received_some {
-            println!("  Packet lost and not received");
-            println!("    Packet Type, Packet rx count, Packet lost count, Packet loss %, Packets lost");
-
-            for (pkt_type, pkt_nums) in
-                &lf.datastore.netlog_ack_sent_missing_packet
-            {
-                if let Some(pkts) = lf.datastore.packet_received.get(pkt_type) {
-                    let total_pkts_tx = pkts.len();
-                    let pkt_loss = pkt_nums.len() as f64 / total_pkts_tx as f64;
-
-                    if !pkt_nums.is_empty() {
-                        println!(
-                            "    {:?}, {}, {}, {:.2}, {:?}",
-                            pkt_type,
-                            total_pkts_tx,
-                            pkt_nums.len(),
-                            pkt_loss * 100f64,
-                            pkt_nums
-                        );
-                    }
-                }
-            }
-
-            println!();
-        }
+        write_packet_loss(&lf.datastore, std::io::stdout().lock()).unwrap();
     }
 
     println!();

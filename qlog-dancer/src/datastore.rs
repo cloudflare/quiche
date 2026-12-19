@@ -562,7 +562,7 @@ impl Datastore {
                 self.total_rx_ack += 1;
                 self.max_ack_received_missing_packets_size = std::cmp::max(
                     e.params.missing_packets.len(),
-                    self.max_ack_sent_missing_packets_size,
+                    self.max_ack_received_missing_packets_size,
                 );
 
                 if !e.params.missing_packets.is_empty() {
