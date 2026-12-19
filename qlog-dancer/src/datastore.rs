@@ -43,7 +43,6 @@ use qlog::events::RawInfo;
 use regex::Regex;
 use tabled::Tabled;
 
-use crate::request_stub::find_header_value;
 use crate::request_stub::HttpRequestStub;
 use crate::request_stub::NaOption;
 use crate::trackers::StreamBufferTracker;
@@ -699,8 +698,9 @@ impl Datastore {
 
             Http3HeadersSent(e) => {
                 let req = self.get_or_insert_http_req(e.params.stream_id);
-                req.time_first_headers_tx.get_or_insert(rel_event_time);
-                req.set_request_info_from_netlog(&e.params.headers);
+                if !req.record_netlog_request(rel_event_time, &e.params.headers) {
+                    return;
+                }
 
                 if let Some(reqs) = h3_session_requests {
                     for r in reqs {
@@ -832,8 +832,9 @@ impl Datastore {
             },
             Http2SessionSendHeaders(e) => {
                 let req = self.get_or_insert_http_req(e.params.stream_id as u64);
-                req.time_first_headers_tx.get_or_insert(rel_event_time);
-                req.set_request_info_from_netlog(&e.params.headers);
+                if !req.record_netlog_request(rel_event_time, &e.params.headers) {
+                    return;
+                }
 
                 if let Some(sb) = stream_bind.get(&e.params.source_dependency.id)
                 {
@@ -1524,8 +1525,11 @@ impl Datastore {
         match &fc.frame {
             Http3Frame::Headers { headers, .. } => {
                 let req = self.get_or_insert_http_req(fc.stream_id);
-                req.time_first_headers_tx.get_or_insert(ev_time);
-                req.set_request_info_from_qlog(headers);
+                // Later HEADERS carry trailers, not request metadata.
+                if req.time_first_headers_tx.is_none() {
+                    req.time_first_headers_tx = Some(ev_time);
+                    req.set_request_info_from_qlog(headers);
+                }
             },
 
             Http3Frame::Data { .. } => {
@@ -1631,10 +1635,11 @@ impl Datastore {
         match &fp.frame {
             Http3Frame::Headers { headers, .. } => {
                 let req = self.get_or_insert_http_req(fp.stream_id);
-                req.time_first_headers_rx.get_or_insert(ev_time);
-                req.path = NaOption::new(find_header_value(headers, ":path"));
-                req.client_pri_hdr =
-                    NaOption::new(find_header_value(headers, "priority"));
+                // Later HEADERS carry trailers, not request metadata.
+                if req.time_first_headers_rx.is_none() {
+                    req.time_first_headers_rx = Some(ev_time);
+                    req.set_request_info_from_qlog(headers);
+                }
             },
 
             Http3Frame::Data { .. } => {
@@ -1961,4 +1966,123 @@ pub fn with_netlog_reader<R: std::io::BufRead>(
     }
 
     (log_file_data, sessions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qlog::VantagePointType;
+
+    #[test]
+    fn netlog_headers_survive_trailers() {
+        let mut ds = Datastore::default();
+        for (time, sent, headers) in [
+            (1, true, vec![":method: POST", ":path: /upload"]),
+            (2, true, vec!["x-checksum: abc"]),
+            (3, false, vec![":status: 103", "priority: u=1"]),
+            (4, false, vec![":status: 200", "content-length: 42"]),
+            (5, false, vec!["x-checksum: def"]),
+        ] {
+            let header = netlog::EventHeader {
+                time_num: time,
+                ..Default::default()
+            };
+            let headers = headers.into_iter().map(String::from).collect();
+            let event = if sent {
+                Http3HeadersSent(h3::Http3HeadersSentEvent {
+                    params: h3::Http3HeadersSentParams {
+                        stream_id: 0,
+                        headers,
+                    },
+                })
+            } else {
+                Http3HeadersDecoded(h3::Http3HeadersDecodedEvent {
+                    params: h3::Http3HeadersDecodedParams {
+                        stream_id: 0,
+                        headers,
+                    },
+                })
+            };
+            ds.consume_netlog_h3(0, &header, &event, None);
+        }
+        let req = &ds.http_requests[&0];
+        assert_eq!(req.method.inner.as_deref(), Some("POST"));
+        assert_eq!(req.path.inner.as_deref(), Some("/upload"));
+        assert_eq!(req.status.inner.as_deref(), Some("200"));
+        assert_eq!(req.server_content_length.inner.as_deref(), Some("42"));
+        assert!(req.server_pri_hdr.inner.is_none());
+        assert_eq!(req.time_first_headers_tx, Some(1.0));
+        assert_eq!(req.time_first_headers_rx, Some(3.0));
+    }
+
+    #[test]
+    fn request_and_response_headers_from_both_vantage_points() {
+        let created = "http3:frame_created";
+        let parsed = "http3:frame_parsed";
+        for (vp, request_event, response_event) in [
+            (VantagePointType::Client, created, parsed),
+            (VantagePointType::Server, parsed, created),
+        ] {
+            let headers = |name, time, fields| {
+                serde_json::from_value(serde_json::json!({
+                    "time": time,
+                    "name": name,
+                    "data": {"stream_id": 0, "frame": {
+                        "frame_type": "headers", "headers": fields
+                    }}
+                }))
+                .unwrap()
+            };
+            let request = headers(
+                request_event,
+                1,
+                serde_json::json!([
+                    {"name": ":method", "value": "POST"},
+                    {"name": ":authority", "value": "example.org"},
+                    {"name": ":path", "value": "/upload"},
+                    {"name": "content-length", "value": "42"}
+                ]),
+            );
+            let trailers = headers(
+                request_event,
+                2,
+                serde_json::json!([
+                    {"name": "x-checksum", "value": "abc"}
+                ]),
+            );
+            let hints = headers(
+                response_event,
+                3,
+                serde_json::json!([
+                    {"name": ":status", "value": "103"}
+                ]),
+            );
+            let response = headers(
+                response_event,
+                4,
+                serde_json::json!([
+                    {"name": ":status", "value": "200"},
+                    {"name": "priority", "value": "u=2"},
+                    {"name": "content-length", "value": "0"}
+                ]),
+            );
+            let response_trailers = headers(
+                response_event,
+                5,
+                serde_json::json!([
+                    {"name": "x-checksum", "value": "def"}
+                ]),
+            );
+            let events = [request, trailers, hints, response, response_trailers];
+            let ds = Datastore::with_qlog_events(&events, &vp, false);
+            let req = &ds.http_requests[&0];
+            assert_eq!(req.client_content_length.inner.as_deref(), Some("42"));
+            assert_eq!(req.status.inner.as_deref(), Some("200"));
+            assert_eq!(req.server_content_length.inner.as_deref(), Some("0"));
+            assert_eq!(req.server_pri_hdr.inner.as_deref(), Some("u=2"));
+            assert_eq!(req.method.inner.as_deref(), Some("POST"));
+            assert_eq!(req.host.inner.as_deref(), Some("example.org"));
+            assert_eq!(req.path.inner.as_deref(), Some("/upload"));
+        }
+    }
 }
