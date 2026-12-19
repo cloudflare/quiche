@@ -1284,6 +1284,74 @@ fn zero_rtt(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
     assert_eq!(&b[..12], b"hello, world");
 }
 
+// A server that accepts 0-RTT must not advertise lower transport parameters
+// than the ones remembered in the session ticket (RFC 9000, Section 7.4.1). A
+// client must not underflow when such a server does it anyway.
+#[rstest]
+fn zero_rtt_lower_initial_max_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    const SESSION_TICKET_KEY: [u8; 48] = [0xb; 48];
+
+    let mut buf = [0; 65535];
+
+    let mut config =
+        test_utils::Pipe::default_config_no_pq(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(30);
+    config.enable_early_data();
+    config.set_ticket_key(&SESSION_TICKET_KEY).unwrap();
+
+    // Perform the initial handshake and obtain a session ticket.
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    let session = pipe.client.session().unwrap();
+
+    // The resumed server advertises a connection-level limit smaller than the
+    // one remembered in the session.
+    let mut client_config =
+        test_utils::Pipe::default_config_no_pq(cc_algorithm_name).unwrap();
+    client_config.set_initial_max_data(30);
+    client_config.enable_early_data();
+
+    let mut server_config =
+        test_utils::Pipe::default_config_no_pq(cc_algorithm_name).unwrap();
+    server_config.set_initial_max_data(5);
+    server_config.enable_early_data();
+    server_config.set_ticket_key(&SESSION_TICKET_KEY).unwrap();
+
+    let mut pipe = test_utils::Pipe::with_client_and_server_config(
+        &mut client_config,
+        &mut server_config,
+    )
+    .unwrap();
+
+    assert_eq!(pipe.client.set_session(session), Ok(()));
+
+    // The client uses the limit restored from the session to send 0-RTT data.
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    let mut initial = buf[..len].to_vec();
+
+    assert!(pipe.client.is_in_early_data());
+    assert_eq!(pipe.client.stream_send(4, b"hello, world", false), Ok(12));
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    assert!(len > 0);
+
+    // The server responds to the Initial before processing the 0-RTT packet,
+    // so the client learns about the smaller limit while it has already sent
+    // more data than that.
+    assert_eq!(pipe.server_recv(&mut initial), Ok(initial.len()));
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    // The client is over the new limit and must not be able to send more
+    // until the server raises it.
+    assert!(!pipe.client.stream_writable(4, 13).unwrap());
+    assert_eq!(pipe.client.stream_send(8, b"x", false), Err(Error::Done));
+    assert_eq!(pipe.client.stream_send(4, b"x", false), Err(Error::Done));
+}
+
 #[rstest]
 fn stream_send_on_32bit_arch(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

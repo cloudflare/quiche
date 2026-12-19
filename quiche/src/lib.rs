@@ -6180,7 +6180,7 @@ impl<F: BufFactory> Connection<F> {
         //
         // Note that this is separate from "send capacity" as that also takes
         // congestion control into consideration.
-        if self.max_tx_data - self.tx_data < len as u64 {
+        if self.max_tx_data.saturating_sub(self.tx_data) < len as u64 {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -6704,7 +6704,7 @@ impl<F: BufFactory> Connection<F> {
 
         let priority_key = Arc::clone(&stream.priority_key);
 
-        if self.max_tx_data - self.tx_data < len as u64 {
+        if self.max_tx_data.saturating_sub(self.tx_data) < len as u64 {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -9220,8 +9220,15 @@ impl<F: BufFactory> Connection<F> {
             Err(_) => 0,
         };
 
-        let cap =
-            cmp::min(cwin_available, self.max_tx_data - self.tx_data) as usize;
+        // A server that accepts 0-RTT can advertise an initial_max_data
+        // smaller than the one restored from the session (which it must not,
+        // per RFC 9000, Section 7.4.1). tx_data can then be larger than
+        // max_tx_data, so subtract without underflowing: there is simply no
+        // send capacity left.
+        let cap = cmp::min(
+            cwin_available,
+            self.max_tx_data.saturating_sub(self.tx_data),
+        ) as usize;
         self.tx_cap = (cap as f64 * self.tx_cap_factor).ceil() as usize;
     }
 
