@@ -373,6 +373,65 @@ pub struct Datastore {
     pub h2_concurrent_requests: u64,
 }
 
+fn record_qlog_data(
+    samples: &mut Vec<QlogPointu64>, total: &mut NaOption<u64>, time: f64,
+    length: Option<u64>,
+) -> u64 {
+    // A missing length makes the entire transfer size unknown, even if
+    // later frames have lengths. Keep the plot's zero-length placeholder.
+    total.inner = if samples.is_empty() {
+        length
+    } else {
+        total
+            .inner
+            .zip(length)
+            .and_then(|(sum, n)| sum.checked_add(n))
+    };
+    let length = length.unwrap_or_default();
+    samples.push((time, length));
+    length
+}
+
+#[test]
+fn qlog_data_totals_follow_the_sender() {
+    use qlog::VantagePointType;
+
+    let data = |name: &str, stream_id, time, length: Option<u64>| {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "time": time,
+            "data": {"stream_id": stream_id, "length": length,
+                     "frame": {"frame_type": "data"}}
+        }))
+        .unwrap()
+    };
+    let tx = "http3:frame_created";
+    let rx = "http3:frame_parsed";
+    for (vp, upload, download) in [
+        (VantagePointType::Client, tx, rx),
+        (VantagePointType::Server, rx, tx),
+    ] {
+        let events = [
+            data(upload, 0, 1, Some(500)),
+            data(upload, 4, 2, Some(0)),
+            data(upload, 0, 11, Some(750)),
+            data(download, 0, 20, Some(1000)),
+            data(download, 4, 21, None),
+            data(download, 4, 22, Some(25)),
+            data(download, 0, 40, Some(1500)),
+        ];
+        let ds = Datastore::with_qlog_events(&events, &vp, false);
+        let req = &ds.http_requests[&0];
+        assert_eq!(req.client_transferred_bytes.inner, Some(1250));
+        assert_eq!(req.server_transferred_bytes.inner, Some(2500));
+        assert_eq!(req.avg_upload_rate.inner, Some(1.0));
+        assert_eq!(req.avg_download_rate_d2d.inner, Some(1.0));
+        let other = &ds.http_requests[&4];
+        assert_eq!(other.client_transferred_bytes.inner, Some(0));
+        assert_eq!(other.server_transferred_bytes.inner, None);
+        assert_eq!(other.avg_download_rate_d2d.inner, None);
+    }
+}
+
 fn is_bidi(stream_id: u64) -> bool {
     (stream_id & 0x2) == 0
 }
@@ -1535,8 +1594,12 @@ impl Datastore {
 
                 let _ = req.time_last_data_tx.insert(ev_time);
 
-                let length = fc.length.unwrap_or_default();
-                req.time_data_tx_set.push((ev_time, length));
+                let length = record_qlog_data(
+                    &mut req.time_data_tx_set,
+                    &mut req.client_transferred_bytes,
+                    ev_time,
+                    fc.length,
+                );
                 self.largest_data_frame_tx_length_global = std::cmp::max(
                     self.largest_data_frame_tx_length_global,
                     length,
@@ -1575,8 +1638,12 @@ impl Datastore {
 
                 let _ = req.time_last_data_tx.insert(ev_time);
 
-                let length = fc.length.unwrap_or_default();
-                req.time_data_tx_set.push((ev_time, length));
+                let length = record_qlog_data(
+                    &mut req.time_data_tx_set,
+                    &mut req.server_transferred_bytes,
+                    ev_time,
+                    fc.length,
+                );
                 self.largest_data_frame_tx_length_global = std::cmp::max(
                     self.largest_data_frame_tx_length_global,
                     length,
@@ -1606,9 +1673,12 @@ impl Datastore {
 
                 let _ = req.time_last_data_rx.insert(ev_time);
 
-                // TODO: is default length sensible here?
-                let length = fp.length.unwrap_or_default();
-                req.time_data_rx_set.push((ev_time, length));
+                let length = record_qlog_data(
+                    &mut req.time_data_rx_set,
+                    &mut req.server_transferred_bytes,
+                    ev_time,
+                    fp.length,
+                );
                 self.largest_data_frame_rx_length_global = std::cmp::max(
                     self.largest_data_frame_rx_length_global,
                     length,
@@ -1644,8 +1714,12 @@ impl Datastore {
 
                 let _ = req.time_last_data_rx.insert(ev_time);
 
-                let length = fp.length.unwrap_or_default();
-                req.time_data_rx_set.push((ev_time, length));
+                let length = record_qlog_data(
+                    &mut req.time_data_rx_set,
+                    &mut req.client_transferred_bytes,
+                    ev_time,
+                    fp.length,
+                );
                 self.largest_data_frame_rx_length_global = std::cmp::max(
                     self.largest_data_frame_rx_length_global,
                     length,
