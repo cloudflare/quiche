@@ -59,7 +59,7 @@ fn main() {
 
     if args.len() != 0 {
         println!("Usage: {cmd}");
-        println!("\nSee tools/apps/ for more complete implementations.");
+        println!("\nSee apps/src/bin/ for more complete implementations.");
         return;
     }
 
