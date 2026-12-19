@@ -32,6 +32,7 @@ use tabled::Tabled;
 
 use crate::category_and_type_from_event;
 use crate::category_and_type_from_name;
+use crate::EventRef;
 
 macro_rules! printy {
     ($k:expr, $value:expr, $s:expr) => {{
@@ -226,11 +227,29 @@ fn http_frame_to_string(frame: &Http3Frame) -> String {
 pub fn sqlog_event_list(
     events: &[qlog::reader::Event],
 ) -> tabled::builder::Builder {
+    event_list(events.iter().map(EventRef::from))
+}
+
+pub fn qlog_event_list(
+    raw: &crate::RawLogEvents,
+) -> Option<tabled::builder::Builder> {
+    match raw {
+        crate::RawLogEvents::QlogJson { events } =>
+            Some(event_list(events.iter().map(EventRef::Qlog))),
+        crate::RawLogEvents::QlogJsonSeq { events } =>
+            Some(sqlog_event_list(events)),
+        crate::RawLogEvents::Netlog => None,
+    }
+}
+
+fn event_list<'a>(
+    events: impl Iterator<Item = EventRef<'a>>,
+) -> tabled::builder::Builder {
     let mut pp = vec![];
 
     for event in events {
         match event {
-            qlog::reader::Event::Qlog(ev) => {
+            EventRef::Qlog(ev) => {
                 let (cat, ty) = category_and_type_from_event(ev);
 
                 let mut p = PrintableEvent {
@@ -439,7 +458,7 @@ pub fn sqlog_event_list(
                 pp.push(p);
             },
 
-            qlog::reader::Event::Json(ev) => {
+            EventRef::Json(ev) => {
                 let (cat, ty) = category_and_type_from_name(&ev.name);
 
                 let p = PrintableEvent {
@@ -455,4 +474,38 @@ pub fn sqlog_event_list(
     }
 
     Table::builder(pp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reports::html::event_table_html;
+    use crate::RawLogEvents;
+
+    #[test]
+    fn qlog_event_list_matches_across_qlog_formats() {
+        let event: qlog::events::Event =
+            serde_json::from_value(serde_json::json!({
+                "time": 1.0,
+                "name": "quic:parameters_set",
+                "data": { "initial_max_data": 512, "unknown_parameters": [] }
+            }))
+            .unwrap();
+        let contained = RawLogEvents::QlogJson {
+            events: vec![event.clone()],
+        };
+        let sequential = RawLogEvents::QlogJsonSeq {
+            events: vec![qlog::reader::Event::Qlog(event)],
+        };
+
+        let render = |raw| qlog_event_list(raw).unwrap().build().to_string();
+        let table = render(&contained);
+        assert!(table.contains("parameters_set"));
+        assert_eq!(table, render(&sequential));
+        let html = |raw| event_table_html(qlog_event_list(raw).unwrap());
+        let rendered = html(&contained);
+        assert!(rendered.contains("parameters_set"));
+        assert_eq!(rendered, html(&sequential));
+        assert!(qlog_event_list(&RawLogEvents::Netlog).is_none());
+    }
 }

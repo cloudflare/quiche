@@ -43,6 +43,7 @@ use qlog::Qlog;
 
 use serde::ser::Serialize;
 
+use crate::wirefilter::filter_qlog_events;
 use crate::wirefilter::filter_sqlog_events;
 
 pub type QlogPointu64 = (f64, u64);
@@ -177,6 +178,20 @@ pub enum RawLogEvents {
     Netlog,
 }
 
+enum EventRef<'a> {
+    Qlog(&'a qlog::events::Event),
+    Json(&'a qlog::events::JsonEvent),
+}
+
+impl<'a> From<&'a qlog::reader::Event> for EventRef<'a> {
+    fn from(event: &'a qlog::reader::Event) -> Self {
+        match event {
+            qlog::reader::Event::Qlog(ev) => Self::Qlog(ev),
+            qlog::reader::Event::Json(ev) => Self::Json(ev),
+        }
+    }
+}
+
 pub struct LogFileData {
     pub datastore: Datastore,
     pub raw: RawLogEvents,
@@ -194,7 +209,7 @@ pub fn parse_log_file(
         SerializationFormat::QlogJson => {
             println!("parsing qlog as JSON...");
             let mark = std::time::Instant::now();
-            let qlog = read_qlog_from_file(config.file.clone())?;
+            let mut qlog = read_qlog_from_file(config.file.clone())?;
             let vp = qlog.traces[0].vantage_point.clone().unwrap_or_default().ty;
 
             let details = LogFileDetails {
@@ -215,9 +230,11 @@ pub fn parse_log_file(
             );
             debug!("\tcomplete in {:?}", std::time::Instant::now() - mark);
 
-            let raw = RawLogEvents::QlogJson {
-                events: qlog.traces[0].events.clone(),
-            };
+            let mut events = std::mem::take(&mut qlog.traces[0].events);
+            if let Some(filter) = &config.qlog_wirefilter {
+                filter_qlog_events(&mut events, filter);
+            }
+            let raw = RawLogEvents::QlogJson { events };
 
             Ok(LogFileParseResult {
                 details,

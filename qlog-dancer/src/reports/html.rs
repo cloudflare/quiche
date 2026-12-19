@@ -34,6 +34,7 @@ use table_to_html::HtmlTable;
 use tabled::Table;
 
 use crate::create_file_recursive;
+use crate::reports::events::qlog_event_list;
 use crate::reports::events::sqlog_event_list;
 use crate::reports::text::request_timing_table;
 use crate::AppConfig;
@@ -395,7 +396,10 @@ pub fn requests(log_file: &LogFileParseResult, config: &AppConfig) {
 }
 
 pub fn event_list_html_from_sqlog(events: &[qlog::reader::Event]) -> String {
-    let table = sqlog_event_list(events);
+    event_table_html(sqlog_event_list(events))
+}
+
+pub(super) fn event_table_html(table: tabled::builder::Builder) -> String {
     let table = HtmlTable::with_header(Vec::<Vec<String>>::from(table));
     inject_table_id_class(
         &table,
@@ -427,16 +431,10 @@ pub fn event_list(log_file: &LogFileParseResult, config: &AppConfig) {
     .unwrap();
 
     for data in &log_file.data {
-        match &data.raw {
-            crate::RawLogEvents::QlogJson { events: _ } =>
-                println!("Support for event list of contained qlog is TODO"),
-            crate::RawLogEvents::QlogJsonSeq { events } => {
-                let table = event_list_html_from_sqlog(events);
-
-                file.write_all(table.as_bytes()).unwrap();
-            },
-            crate::RawLogEvents::Netlog =>
-                println!("Support for event list of netlog is TODO"),
+        if let Some(table) = qlog_event_list(&data.raw) {
+            file.write_all(event_table_html(table).as_bytes()).unwrap();
+        } else {
+            println!("Support for event list of netlog is TODO");
         }
     }
 
