@@ -27,7 +27,6 @@
 import  {new_qlog_dancer} from './pkg/qlog_dancer.js';
 
 let qlog_dancer = null;
-let currentRectangle = null;
 
 const OVERVIEW_CANVAS = "overview_canvas";
 const CC_CANVAS = "cc_canvas";
@@ -73,9 +72,6 @@ function setupDarkmode() {
         html.setAttribute('data-bs-theme', prefers);
     });
 }
-
-let showFcLegend = false;
-let showPktRxLegend = false;
 
 function setupCanvas(div_id, canvas_id) {
     const div = document.getElementById(div_id);
@@ -183,9 +179,9 @@ function redrawByCanvasId(canvas_id) {
     } else if (canvas_id === CC_CANVAS) {
         qlog_dancer.draw_cc_plot(CC_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === FLOW_CONTROL_CANVAS) {
-        drawFlowControl(true);
+        qlog_dancer.draw_flow_control(FLOW_CONTROL_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === PKT_RX_CANVAS) {
-        drawPacketReceived(true);
+        qlog_dancer.draw_packet_received(PKT_RX_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === PKT_TX_CANVAS) {
         qlog_dancer.draw_packet_sent_plot(PKT_TX_CANVAS, canvas.show_legend, canvas.x_start, canvas.x_end);
     } else if (canvas_id === PKT_TX_COUNTS_CANVAS) {
@@ -213,12 +209,9 @@ function redrawByCanvasId(canvas_id) {
 function drawOverview(resize) {
     if (resize || !window.overviewDrawn) {
         let sub_start_draw = Date.now();
-        let overview_canvas = canvasMap.get(OVERVIEW_CANVAS);
-        qlog_dancer.draw_connection_overview(OVERVIEW_CANVAS, overview_canvas.show_legend, overview_canvas.x_start, overview_canvas.x_end);
-        let cc_canvas = canvasMap.get(CC_CANVAS);
-        qlog_dancer.draw_cc_plot(CC_CANVAS, cc_canvas.show_legend, cc_canvas.x_start, cc_canvas.x_end);
-        let rtt_canvas = canvasMap.get(RTT_CANVAS);
-        qlog_dancer.draw_rtt_plot(RTT_CANVAS, cc_canvas.show_legend, rtt_canvas.x_start, cc_canvas.x_end);
+        redrawByCanvasId(OVERVIEW_CANVAS);
+        redrawByCanvasId(CC_CANVAS);
+        redrawByCanvasId(RTT_CANVAS);
         console.log(`complete conn overview draw duration: ${Date.now() - sub_start_draw} ms`);
         window.overviewDrawn = true;
         setupCanvasInteraction(OVERVIEW_CANVAS);
@@ -232,7 +225,7 @@ function drawOverview(resize) {
 function drawFlowControl(resize) {
     if (resize || !window.flowControlDrawn) {
         let sub_start_draw = Date.now();
-        qlog_dancer.draw_flow_control(FLOW_CONTROL_CANVAS, showFcLegend);
+        redrawByCanvasId(FLOW_CONTROL_CANVAS);
         console.log(`flow control draw duration: ${Date.now() - sub_start_draw} ms`);
         window.flowControlDrawn = true;
         setupCanvasInteraction(FLOW_CONTROL_CANVAS);
@@ -244,7 +237,7 @@ function drawFlowControl(resize) {
 function drawPacketReceived(resize) {
     if (resize || !window.packetReceivedDrawn) {
         let sub_start_draw = Date.now();
-        qlog_dancer.draw_packet_received(PKT_RX_CANVAS, showPktRxLegend);
+        redrawByCanvasId(PKT_RX_CANVAS);
         console.log(`packet received draw duration: ${Date.now() - sub_start_draw} ms`);
         window.packetReceivedDrawn = true;
         setupCanvasInteraction(PKT_RX_CANVAS);
@@ -514,6 +507,8 @@ document.getElementById("render-events-btn").addEventListener("click", render_ev
 document.getElementById("overview-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("cc-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("rtt-reset-btn").addEventListener("click", resetZoom);
+document.getElementById("flow-control-reset-btn").addEventListener("click", resetZoom);
+document.getElementById("pkt-rx-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-tx-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-tx-counts-reset-btn").addEventListener("click", resetZoom);
 document.getElementById("pkt-tx-delta-reset-btn").addEventListener("click", resetZoom);
@@ -522,6 +517,8 @@ document.getElementById("pkt-tx-pacing-reset-btn").addEventListener("click", res
 document.getElementById("overview-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("cc-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("rtt-toggle-legend-btn").addEventListener("click", toggleLegend);
+document.getElementById("flow-control-toggle-legend-btn").addEventListener("click", toggleLegend);
+document.getElementById("pkt-rx-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-tx-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-tx-counts-toggle-legend-btn").addEventListener("click", toggleLegend);
 document.getElementById("pkt-tx-delta-toggle-legend-btn").addEventListener("click", toggleLegend);
@@ -599,111 +596,82 @@ function canvasToPlotCoords(canvasX, canvasY, chartBounds, plotRanges) {
 }
 
 function setupCanvasInteraction(canvasId) {
+    const state = canvasMap.get(canvasId);
+    if (state.interactive) return;
+    state.interactive = true;
     const canvas = document.getElementById(canvasId);
-    const container = canvas.parentElement;
     const tooltip = document.getElementById('tooltip');
-    let [chartBounds, plotRanges] = qlog_dancer.get_chart_info(canvasId);
-    let isMouseOverCanvas = false;
-    let isDrawingRect = false;
-    let startX, startY, startXPlot, startYPlot;
+    let selection = null;
 
-    function tidyCurrentRectangle() {
-        isDrawingRect = false;
-        if (currentRectangle) {
-        currentRectangle.remove();
-        }
-        currentRectangle = null;
+    function position(event) {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const info = qlog_dancer.get_chart_info(canvasId);
+        if (!info || !rect.width || !rect.height) return { x, y, plot: null };
+
+        // The selection rectangle uses CSS pixels, but the plot bounds are
+        // measured in the canvas drawing buffer.
+        const [bounds, ranges] = info;
+        const plot = canvasToPlotCoords(
+            x * canvas.width / rect.width,
+            y * canvas.height / rect.height,
+            bounds, ranges
+        );
+        return { x, y, plot };
     }
 
-    canvas.addEventListener('mousedown', (e) => {
-        isDrawingRect = true;
-        const rect = canvas.getBoundingClientRect();
-        startX = e.clientX - rect.left;
-        startY = e.clientY - rect.top;
+    function cancelSelection() {
+        if (selection) selection.rectangle.remove();
+        selection = null;
+    }
 
-        let [chartBounds, plotRanges] = qlog_dancer.get_chart_info(canvasId);
-        const plotCoords = canvasToPlotCoords(startX, startY, chartBounds, plotRanges);
-        if (plotCoords) {
-        startXPlot = plotCoords.x;
-        startYPlot = plotCoords.y;
+    canvas.addEventListener('mousedown', (event) => {
+        if (event.button !== 0) return;
+        cancelSelection();
+        const start = position(event);
+        if (!start.plot) return;
 
-        // Create a new rectangle div
-        currentRectangle = document.createElement('div');
-        currentRectangle.className = 'rectangle';
-        currentRectangle.style.left = startX + 'px';
-        currentRectangle.style.top = startY + 'px';
-        currentRectangle.style.width = '0px';
-        currentRectangle.style.height = '0px';
-        container.appendChild(currentRectangle);
-        }
+        const rectangle = document.createElement('div');
+        rectangle.className = 'rectangle';
+        rectangle.style.left = start.x + 'px';
+        rectangle.style.top = start.y + 'px';
+        canvas.parentElement.appendChild(rectangle);
+        selection = { start, rectangle };
     });
 
-        // Mouse move handler for live tooltip
-        canvas.addEventListener('mousemove', function(event) {
-            const rect = canvas.getBoundingClientRect();
-            const canvasX = event.clientX - rect.left;
-            const canvasY = event.clientY - rect.top;
-
-            let [chartBounds, plotRanges] = qlog_dancer.get_chart_info(canvasId);
-            const plotCoords = canvasToPlotCoords(canvasX, canvasY, chartBounds, plotRanges);
-
-            if (plotCoords) {
-                isMouseOverCanvas = true;
-                updateTooltip(event, plotCoords, tooltip);
-            } else {
-                hideTooltip(tooltip);
-                isMouseOverCanvas = false;
-            }
-
-            if (isDrawingRect && currentRectangle) {
-                // Calculate rectangle dimensions
-                const width = Math.abs(canvasX - startX);
-                const height = Math.abs(canvasY - startY);
-
-                // Update rectangle position and size
-                currentRectangle.style.left = Math.min(startX, canvasX) + 'px';
-                currentRectangle.style.top = Math.min(startY, canvasY) + 'px';
-                currentRectangle.style.width = width + 'px';
-                currentRectangle.style.height = height + 'px';
-            }
-        });
-
-        // Hide tooltip when mouse leaves canvas
-        canvas.addEventListener('mouseleave', function() {
+    canvas.addEventListener('mousemove', (event) => {
+        const { x, y, plot } = position(event);
+        if (plot) {
+            updateTooltip(event, plot, tooltip);
+        } else {
             hideTooltip(tooltip);
-            isMouseOverCanvas = false;
-            tidyCurrentRectangle();
+        }
 
-        });
+        if (!selection) return;
+        const { start, rectangle } = selection;
+        rectangle.style.left = Math.min(start.x, x) + 'px';
+        rectangle.style.top = Math.min(start.y, y) + 'px';
+        rectangle.style.width = Math.abs(x - start.x) + 'px';
+        rectangle.style.height = Math.abs(y - start.y) + 'px';
+    });
 
-        canvas.addEventListener('mouseup', function() {
-            const rect = canvas.getBoundingClientRect();
-            const canvasX = event.clientX - rect.left;
-            const canvasY = event.clientY - rect.top;
+    canvas.addEventListener('mouseleave', () => {
+        hideTooltip(tooltip);
+        cancelSelection();
+    });
 
-            let [chartBounds, plotRanges] = qlog_dancer.get_chart_info(canvasId);
-            const plotCoords = canvasToPlotCoords(canvasX, canvasY, chartBounds, plotRanges);
+    canvas.addEventListener('mouseup', (event) => {
+        if (!selection || event.button !== 0) return;
+        const start = selection.start.plot.x;
+        cancelSelection();
+        const { plot } = position(event);
+        if (!plot || start === plot.x) return;
 
-            if (plotCoords) {
-                let canvas_data = canvasMap.get(canvas.id);
-                canvas_data.x_start = startXPlot.toFixed(1);
-                canvas_data.x_end = plotCoords.x.toFixed(1);
-
-                redrawByCanvasId(canvas.id);
-
-                console.log(`Start at: (${startXPlot.toFixed(1)}, ${startYPlot.toFixed(1)}), end at (${plotCoords.x.toFixed(1)}, ${plotCoords.y.toFixed(1)})`);
-            }
-
-            isDrawingRect = false;
-            tidyCurrentRectangle();
-
-
-        });
-
-        // Show tooltip when mouse enters canvas
-        canvas.addEventListener('mouseenter', function() {
-            isMouseOverCanvas = true;
-        });
+        state.x_start = Math.min(start, plot.x);
+        state.x_end = Math.max(start, plot.x);
+        redrawByCanvasId(canvasId);
+    });
 }
 
 function updateTooltip(event, plotCoords, tooltip) {
@@ -715,29 +683,18 @@ function updateTooltip(event, plotCoords, tooltip) {
         </div>
     `;
 
-    // Position tooltip near mouse cursor
-    const tooltipOffset = 15;
-    let tooltipX = event.pageX + tooltipOffset;
-    let tooltipY = event.pageY - tooltipOffset;
-
-    // Prevent tooltip from going off-screen
-    const tooltipRect = tooltip.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    // Adjust horizontal position if tooltip would go off right edge
-    if (tooltipX + tooltipRect.width > viewportWidth) {
-        tooltipX = event.pageX - tooltipRect.width - tooltipOffset;
-    }
-
-    // Adjust vertical position if tooltip would go off top edge
-    if (tooltipY < 0) {
-        tooltipY = event.pageY + tooltipOffset;
-    }
-
-    tooltip.style.left = tooltipX + 'px';
-    tooltip.style.top = tooltipY + 'px';
+    // Measure the visible tooltip in viewport coordinates before converting
+    // back to the document coordinates used by absolute positioning.
     tooltip.style.display = 'block';
+    const { width, height } = tooltip.getBoundingClientRect();
+    const offset = 15;
+    const right = event.clientX + offset;
+    const x = right + width <= window.innerWidth
+        ? right : event.clientX - width - offset;
+    const y = Math.min(event.clientY - offset, window.innerHeight - height);
+
+    tooltip.style.left = window.scrollX + Math.max(0, x) + 'px';
+    tooltip.style.top = window.scrollY + Math.max(0, y) + 'px';
     tooltip.style.opacity = '1';
 }
 
