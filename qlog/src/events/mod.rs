@@ -26,6 +26,7 @@
 
 use crate::Bytes;
 use crate::Token;
+use http::*;
 use http3::*;
 use quic::*;
 
@@ -36,10 +37,11 @@ use std::collections::BTreeMap;
 
 pub type ExData = BTreeMap<String, serde_json::Value>;
 
-pub const LOGLEVEL_URI: &str = "urn:ietf:params:qlog:events:loglevel-13";
+pub const LOGLEVEL_URI: &str = "urn:ietf:params:qlog:events:loglevel-16";
 
-pub const QUIC_URI: &str = "urn:ietf:params:qlog:events:quic-12";
-pub const HTTP3_URI: &str = "urn:ietf:params:qlog:events:http3-12";
+pub const QUIC_URI: &str = "urn:ietf:params:qlog:events:quic-16";
+pub const HTTP3_URI: &str = "urn:ietf:params:qlog:events:http3-16";
+pub const HTTP_URI: &str = "urn:ietf:params:qlog:events:http-16";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(untagged)]
@@ -47,6 +49,8 @@ pub enum EventType {
     QuicEventType(QuicEventType),
 
     Http3EventType(Http3EventType),
+
+    HttpEventType(HttpEventType),
 
     LogLevelEventType(LogLevelEventType),
 
@@ -83,9 +87,11 @@ pub struct Event {
     #[serde(flatten)]
     pub ex_data: Box<ExData>,
 
+    pub time_format: Option<TimeFormat>,
+
     pub group_id: Option<Box<String>>,
 
-    pub time_format: Option<TimeFormat>,
+    pub system_info: Option<SystemInformation>,
 
     #[serde(skip)]
     ty: EventType,
@@ -104,8 +110,9 @@ impl Event {
             time,
             data,
             ex_data: Box::new(ex_data),
-            group_id: Default::default(),
             time_format: Default::default(),
+            group_id: Default::default(),
+            system_info: Default::default(),
             ty,
         }
     }
@@ -127,9 +134,18 @@ impl PartialEq for Event {
         self.time == other.time &&
             self.data == other.data &&
             self.ex_data == other.ex_data &&
+            self.time_format == other.time_format &&
             self.group_id == other.group_id &&
-            self.time_format == other.time_format
+            self.system_info == other.system_info
     }
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct SystemInformation {
+    pub processor_id: Option<u32>,
+    pub process_id: Option<u32>,
+    pub thread_id: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -188,8 +204,6 @@ impl From<EventType> for EventImportance {
                 EventImportance::Base,
             EventType::QuicEventType(QuicEventType::ConnectionClosed) =>
                 EventImportance::Base,
-            EventType::QuicEventType(QuicEventType::ConnectionIdUpdated) =>
-                EventImportance::Base,
             EventType::QuicEventType(QuicEventType::SpinBitUpdated) =>
                 EventImportance::Base,
             EventType::QuicEventType(QuicEventType::ConnectionStateUpdated) =>
@@ -200,8 +214,6 @@ impl From<EventType> for EventImportance {
                 EventImportance::Extra,
 
             EventType::QuicEventType(QuicEventType::VersionInformation) =>
-                EventImportance::Core,
-            EventType::QuicEventType(QuicEventType::AlpnInformation) =>
                 EventImportance::Core,
             EventType::QuicEventType(QuicEventType::ParametersSet) =>
                 EventImportance::Core,
@@ -225,11 +237,15 @@ impl From<EventType> for EventImportance {
                 EventImportance::Extra,
             EventType::QuicEventType(QuicEventType::StreamStateUpdated) =>
                 EventImportance::Base,
-            EventType::QuicEventType(QuicEventType::FramesProcessed) =>
+            EventType::QuicEventType(QuicEventType::FramesCreated) =>
+                EventImportance::Extra,
+            EventType::QuicEventType(QuicEventType::FramesParsed) =>
                 EventImportance::Extra,
             EventType::QuicEventType(QuicEventType::StreamDataMoved) =>
                 EventImportance::Base,
             EventType::QuicEventType(QuicEventType::DatagramDataMoved) =>
+                EventImportance::Base,
+            EventType::QuicEventType(QuicEventType::DatagramDropped) =>
                 EventImportance::Base,
             EventType::QuicEventType(
                 QuicEventType::ConnectionDataBlockedUpdated,
@@ -239,8 +255,10 @@ impl From<EventType> for EventImportance {
             EventType::QuicEventType(
                 QuicEventType::DatagramDataBlockedUpdated,
             ) => EventImportance::Extra,
+            EventType::QuicEventType(QuicEventType::TupleValidationUpdated) =>
+                EventImportance::Extra,
             EventType::QuicEventType(QuicEventType::MigrationStateUpdated) =>
-                EventImportance::Base,
+                EventImportance::Extra,
 
             EventType::QuicEventType(QuicEventType::KeyUpdated) =>
                 EventImportance::Base,
@@ -279,6 +297,11 @@ impl From<EventType> for EventImportance {
             EventType::Http3EventType(Http3EventType::PushResolved) =>
                 EventImportance::Extra,
 
+            EventType::HttpEventType(HttpEventType::CapsuleCreated) =>
+                EventImportance::Core,
+            EventType::HttpEventType(HttpEventType::CapsuleParsed) =>
+                EventImportance::Core,
+
             _ => unimplemented!(),
         }
     }
@@ -299,8 +322,6 @@ impl From<&EventData> for EventType {
                 EventType::QuicEventType(QuicEventType::ConnectionStarted),
             EventData::QuicConnectionClosed { .. } =>
                 EventType::QuicEventType(QuicEventType::ConnectionClosed),
-            EventData::QuicConnectionIdUpdated { .. } =>
-                EventType::QuicEventType(QuicEventType::ConnectionIdUpdated),
             EventData::QuicSpinBitUpdated { .. } =>
                 EventType::QuicEventType(QuicEventType::SpinBitUpdated),
             EventData::QuicConnectionStateUpdated { .. } =>
@@ -312,8 +333,6 @@ impl From<&EventData> for EventType {
 
             EventData::QuicVersionInformation { .. } =>
                 EventType::QuicEventType(QuicEventType::VersionInformation),
-            EventData::QuicAlpnInformation { .. } =>
-                EventType::QuicEventType(QuicEventType::AlpnInformation),
             EventData::QuicParametersSet { .. } =>
                 EventType::QuicEventType(QuicEventType::ParametersSet),
             EventData::QuicParametersRestored { .. } =>
@@ -336,12 +355,16 @@ impl From<&EventData> for EventType {
                 EventType::QuicEventType(QuicEventType::UdpDatagramDropped),
             EventData::QuicStreamStateUpdated { .. } =>
                 EventType::QuicEventType(QuicEventType::StreamStateUpdated),
-            EventData::QuicFramesProcessed { .. } =>
-                EventType::QuicEventType(QuicEventType::FramesProcessed),
+            EventData::QuicFramesCreated { .. } =>
+                EventType::QuicEventType(QuicEventType::FramesCreated),
+            EventData::QuicFramesParsed { .. } =>
+                EventType::QuicEventType(QuicEventType::FramesParsed),
             EventData::QuicStreamDataMoved { .. } =>
                 EventType::QuicEventType(QuicEventType::StreamDataMoved),
             EventData::QuicDatagramDataMoved { .. } =>
                 EventType::QuicEventType(QuicEventType::DatagramDataMoved),
+            EventData::QuicDatagramDropped { .. } =>
+                EventType::QuicEventType(QuicEventType::DatagramDropped),
             EventData::QuicConnectionDataBlockedUpdated { .. } =>
                 EventType::QuicEventType(
                     QuicEventType::ConnectionDataBlockedUpdated,
@@ -352,6 +375,8 @@ impl From<&EventData> for EventType {
                 EventType::QuicEventType(
                     QuicEventType::DatagramDataBlockedUpdated,
                 ),
+            EventData::QuicTupleValidationUpdated { .. } =>
+                EventType::QuicEventType(QuicEventType::TupleValidationUpdated),
             EventData::QuicMigrationStateUpdated { .. } =>
                 EventType::QuicEventType(QuicEventType::MigrationStateUpdated),
 
@@ -393,6 +418,11 @@ impl From<&EventData> for EventType {
                 EventType::Http3EventType(Http3EventType::DatagramParsed),
             EventData::Http3PushResolved { .. } =>
                 EventType::Http3EventType(Http3EventType::PushResolved),
+
+            EventData::HttpCapsuleCreated { .. } =>
+                EventType::HttpEventType(HttpEventType::CapsuleCreated),
+            EventData::HttpCapsuleParsed { .. } =>
+                EventType::HttpEventType(HttpEventType::CapsuleParsed),
 
             EventData::LogLevelError { .. } =>
                 EventType::LogLevelEventType(LogLevelEventType::Error),
@@ -443,9 +473,6 @@ pub enum EventData {
     #[serde(rename = "quic:connection_closed")]
     QuicConnectionClosed(quic::ConnectionClosed),
 
-    #[serde(rename = "quic:connection_id_updated")]
-    QuicConnectionIdUpdated(quic::ConnectionIdUpdated),
-
     #[serde(rename = "quic:spin_bit_updated")]
     QuicSpinBitUpdated(quic::SpinBitUpdated),
 
@@ -460,9 +487,6 @@ pub enum EventData {
 
     #[serde(rename = "quic:version_information")]
     QuicVersionInformation(quic::QuicVersionInformation),
-
-    #[serde(rename = "quic:alpn_information")]
-    QuicAlpnInformation(quic::AlpnInformation),
 
     #[serde(rename = "quic:parameters_set")]
     QuicParametersSet(Box<quic::ParametersSet>),
@@ -485,26 +509,32 @@ pub enum EventData {
     #[serde(rename = "quic:packets_acked")]
     QuicPacketsAcked(quic::PacketsAcked),
 
-    #[serde(rename = "quic:datagrams_sent")]
+    #[serde(rename = "quic:udp_datagrams_sent")]
     QuicUdpDatagramsSent(quic::UdpDatagramsSent),
 
-    #[serde(rename = "quic:datagrams_received")]
+    #[serde(rename = "quic:udp_datagrams_received")]
     QuicUdpDatagramsReceived(quic::UdpDatagramsReceived),
 
-    #[serde(rename = "quic:datagram_dropped")]
+    #[serde(rename = "quic:udp_datagram_dropped")]
     QuicUdpDatagramDropped(quic::UdpDatagramDropped),
 
     #[serde(rename = "quic:stream_state_updated")]
     QuicStreamStateUpdated(quic::StreamStateUpdated),
 
-    #[serde(rename = "quic:frames_processed")]
-    QuicFramesProcessed(quic::FramesProcessed),
+    #[serde(rename = "quic:frames_created")]
+    QuicFramesCreated(quic::FramesCreated),
+
+    #[serde(rename = "quic:frames_parsed")]
+    QuicFramesParsed(quic::FramesParsed),
 
     #[serde(rename = "quic:stream_data_moved")]
     QuicStreamDataMoved(quic::StreamDataMoved),
 
     #[serde(rename = "quic:datagram_data_moved")]
     QuicDatagramDataMoved(quic::DatagramDataMoved),
+
+    #[serde(rename = "quic:datagram_dropped")]
+    QuicDatagramDropped(quic::DatagramDropped),
 
     #[serde(rename = "quic:connection_data_blocked_updated")]
     QuicConnectionDataBlockedUpdated(quic::ConnectionDataBlockedUpdated),
@@ -515,13 +545,16 @@ pub enum EventData {
     #[serde(rename = "quic:datagram_data_blocked_updated")]
     QuicDatagramDataBlockedUpdated(quic::DatagramDataBlockedUpdated),
 
+    #[serde(rename = "quic:tuple_validation_updated")]
+    QuicTupleValidationUpdated(quic::TupleValidationUpdated),
+
     #[serde(rename = "quic:migration_state_updated")]
     QuicMigrationStateUpdated(quic::MigrationStateUpdated),
 
     #[serde(rename = "quic:key_updated")]
     QuicKeyUpdated(quic::KeyUpdated),
 
-    #[serde(rename = "quic:key_retired")]
+    #[serde(rename = "quic:key_discarded")]
     QuicKeyDiscarded(quic::KeyDiscarded),
 
     #[serde(rename = "quic:recovery_parameters_set")]
@@ -573,6 +606,13 @@ pub enum EventData {
     #[serde(rename = "http3:push_resolved")]
     Http3PushResolved(http3::PushResolved),
 
+    // HTTP
+    #[serde(rename = "http:capsule_created")]
+    HttpCapsuleCreated(http::CapsuleCreated),
+
+    #[serde(rename = "http:capsule_parsed")]
+    HttpCapsuleParsed(http::CapsuleParsed),
+
     // LogLevel
     #[serde(rename = "loglevel:error")]
     LogLevelError {
@@ -587,22 +627,13 @@ pub enum EventData {
     },
 
     #[serde(rename = "loglevel:info")]
-    LogLevelInfo {
-        code: Option<u64>,
-        message: Option<String>,
-    },
+    LogLevelInfo { message: String },
 
     #[serde(rename = "loglevel:debug")]
-    LogLevelDebug {
-        code: Option<u64>,
-        message: Option<String>,
-    },
+    LogLevelDebug { message: String },
 
     #[serde(rename = "loglevel:verbose")]
-    LogLevelVerbose {
-        code: Option<u64>,
-        message: Option<String>,
-    },
+    LogLevelVerbose { message: String },
 }
 
 impl EventData {
@@ -621,7 +652,8 @@ impl EventData {
                 pkt.frames.as_ref().map(|f| f.len()),
 
             EventData::QuicMarkedForRetransmit(ev) => Some(ev.frames.len()),
-            EventData::QuicFramesProcessed(ev) => Some(ev.frames.len()),
+            EventData::QuicFramesCreated(ev) => Some(ev.frames.len()),
+            EventData::QuicFramesParsed(ev) => Some(ev.frames.len()),
 
             _ => None,
         }
@@ -643,6 +675,8 @@ pub enum LogLevelEventType {
 pub enum ConnectionClosedEventError {
     TransportError(TransportError),
     CryptoError(CryptoError),
+    /// A string that is neither a known transport error nor a crypto error.
+    Other(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -651,6 +685,8 @@ pub enum ConnectionClosedFrameError {
     TransportError(TransportError),
     ApplicationError(ApplicationError),
     CryptoError(CryptoError),
+    /// A string that is not a known transport, application or crypto error.
+    Other(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -659,40 +695,268 @@ pub enum ApplicationError {
     HttpNoError,
     HttpGeneralProtocolError,
     HttpInternalError,
-    HttpRequestCancelled,
-    HttpIncompleteRequest,
-    HttpConnectError,
-    HttpFrameError,
-    HttpExcessiveLoad,
-    HttpVersionFallback,
-    HttpIdError,
     HttpStreamCreationError,
     HttpClosedCriticalStream,
-    HttpEarlyResponse,
-    HttpMissingSettings,
-    HttpUnexpectedFrame,
-    HttpRequestRejection,
+    HttpFrameUnexpected,
+    HttpFrameError,
+    HttpExcessiveLoad,
+    HttpIdError,
     HttpSettingsError,
+    HttpMissingSettings,
+    HttpRequestRejected,
+    HttpRequestCancelled,
+    HttpRequestIncomplete,
+    HttpMessageError,
+    HttpConnectError,
+    HttpVersionFallback,
+    QpackDecompressionFailed,
+    QpackEncoderStreamError,
+    QpackDecoderStreamError,
+    HttpDatagramError,
     Unknown,
 }
 
-// TODO
+/// A TLS alert-derived QUIC CRYPTO_ERROR code, holding the TLS alert.
+///
+/// Per draft-ietf-quic-qlog-quic-events-16, this is serialized as a string
+/// of the form `crypto_error_0x1XX` where `XX` are the lowercase hexadecimal
+/// digits of the TLS alert. Deserialization rejects any other string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CryptoError(pub u8);
+
+impl Serialize for CryptoError {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("crypto_error_0x1{:02x}", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for CryptoError {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+
+        s.strip_prefix("crypto_error_0x1")
+            .filter(|hex| {
+                hex.len() == 2 &&
+                    hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .map(CryptoError)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid crypto error: {s}"))
+            })
+    }
+}
+
+/// An IP address and port pair, or an application-defined redacted string.
+///
+/// `ip` is either a human-readable address or a hex-encoded raw address.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum CryptoError {
-    Prefix,
+#[serde(untagged)]
+pub enum IpAddressPort {
+    Endpoint { ip: String, port: u16 },
+    Redacted(String),
+}
+
+impl std::fmt::Display for IpAddressPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IpAddressPort::Endpoint { ip, port } if ip.contains(':') =>
+                write!(f, "[{ip}]:{port}"),
+            IpAddressPort::Endpoint { ip, port } => write!(f, "{ip}:{port}"),
+            IpAddressPort::Redacted(s) => f.write_str(s),
+        }
+    }
 }
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct TupleEndpointInfo {
-    pub ip_v4: Option<String>,
-    pub port_v4: Option<u16>,
-    pub ip_v6: Option<String>,
-    pub port_v6: Option<u16>,
+    pub address_v4: Option<IpAddressPort>,
+    pub address_v6: Option<IpAddressPort>,
 
     pub connection_ids: Option<Vec<Bytes>>,
 }
 
+pub mod http;
 pub mod http3;
 pub mod quic;
+
+#[cfg(test)]
+mod draft_14_tests {
+    use super::*;
+
+    #[test]
+    fn ip_address_port_forms() {
+        let ep = IpAddressPort::Endpoint {
+            ip: "127.0.0.1".into(),
+            port: 443,
+        };
+        assert_eq!(
+            serde_json::to_string(&ep).unwrap(),
+            r#"{"ip":"127.0.0.1","port":443}"#
+        );
+        assert_eq!(ep.to_string(), "127.0.0.1:443");
+
+        let red: IpAddressPort = serde_json::from_str(r#""redacted""#).unwrap();
+        assert_eq!(red, IpAddressPort::Redacted("redacted".into()));
+    }
+
+    #[test]
+    fn reordering_threshold_forms() {
+        use quic::ReorderingThreshold;
+        use quic::ReorderingThresholdDisabled;
+
+        assert_eq!(
+            serde_json::to_string(&ReorderingThreshold::Packets(3)).unwrap(),
+            "3"
+        );
+        assert_eq!(
+            serde_json::to_string(&ReorderingThreshold::Disabled(
+                ReorderingThresholdDisabled::Disabled
+            ))
+            .unwrap(),
+            r#""disabled""#
+        );
+    }
+
+    #[test]
+    fn datagram_dropped_trigger() {
+        use quic::DatagramDroppedTrigger;
+
+        for (trigger, json) in [
+            (DatagramDroppedTrigger::BufferFull, r#""buffer_full""#),
+            (DatagramDroppedTrigger::TooLarge, r#""too_large""#),
+            (
+                DatagramDroppedTrigger::Other("no_space".to_string()),
+                r#""no_space""#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&trigger).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<DatagramDroppedTrigger>(json).unwrap(),
+                trigger
+            );
+        }
+    }
+
+    #[test]
+    fn event_names() {
+        let ev = EventData::QuicDatagramDropped(quic::DatagramDropped {
+            direction: Some(quic::DatagramDroppedDirection::Sending),
+            raw: None,
+            trigger: Some(quic::DatagramDroppedTrigger::BufferFull),
+        });
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"name":"quic:datagram_dropped","data":{"direction":"sending","trigger":"buffer_full"}}"#
+        );
+        assert!(matches!(
+            EventImportance::from(EventType::from(&ev)),
+            EventImportance::Base
+        ));
+    }
+
+    #[test]
+    fn quic_version_from_u32() {
+        use quic::QuicVersion;
+
+        for (version, json) in [
+            (0, r#"{"value":"00000000","name":"version_negotiation"}"#),
+            (1, r#"{"value":"00000001","name":"v1"}"#),
+            (0x6b3343cf, r#"{"value":"6b3343cf","name":"v2"}"#),
+            (0x1a2a3a4a, r#"{"value":"1a2a3a4a","name":"reserved"}"#),
+            (0xff00001d, r#"{"value":"ff00001d"}"#),
+        ] {
+            let v = QuicVersion::from(version);
+            assert_eq!(serde_json::to_string(&v).unwrap(), json);
+            assert_eq!(serde_json::from_str::<QuicVersion>(json).unwrap(), v);
+        }
+
+        let other: QuicVersion =
+            serde_json::from_str(r#"{"name":"draft-29"}"#).unwrap();
+        assert_eq!(
+            other.name,
+            Some(quic::QuicVersionName::Other("draft-29".to_string()))
+        );
+    }
+
+    #[test]
+    fn tuple_validation_updated() {
+        let ev =
+            EventData::QuicTupleValidationUpdated(quic::TupleValidationUpdated {
+                old: Some(quic::TupleValidationState::Started),
+                new: quic::TupleValidationState::Succeeded,
+                tuple: Some("1".to_string()),
+            });
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"name":"quic:tuple_validation_updated","data":{"old":"started","new":"succeeded","tuple":"1"}}"#
+        );
+        assert!(matches!(
+            EventImportance::from(EventType::from(&ev)),
+            EventImportance::Extra
+        ));
+    }
+
+    #[test]
+    fn crypto_error_format() {
+        let e = CryptoError(0x28);
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#""crypto_error_0x128""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CryptoError>(r#""crypto_error_0x128""#)
+                .unwrap(),
+            e
+        );
+
+        for bad in [
+            r#""bogus""#,
+            r#""crypto_error_0x12""#,
+            r#""crypto_error_0x1280""#,
+            r#""crypto_error_0x12A""#,
+            r#""crypto_error_0x2ff""#,
+        ] {
+            assert!(serde_json::from_str::<CryptoError>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_error_strings_are_not_crypto_errors() {
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(r#""bogus""#)
+                .unwrap(),
+            ConnectionClosedEventError::Other("bogus".to_string())
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedFrameError>(r#""bogus""#)
+                .unwrap(),
+            ConnectionClosedFrameError::Other("bogus".to_string())
+        );
+
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(
+                r#""crypto_error_0x128""#
+            )
+            .unwrap(),
+            ConnectionClosedEventError::CryptoError(CryptoError(0x28))
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedFrameError>(
+                r#""http_no_error""#
+            )
+            .unwrap(),
+            ConnectionClosedFrameError::ApplicationError(
+                ApplicationError::HttpNoError
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionClosedEventError>(r#""no_error""#)
+                .unwrap(),
+            ConnectionClosedEventError::TransportError(
+                quic::TransportError::NoError
+            )
+        );
+    }
+}

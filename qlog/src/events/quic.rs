@@ -40,6 +40,7 @@ use crate::events::ApplicationError;
 use crate::events::ConnectionClosedEventError;
 use crate::events::ConnectionClosedFrameError;
 use crate::events::DataRecipient;
+use crate::events::IpAddressPort;
 use crate::events::RawInfo;
 use crate::events::Token;
 use crate::events::TupleEndpointInfo;
@@ -123,11 +124,48 @@ pub enum PacketType {
     Unknown,
 }
 
+/// A QUIC version, as its 32-bit wire value and a label.
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct QuicVersion {
+    pub value: Option<Bytes>,
+    pub name: Option<QuicVersionName>,
+}
+
+impl From<u32> for QuicVersion {
+    /// Logs `version` as 8 hex digits, labelled if it is a known version.
+    fn from(version: u32) -> Self {
+        let name = match version {
+            0 => Some(QuicVersionName::VersionNegotiation),
+            0x00000001 => Some(QuicVersionName::V1),
+            0x6b3343cf => Some(QuicVersionName::V2),
+            v if v & 0x0f0f0f0f == 0x0a0a0a0a => Some(QuicVersionName::Reserved),
+            _ => None,
+        };
+
+        QuicVersion {
+            value: Some(format!("{version:08x}")),
+            name,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicVersionName {
+    VersionNegotiation,
+    V1,
+    V2,
+    Reserved,
+    #[serde(untagged)]
+    Other(String),
+}
+
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 pub struct PacketHeader {
     pub packet_type: PacketType,
-    pub packet_type_bytes: Option<u64>,
+    pub packet_type_value: Option<u64>,
     pub spin_bit: Option<bool>,
     pub key_phase: Option<u64>,
     pub key_phase_bit: Option<bool>,
@@ -136,9 +174,7 @@ pub struct PacketHeader {
 
     pub token: Option<Box<Token>>,
 
-    pub length: Option<u16>,
-
-    pub version: Option<Bytes>,
+    pub version: Option<QuicVersion>,
 
     pub scil: Option<u8>,
     pub dcil: Option<u8>,
@@ -151,8 +187,8 @@ impl PacketHeader {
     /// Creates a new PacketHeader.
     pub fn new(
         packet_type: PacketType, packet_number: Option<u64>,
-        token: Option<Box<Token>>, length: Option<u16>, version: Option<u32>,
-        scid: Option<&[u8]>, dcid: Option<&[u8]>,
+        token: Option<Box<Token>>, version: Option<u32>, scid: Option<&[u8]>,
+        dcid: Option<&[u8]>,
     ) -> Self {
         let (scil, scid) = match scid {
             Some(cid) => (
@@ -172,13 +208,12 @@ impl PacketHeader {
             None => (None, None),
         };
 
-        let version = version.map(|v| format!("{v:x?}"));
+        let version = version.map(QuicVersion::from);
 
         PacketHeader {
             packet_type,
             packet_number,
             token,
-            length,
             version,
             scil,
             dcil,
@@ -199,17 +234,9 @@ impl PacketHeader {
     ) -> Self {
         match ty {
             PacketType::OneRtt =>
-                PacketHeader::new(ty, packet_number, None, None, None, None, None),
+                PacketHeader::new(ty, packet_number, None, None, None, None),
 
-            _ => PacketHeader::new(
-                ty,
-                packet_number,
-                None,
-                None,
-                version,
-                scid,
-                dcid,
-            ),
+            _ => PacketHeader::new(ty, packet_number, None, version, scid, dcid),
         }
     }
 }
@@ -222,11 +249,18 @@ pub enum PacketNumberSpace {
     ApplicationData,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamSide {
+    Sending,
+    Receiving,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamType {
-    Bidirectional,
     Unidirectional,
+    Bidirectional,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -249,12 +283,12 @@ pub enum StreamState {
     Send,
     DataSent,
     ResetSent,
-    ResetReceived,
     Receive,
     SizeKnown,
     DataRead,
     ResetRead,
     DataReceived,
+    ResetReceived,
     Destroyed,
 }
 
@@ -285,6 +319,7 @@ pub enum TransportError {
     KeyUpdateError,
     AeadLimitReached,
     NoViablePath,
+    VersionNegotiationError,
     Unknown,
 }
 
@@ -294,14 +329,12 @@ pub enum QuicEventType {
     ServerListening,
     ConnectionStarted,
     ConnectionClosed,
-    ConnectionIdUpdated,
     SpinBitUpdated,
     ConnectionStateUpdated,
     TupleAssigned,
     MtuUpdated,
 
     VersionInformation,
-    AlpnInformation,
     ParametersSet,
     ParametersRestored,
     PacketSent,
@@ -313,13 +346,17 @@ pub enum QuicEventType {
     UdpDatagramsReceived,
     UdpDatagramDropped,
     StreamStateUpdated,
-    FramesProcessed,
+    FramesCreated,
+    FramesParsed,
     StreamDataMoved,
     DatagramDataMoved,
+    DatagramDropped,
     ConnectionDataBlockedUpdated,
     StreamDataBlockedUpdated,
     DatagramDataBlockedUpdated,
+    TupleValidationUpdated,
     MigrationStateUpdated,
+    TimerUpdated,
 
     KeyUpdated,
     KeyDiscarded,
@@ -327,7 +364,6 @@ pub enum QuicEventType {
     RecoveryParametersSet,
     RecoveryMetricsUpdated,
     CongestionStateUpdated,
-    TimerUpdated,
     PacketLost,
     MarkedForRetransmit,
     EcnStateUpdated,
@@ -347,7 +383,7 @@ pub enum ConnectionState {
     PeerValidated,
     HandshakeStarted,
     EarlyWrite,
-    HandshakeCompleted,
+    HandshakeComplete,
     HandshakeConfirmed,
     Closing,
     Draining,
@@ -357,22 +393,20 @@ pub enum ConnectionState {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionClosedTrigger {
-    Clean,
-    HandshakeTimeout,
     IdleTimeout,
-    Error,
-    StatelessReset,
-    VersionMismatch,
     Application,
+    Error,
+    VersionMismatch,
+    StatelessReset,
+    Aborted,
+    Unspecified,
 }
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ServerListening {
-    pub ip_v4: Option<String>, // human-readable or bytes
-    pub port_v4: Option<u16>,
-    pub ip_v6: Option<String>, // human-readable or bytes
-    pub port_v6: Option<u16>,
+    pub address_v4: Option<IpAddressPort>,
+    pub address_v6: Option<IpAddressPort>,
 
     pub retry_required: Option<bool>,
 }
@@ -397,15 +431,6 @@ pub struct ConnectionClosed {
     pub reason: Option<String>,
 
     pub trigger: Option<ConnectionClosedTrigger>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct ConnectionIdUpdated {
-    pub owner: Option<TransportInitiator>,
-
-    pub old: Option<Bytes>,
-    pub new: Option<Bytes>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -450,7 +475,7 @@ pub enum PacketSentTrigger {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum PacketReceivedTrigger {
-    KeysUnavailable,
+    KeysAvailable,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -460,8 +485,10 @@ pub enum PacketDroppedTrigger {
     Rejected,
     Unsupported,
     Invalid,
+    Duplicate,
     ConnectionUnknown,
     DecryptionFailure,
+    KeysUnavailable,
     General,
 }
 
@@ -496,9 +523,9 @@ pub enum QuicFrameTypeName {
     ConnectionClose,
     ApplicationClose,
     HandshakeDone,
-    Datagram,
     #[default]
     Unknown,
+    Datagram,
 }
 
 #[serde_with::skip_serializing_none]
@@ -534,6 +561,16 @@ pub enum QuicFrame {
         error: ApplicationError,
         error_code: Option<u64>,
         final_size: u64,
+
+        raw: Option<Box<RawInfo>>,
+    },
+
+    ResetStreamAt {
+        stream_id: u64,
+        error: ApplicationError,
+        error_code: Option<u64>,
+        final_size: u64,
+        reliable_size: u64,
 
         raw: Option<Box<RawInfo>>,
     },
@@ -629,30 +666,29 @@ pub enum QuicFrame {
         reason: Option<String>,
         reason_bytes: Option<Bytes>,
 
-        trigger_frame_type: Option<u64>,
+        trigger_frame_type: Option<String>,
+        trigger_frame_type_value: Option<u64>,
     },
 
     HandshakeDone {
         raw: Option<Box<RawInfo>>,
     },
 
-    Datagram {
+    Unknown {
+        frame_type_value: Option<u64>,
         raw: Option<Box<RawInfo>>,
     },
 
-    Unknown {
-        frame_type_bytes: Option<u64>,
+    Datagram {
         raw: Option<Box<RawInfo>>,
     },
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct PreferredAddress {
-    pub ip_v4: String,
-    pub ip_v6: String,
-
-    pub port_v4: u16,
-    pub port_v6: u16,
+    pub address_v4: Option<IpAddressPort>,
+    pub address_v6: Option<IpAddressPort>,
 
     pub connection_id: Bytes,
     pub stateless_reset_token: StatelessResetToken,
@@ -660,35 +696,16 @@ pub struct PreferredAddress {
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
-pub struct AlpnIdentifier {
-    pub byte_value: Option<Bytes>,
-    pub string_value: Option<String>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct QuicVersionInformation {
-    pub server_versions: Option<Vec<Bytes>>,
-    pub client_versions: Option<Vec<Bytes>>,
-    pub chosen_version: Option<Bytes>,
+    pub server_versions: Option<Vec<QuicVersion>>,
+    pub client_versions: Option<Vec<QuicVersion>>,
+    pub chosen_version: Option<QuicVersion>,
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
-pub struct AlpnInformation {
-    pub server_alpns: Option<Vec<AlpnIdentifier>>,
-    pub client_alpns: Option<Vec<AlpnIdentifier>>,
-    pub chosen_alpn: Option<AlpnIdentifier>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ParametersSet {
-    pub initiator: Option<TransportInitiator>,
-
-    pub resumption_allowed: Option<bool>,
-    pub early_data_enabled: Option<bool>,
-    pub tls_cipher: Option<String>,
+    pub initiator: TransportInitiator,
 
     pub original_destination_connection_id: Option<Bytes>,
     pub initial_source_connection_id: Option<Bytes>,
@@ -715,6 +732,15 @@ pub struct ParametersSet {
 
     pub max_datagram_frame_size: Option<u64>,
     pub grease_quic_bit: Option<bool>,
+    pub version_information: Option<VersionInformationParameter>,
+    pub reset_stream_at: Option<bool>,
+}
+
+/// The version_information transport parameter (RFC 9368).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct VersionInformationParameter {
+    pub chosen_version: QuicVersion,
+    pub available_versions: Vec<QuicVersion>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -741,6 +767,7 @@ pub struct ParametersRestored {
 
     pub max_datagram_frame_size: Option<u64>,
     pub grease_quic_bit: Option<bool>,
+    pub reset_stream_at: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -760,8 +787,8 @@ pub enum Ecn {
 pub struct UdpDatagramsReceived {
     pub count: Option<u16>,
     pub raw: Option<Vec<RawInfo>>,
-    pub ecn: Option<Ecn>,
-    pub datagram_ids: Option<Vec<u32>>,
+    pub ecn: Option<Vec<Ecn>>,
+    pub datagram_payload_checksums: Option<Vec<u32>>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -769,8 +796,8 @@ pub struct UdpDatagramsReceived {
 pub struct UdpDatagramsSent {
     pub count: Option<u16>,
     pub raw: Option<Vec<RawInfo>>,
-    pub ecn: Option<Ecn>,
-    pub datagram_ids: Option<Vec<u32>>,
+    pub ecn: Option<Vec<Ecn>>,
+    pub datagram_payload_checksums: Option<Vec<u32>>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -788,10 +815,11 @@ pub struct PacketReceived {
     // so we define it there and depend on serde's preserve_order feature.
     pub stateless_reset_token: Option<Box<StatelessResetToken>>,
 
-    pub supported_versions: Option<Vec<Bytes>>,
+    pub supported_versions: Option<Vec<QuicVersion>>,
 
     pub raw: Option<RawInfo>,
-    pub datagram_id: Option<u32>,
+    pub datagram_payload_checksum: Option<u32>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketReceivedTrigger>,
 
@@ -807,11 +835,12 @@ pub struct PacketSent {
     // so we define it there and depend on serde's preserve_order feature.
     pub stateless_reset_token: Option<Box<StatelessResetToken>>,
 
-    pub supported_versions: Option<Vec<Bytes>>,
+    pub supported_versions: Option<Vec<QuicVersion>>,
 
     pub raw: Option<RawInfo>,
-    pub datagram_id: Option<u32>,
+    pub datagram_payload_checksum: Option<u32>,
     pub is_mtu_probe_packet: Option<bool>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketSentTrigger>,
 
@@ -826,9 +855,10 @@ pub struct PacketDropped {
     pub header: Option<PacketHeader>,
 
     pub raw: Option<RawInfo>,
-    pub datagram_id: Option<u32>,
+    pub datagram_payload_checksum: Option<u32>,
 
-    pub details: Option<String>,
+    pub details: Option<ExData>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketDroppedTrigger>,
 }
@@ -839,7 +869,8 @@ pub struct PacketBuffered {
     pub header: Option<PacketHeader>,
 
     pub raw: Option<RawInfo>,
-    pub datagram_id: Option<u32>,
+    pub datagram_payload_checksum: Option<u32>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketBufferedTrigger>,
 }
@@ -859,16 +890,25 @@ pub struct StreamStateUpdated {
 
     pub old: Option<StreamState>,
     pub new: StreamState,
+    pub stream_side: StreamSide,
 
     pub trigger: Option<StreamTrigger>,
 }
 
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
-pub struct FramesProcessed {
+pub struct FramesCreated {
     pub frames: Vec<QuicFrame>,
 
-    pub packet_numbers: Option<u64>,
+    pub packet_numbers: Option<Vec<u64>>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct FramesParsed {
+    pub frames: Vec<QuicFrame>,
+
+    pub packet_numbers: Option<Vec<u64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -897,6 +937,30 @@ pub struct DatagramDataMoved {
     pub raw: Option<RawInfo>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DatagramDroppedDirection {
+    Sending,
+    Receiving,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DatagramDroppedTrigger {
+    BufferFull,
+    TooLarge,
+    #[serde(untagged)]
+    Other(String),
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct DatagramDropped {
+    pub direction: Option<DatagramDroppedDirection>,
+    pub raw: Option<RawInfo>,
+    pub trigger: Option<DatagramDroppedTrigger>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockedState {
@@ -909,7 +973,7 @@ pub enum BlockedState {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockedReason {
-    Scheduled,
+    Scheduling,
     Pacing,
     AmplificationProtection,
     CongestionControl,
@@ -944,12 +1008,27 @@ pub struct DatagramDataBlockedUpdated {
     pub reason: Option<BlockedReason>,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TupleValidationState {
+    Started,
+    Succeeded,
+    Failed,
+    Abandoned,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct TupleValidationUpdated {
+    pub old: Option<TupleValidationState>,
+    pub new: TupleValidationState,
+
+    pub tuple: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrationState {
-    ProbingStarted,
-    ProbingAbandoned,
-    ProbingSuccessful,
     MigrationStarted,
     MigrationAbandoned,
     MigrationComplete,
@@ -963,10 +1042,7 @@ pub struct MigrationStateUpdated {
     pub old: Option<MigrationState>,
     pub new: MigrationState,
 
-    pub tuple_id: Option<String>,
-
-    pub tuple_remote: Option<TupleEndpointInfo>,
-    pub tuple_local: Option<TupleEndpointInfo>,
+    pub tuple: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1011,10 +1087,23 @@ pub enum TimerEventType {
     Unknown,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(untagged)]
+pub enum ReorderingThreshold {
+    Packets(u16),
+    Disabled(ReorderingThresholdDisabled),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ReorderingThresholdDisabled {
+    Disabled,
+}
+
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct RecoveryParametersSet {
-    pub reordering_threshold: Option<u16>,
+    pub reordering_threshold: Option<ReorderingThreshold>,
     pub time_threshold: Option<f32>,
     pub timer_granularity: Option<u16>,
     pub initial_rtt: Option<f32>,
@@ -1024,6 +1113,9 @@ pub struct RecoveryParametersSet {
     pub minimum_congestion_window: Option<u32>,
     pub loss_reduction_factor: Option<f32>,
     pub persistent_congestion_threshold: Option<u16>,
+
+    pub congestion_controller: Option<String>,
+    pub congestion_controller_parameters: Option<ExData>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -1079,6 +1171,7 @@ pub struct PacketLost {
 
     pub frames: Option<Vec<QuicFrame>>,
     pub is_mtu_probe_packet: Option<bool>,
+    pub tuple: Option<String>,
 
     pub trigger: Option<PacketLostTrigger>,
 }
@@ -1104,6 +1197,7 @@ pub enum EcnState {
 pub struct EcnStateUpdated {
     pub old: Option<EcnState>,
     pub new: EcnState,
+    pub trigger: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]

@@ -839,8 +839,8 @@ impl Frame {
         match self {
             Frame::Padding { len } => QuicFrame::Padding {
                 raw: Some(Box::new(RawInfo {
-                    length: None,
-                    payload_length: Some(*len as u64),
+                    length: Some(*len as u64),
+                    payload_length: None,
                     data: None,
                 })),
             },
@@ -919,8 +919,7 @@ impl Frame {
 
             Frame::NewToken { token } => QuicFrame::NewToken {
                 token: qlog::Token {
-                    // TODO: pick the token type some how
-                    ty: Some(qlog::TokenType::Retry),
+                    ty: Some(qlog::TokenType::NewToken),
                     raw: Some(RawInfo {
                         data: qlog::HexSlice::maybe_string(Some(token))
                             .map(Box::new),
@@ -1050,6 +1049,7 @@ impl Frame {
                 reason: Some(String::from_utf8_lossy(reason).into_owned()),
                 reason_bytes: None,
                 trigger_frame_type: None, // don't know trigger type
+                trigger_frame_type_value: None,
             },
 
             Frame::ApplicationClose { error_code, reason } => {
@@ -1062,6 +1062,7 @@ impl Frame {
                     reason: Some(String::from_utf8_lossy(reason).into_owned()),
                     reason_bytes: None,
                     trigger_frame_type: None, // don't know trigger type
+                    trigger_frame_type_value: None,
                 }
             },
 
@@ -1438,6 +1439,20 @@ mod tests {
 
         let mut b = octets::Octets::with_slice(&d);
         assert!(Frame::from_bytes(&mut b, packet::Type::Handshake).is_ok());
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn padding_qlog() {
+        let frame = Frame::Padding { len: 128 };
+
+        let QuicFrame::Padding { raw: Some(raw) } = frame.to_qlog() else {
+            panic!("expected PADDING with raw info");
+        };
+
+        // The PADDING frame count goes in raw.length.
+        assert_eq!(raw.length, Some(128));
+        assert_eq!(raw.payload_length, None);
     }
 
     #[test]

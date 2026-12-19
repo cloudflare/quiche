@@ -368,24 +368,26 @@ impl Frame {
 
                 if let Some(v) = max_field_section_size {
                     settings.push(qlog::events::http3::Setting {
-                        name: Some("MAX_FIELD_SECTION_SIZE".to_string()),
-                        name_bytes: None,
+                        name: Some("settings_max_field_section_size".to_string()),
+                        identifier: None,
                         value: *v,
                     });
                 }
 
                 if let Some(v) = qpack_max_table_capacity {
                     settings.push(qlog::events::http3::Setting {
-                        name: Some("QPACK_MAX_TABLE_CAPACITY".to_string()),
-                        name_bytes: None,
+                        name: Some(
+                            "settings_qpack_max_table_capacity".to_string(),
+                        ),
+                        identifier: None,
                         value: *v,
                     });
                 }
 
                 if let Some(v) = qpack_blocked_streams {
                     settings.push(qlog::events::http3::Setting {
-                        name: Some("QPACK_BLOCKED_STREAMS".to_string()),
-                        name_bytes: None,
+                        name: Some("settings_qpack_blocked_streams".to_string()),
+                        identifier: None,
                         value: *v,
                     });
                 }
@@ -393,34 +395,41 @@ impl Frame {
                 if let Some(v) = connect_protocol_enabled {
                     settings.push(qlog::events::http3::Setting {
                         name: Some(
-                            "SETTINGS_ENABLE_CONNECT_PROTOCOL".to_string(),
+                            "settings_enable_connect_protocol".to_string(),
                         ),
-                        name_bytes: None,
+                        identifier: None,
                         value: *v,
                     });
                 }
 
                 if let Some(v) = h3_datagram {
                     settings.push(qlog::events::http3::Setting {
-                        name: Some("H3_DATAGRAM".to_string()),
-                        name_bytes: None,
+                        name: Some("settings_h3_datagram".to_string()),
+                        identifier: None,
                         value: *v,
                     });
                 }
 
                 if let Some((k, v)) = grease {
                     settings.push(qlog::events::http3::Setting {
-                        name: Some(k.to_string()),
-                        name_bytes: None,
+                        name: Some("reserved".to_string()),
+                        identifier: Some(*k),
                         value: *v,
                     });
                 }
 
                 if let Some(additional_settings) = additional_settings {
                     for (k, v) in additional_settings {
+                        // Reserved identifiers have the form 31 * N + 33.
+                        let name = if *k >= 33 && (*k - 33) % 31 == 0 {
+                            "reserved"
+                        } else {
+                            "unknown"
+                        };
+
                         settings.push(qlog::events::http3::Setting {
-                            name: Some(k.to_string()),
-                            name_bytes: None,
+                            name: Some(name.to_string()),
+                            identifier: Some(*k),
                             value: *v,
                         });
                     }
@@ -475,7 +484,7 @@ impl Frame {
             },
 
             Frame::Unknown { raw_type, payload } => Http3Frame::Unknown {
-                frame_type_bytes: *raw_type,
+                frame_type_value: *raw_type,
                 raw: Some(RawInfo {
                     data: None,
                     payload_length: Some(payload.len() as u64),
@@ -563,6 +572,31 @@ impl std::fmt::Debug for Frame {
 
         Ok(())
     }
+}
+
+/// Returns the qlog `RawInfo` for a frame with the given encoded header
+/// length and payload length.
+#[cfg(feature = "qlog")]
+pub(crate) fn qlog_raw_info(
+    header_len: u64, payload_len: u64,
+) -> qlog::events::RawInfo {
+    qlog::events::RawInfo {
+        length: Some(header_len + payload_len),
+        payload_length: Some(payload_len),
+        data: None,
+    }
+}
+
+/// Returns the qlog `RawInfo` for a frame that quiche creates, whose type and
+/// length fields use the minimal varint encoding.
+#[cfg(feature = "qlog")]
+pub(crate) fn qlog_raw_info_created(
+    frame_type: u64, payload_len: u64,
+) -> qlog::events::RawInfo {
+    let header_len = octets::varint_len(frame_type) as u64 +
+        octets::varint_len(payload_len) as u64;
+
+    qlog_raw_info(header_len, payload_len)
 }
 
 fn parse_settings_frame(
@@ -1399,5 +1433,34 @@ mod tests {
                 payload: vec![42; 12]
             })
         );
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn settings_qlog_additional_names() {
+        let frame = Frame::Settings {
+            max_field_section_size: None,
+            qpack_max_table_capacity: None,
+            qpack_blocked_streams: None,
+            connect_protocol_enabled: None,
+            h3_datagram: None,
+            grease: None,
+            raw: None,
+            additional_settings: Some(vec![(31 * 5 + 33, 1), (0x50, 2)]),
+        };
+
+        let Http3Frame::Settings { settings, .. } = frame.to_qlog() else {
+            panic!("expected SETTINGS");
+        };
+
+        let names: Vec<_> = settings
+            .iter()
+            .map(|s| (s.name.as_deref(), s.identifier))
+            .collect();
+
+        assert_eq!(names, [
+            (Some("reserved"), Some(31 * 5 + 33)),
+            (Some("unknown"), Some(0x50)),
+        ]);
     }
 }

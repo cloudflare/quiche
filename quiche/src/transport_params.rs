@@ -36,8 +36,6 @@ use crate::Result;
 use crate::MAX_STREAM_ID;
 
 #[cfg(feature = "qlog")]
-use crate::crypto;
-#[cfg(feature = "qlog")]
 use qlog::events::quic::TransportInitiator;
 #[cfg(feature = "qlog")]
 use qlog::events::EventData;
@@ -563,11 +561,9 @@ impl TransportParams {
         Ok(&mut out[..out_len])
     }
 
-    /// Creates a qlog event for connection transport parameters and TLS fields
+    /// Creates a qlog event for connection transport parameters
     #[cfg(feature = "qlog")]
-    pub fn to_qlog(
-        &self, initiator: TransportInitiator, cipher: Option<crypto::Algorithm>,
-    ) -> EventData {
+    pub fn to_qlog(&self, initiator: TransportInitiator) -> EventData {
         let original_destination_connection_id = qlog::HexSlice::maybe_string(
             self.original_destination_connection_id.as_ref(),
         );
@@ -576,13 +572,12 @@ impl TransportParams {
             self.stateless_reset_token.map(|s| s.to_be_bytes()).as_ref(),
         );
 
-        let tls_cipher: Option<String> = cipher.map(|f| format!("{f:?}"));
-
         EventData::QuicParametersSet(Box::new(
             qlog::events::quic::ParametersSet {
-                initiator: Some(initiator),
-                tls_cipher,
+                initiator,
                 original_destination_connection_id,
+                initial_source_connection_id: None,
+                retry_source_connection_id: None,
                 stateless_reset_token,
                 disable_active_migration: Some(self.disable_active_migration),
                 max_idle_timeout: Some(self.max_idle_timeout),
@@ -604,6 +599,8 @@ impl TransportParams {
                 initial_max_streams_bidi: Some(self.initial_max_streams_bidi),
                 initial_max_streams_uni: Some(self.initial_max_streams_uni),
 
+                preferred_address: None,
+
                 unknown_parameters: self
                     .unknown_params
                     .as_ref()
@@ -620,7 +617,10 @@ impl TransportParams {
                     })
                     .unwrap_or_default(),
 
-                ..Default::default()
+                max_datagram_frame_size: None,
+                grease_quic_bit: None,
+                version_information: None,
+                reset_stream_at: None,
             },
         ))
     }
