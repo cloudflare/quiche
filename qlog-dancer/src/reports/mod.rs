@@ -45,7 +45,11 @@ pub fn report(log_file: &LogFileParseResult, config: &AppConfig) {
                         .clone()
                         .unwrap_or("ERROR UNKNOWN".to_string())
                 );
-                println!("{}", table);
+                if config.report_text_csv {
+                    println!("{}", text::Csv(&table));
+                } else {
+                    println!("{}", table);
+                }
                 println!();
             }
 

@@ -32,7 +32,6 @@ use tabled::settings::object::Segment;
 use tabled::settings::Alignment;
 use tabled::settings::Disable;
 use tabled::settings::Modify;
-use tabled::settings::Style;
 use tabled::Table;
 
 use crate::config::AppConfig;
@@ -82,13 +81,47 @@ pub fn request_timing_table(
             .with(Disable::column(ByColumnName::new(SERVER_PRI)));
     }
 
-    if config.report_text_csv {
-        let style = Style::empty().vertical(',');
-
-        table.with(style);
-    }
-
     Some(table)
+}
+
+// Read filtered cells before table alignment and padding change their text.
+pub(super) struct Csv<'a>(pub &'a Table);
+
+impl std::fmt::Display for Csv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, row) in self.0.get_records().iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            for (j, cell) in row.iter().enumerate() {
+                if j > 0 {
+                    f.write_str(",")?;
+                }
+                let value = cell.as_ref();
+                if value.contains([',', '"', '\r', '\n']) {
+                    write!(f, "\"{}\"", value.replace('"', "\"\""))?;
+                } else {
+                    f.write_str(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn csv_preserves_fields_without_table_padding() {
+    let mut builder = tabled::builder::Builder::default();
+    builder.push_record(["Path", "Client Tx Hdr, Rx Hdr", "Priority"]);
+    builder.push_record(["/a,\"b\"", "12", "u=1, i"]);
+    builder.push_record(["/longer", "", "a\r\nb"]);
+    let table = builder.build();
+    assert_eq!(
+        Csv(&table).to_string(),
+        "Path,\"Client Tx Hdr, Rx Hdr\",Priority\n\
+         \"/a,\"\"b\"\"\",12,\"u=1, i\"\n\
+         /longer,,\"a\r\nb\""
+    );
 }
 
 pub fn print_stats(data_store: &Datastore, config: &PrintStatsConfig) {
