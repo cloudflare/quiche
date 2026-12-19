@@ -1391,6 +1391,7 @@ pub struct Stats {
     tx_buffered_inconsistent: bool,
 }
 
+#[repr(C)]
 pub struct TransportParams {
     max_idle_timeout: u64,
     max_udp_payload_size: u64,
@@ -2239,6 +2240,40 @@ mod tests {
     use libc::c_void;
     #[cfg(windows)]
     use windows_sys::Win32::Networking::WinSock::inet_ntop;
+
+    #[test]
+    fn transport_params_c_layout() {
+        use std::alloc::Layout;
+        use std::mem::offset_of;
+
+        // Match quiche_transport_params in include/quiche.h.
+        let (layout, migration) = Layout::new::<[u64; 10]>()
+            .extend(Layout::new::<bool>())
+            .unwrap();
+        let (layout, cid_limit) = layout.extend(Layout::new::<u64>()).unwrap();
+        let (layout, dgram) = layout.extend(Layout::new::<ssize_t>()).unwrap();
+
+        let offsets = [
+            offset_of!(TransportParams, max_idle_timeout),
+            offset_of!(TransportParams, max_udp_payload_size),
+            offset_of!(TransportParams, initial_max_data),
+            offset_of!(TransportParams, initial_max_stream_data_bidi_local),
+            offset_of!(TransportParams, initial_max_stream_data_bidi_remote),
+            offset_of!(TransportParams, initial_max_stream_data_uni),
+            offset_of!(TransportParams, initial_max_streams_bidi),
+            offset_of!(TransportParams, initial_max_streams_uni),
+            offset_of!(TransportParams, ack_delay_exponent),
+            offset_of!(TransportParams, max_ack_delay),
+            offset_of!(TransportParams, disable_active_migration),
+            offset_of!(TransportParams, active_conn_id_limit),
+            offset_of!(TransportParams, max_datagram_frame_size),
+        ];
+        assert_eq!(
+            offsets,
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, migration, cid_limit, dgram]
+        );
+        assert_eq!(Layout::new::<TransportParams>(), layout.pad_to_align());
+    }
 
     #[test]
     fn pmtu_updated_path_event() {
