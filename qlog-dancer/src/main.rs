@@ -109,6 +109,7 @@ fn run() -> i32 {
     println!();
 
     if config.plot_conn_overview ||
+        config.plot_conn_flow_control ||
         config.plot_pkt_sent ||
         config.plot_pkt_received ||
         config.plot_sparks ||
