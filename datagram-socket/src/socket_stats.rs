@@ -109,6 +109,9 @@ pub struct QuicAuditStats {
     transport_handshake_duration_us: AtomicI64,
     /// The start time of the handshake.
     transport_handshake_start: Arc<RwLock<Option<SystemTime>>>,
+    /// The number of QUIC handshake flights sent in response to received
+    /// packets.
+    handshake_flights: AtomicU64,
     /// The reason the QUIC connection was closed
     connection_close_reason: RwLock<Option<BoxError>>,
     /// Max recorded bandwidth.
@@ -137,6 +140,7 @@ impl QuicAuditStats {
             sent_conn_close_application_error_code: AtomicI64::new(-1),
             transport_handshake_duration_us: AtomicI64::new(-1),
             transport_handshake_start: Arc::new(RwLock::new(None)),
+            handshake_flights: AtomicU64::new(0),
             connection_close_reason: RwLock::new(None),
             max_bandwidth: AtomicU64::new(0),
             max_loss_pct: AtomicU8::new(0),
@@ -222,6 +226,22 @@ impl QuicAuditStats {
     #[inline]
     pub fn transport_handshake_start(&self) -> Arc<RwLock<Option<SystemTime>>> {
         Arc::clone(&self.transport_handshake_start)
+    }
+
+    /// Returns the number of QUIC handshake flights sent in response to
+    /// received packets before the handshake completed.
+    ///
+    /// Only the first send with new handshake data after receiving packets
+    /// counts, even if an asynchronous TLS callback delays that send.
+    #[inline]
+    pub fn handshake_flights(&self) -> u64 {
+        self.handshake_flights.load(Ordering::Relaxed)
+    }
+
+    /// Records one QUIC handshake flight.
+    #[inline]
+    pub fn increment_handshake_flights(&self) {
+        self.handshake_flights.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]

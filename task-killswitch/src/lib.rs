@@ -63,9 +63,9 @@ struct TaskKillswitch {
     /// their next yield, which may be after this triggers.
     all_killed: watch::Receiver<()>,
     // NOTE: All we want here is to take ownership of `signal_killed` when
-    // activating the killswitch. That code path only runs once per instance, but
-    // requires interior mutability. Using `Mutex` is easier than bothering with
-    // an `UnsafeCell`. The mutex is guaranteed to be unlocked.
+    // activating the killswitch. That code path only runs once per instance,
+    // but requires interior mutability. Using `Mutex` is easier than bothering
+    // with an `UnsafeCell`. The mutex is guaranteed to be unlocked.
     signal_killed: Mutex<Option<watch::Sender<()>>>,
 }
 
@@ -117,7 +117,7 @@ impl TaskKillswitch {
 
         let res = self.storage.add_task_if(handle, || !self.was_activated());
         if let Err(handle) = res {
-            // Killswitch was activated by the time we got a lock on the map shard
+            // The killswitch was activated before the map shard was locked.
             handle.abort();
             return None;
         }

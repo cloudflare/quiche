@@ -45,8 +45,14 @@ use h3i::quiche::{
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use tokio_quiche::http3::driver::H3ConnectionError;
+use tokio_quiche::quic::connect_with_config;
 use tokio_quiche::quic::ConnectionHook;
+use tokio_quiche::settings::Hooks;
 use tokio_quiche::settings::TlsCertificatePaths;
+use tokio_quiche::socket::Socket;
+use tokio_quiche::socket::SocketCapabilities;
+use tokio_quiche::ClientH3Driver;
+use tokio_quiche::ConnectionParams;
 use url::Url;
 
 use crate::fixtures::h3i_fixtures::*;
@@ -102,26 +108,24 @@ async fn test_handshake_duration_ioworker() {
     quic_settings.max_idle_timeout = Some(Duration::from_secs(5));
     quic_settings.handshake_timeout = Some(HANDSHAKE_TIMEOUT);
 
+    let mut http3_settings = Http3Settings::default();
+    http3_settings.post_accept_timeout = Some(HANDSHAKE_TIMEOUT);
+
     let (url, _) = start_server_with_settings(
         quic_settings,
-        Http3Settings {
-            post_accept_timeout: Some(HANDSHAKE_TIMEOUT),
-            ..Default::default()
-        },
+        http3_settings,
         hook.clone(),
         handle_connection,
     );
 
-    // TODO: migrate to h3i client to assert a CONNECTION_CLOSE was received. This
-    // will have to be the sync version so as to isolate the tokio-quiche IO
-    // loop.
+    // TODO: Use the synchronous h3i client to assert that CONNECTION_CLOSE was
+    // received while isolating the tokio-quiche IO loop.
     //
-    // Unfortunately we can't PCAP this test since encryption keys don't seem to
-    // get dumped.
+    // This test cannot use PCAP because its encryption keys are not dumped.
     //
-    // build() spawns the InboundPacketRouter and sends the Initial, which will
-    // kick the handshake off on the server-side. If all goes well, the server
-    // will close the connection and the router will time the connection out.
+    // `build()` spawns `InboundPacketRouter` and sends the Initial, starting
+    // the server handshake. The server then closes the connection, and the
+    // router times it out.
     let url = format!("{url}/1");
     let client_res = h3i_fixtures::request(&url, 1).await;
 
@@ -235,12 +239,12 @@ async fn test_post_accept_timeout() {
     // post-accept timeout rather than Quiche's idle timeout.
     quic_settings.max_idle_timeout = Some(Duration::from_secs(5));
 
+    let mut http3_settings = Http3Settings::default();
+    http3_settings.post_accept_timeout = Some(POST_ACCEPT_TIMEOUT);
+
     let (url, _) = start_server_with_settings(
         quic_settings,
-        Http3Settings {
-            post_accept_timeout: Some(POST_ACCEPT_TIMEOUT),
-            ..Default::default()
-        },
+        http3_settings,
         hook,
         move |mut h3_conn| {
             let counter = Arc::clone(&clone);
@@ -295,12 +299,12 @@ async fn test_post_accept_timeout_is_reset() {
     // post-accept timeout rather than Quiche's idle timeout.
     quic_settings.max_idle_timeout = Some(Duration::from_secs(5));
 
+    let mut http3_settings = Http3Settings::default();
+    http3_settings.post_accept_timeout = Some(POST_ACCEPT_TIMEOUT);
+
     let (url, _) = start_server_with_settings(
         quic_settings,
-        Http3Settings {
-            post_accept_timeout: Some(POST_ACCEPT_TIMEOUT),
-            ..Default::default()
-        },
+        http3_settings,
         hook,
         move |mut h3_conn| {
             let counter = Arc::clone(&clone);
@@ -339,4 +343,41 @@ async fn test_post_accept_timeout_is_reset() {
     }
 
     assert_eq!(request_counter.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_client_socket_released_when_peer_never_answers() {
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+
+    // A peer that never answers, so the client receives no packets at all.
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    client.connect(peer.local_addr().unwrap()).await.unwrap();
+
+    let socket = Socket {
+        send: Arc::clone(&client),
+        recv: Arc::clone(&client),
+        local_addr: client.local_addr().unwrap(),
+        peer_addr: peer.local_addr().unwrap(),
+        capabilities: SocketCapabilities::default(),
+    };
+
+    let mut settings = QuicSettings::default();
+    settings.max_idle_timeout = Some(IDLE_TIMEOUT);
+    let params = ConnectionParams::new_client(settings, None, Hooks::default());
+    let (h3_driver, _h3_controller) =
+        ClientH3Driver::new(Http3Settings::default());
+    let res =
+        connect_with_config(socket, Some("test.com"), &params, h3_driver).await;
+    assert!(res.is_err(), "handshake with a silent peer should time out");
+
+    // Safety net: the connection already closed, so 5s only elapses if the
+    // packet router outlives it.
+    timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&client) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("client socket should be released once the connection closed");
 }

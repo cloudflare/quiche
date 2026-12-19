@@ -35,15 +35,24 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tokio_quiche::listen;
 use tokio_quiche::metrics::DefaultMetrics;
+use tokio_quiche::quic::connect_with_config;
+use tokio_quiche::quic::HandshakeClosed;
+#[cfg(feature = "custom-client-dcid")]
+use tokio_quiche::quiche::ConnectionId;
 use tokio_quiche::settings::Hooks;
 use tokio_quiche::settings::TlsCertificatePaths;
+use tokio_quiche::socket::Socket;
+use tokio_quiche::ClientH3Driver;
 use tokio_quiche::ConnectionParams;
 use tokio_quiche::InitialQuicConnection;
+use tokio_quiche::QuicConnection;
+use tokio_quiche::QuicResult;
 
 pub mod async_callbacks;
 pub mod connection_close;
 pub mod headers;
 pub mod migration;
+pub mod path_events;
 pub mod qlog_compression;
 pub mod stream_limit;
 pub mod timeouts;
@@ -79,7 +88,7 @@ async fn echo() {
 
 #[tokio::test]
 async fn e2e() {
-    let (url, hook, _) = start_server();
+    let (url, hook, mut audit_stats_rx) = start_server();
     let url = format!("{url}/1");
 
     let res = request(url, 1).await.unwrap();
@@ -90,6 +99,12 @@ async fn e2e() {
     let resps = res_map.get(&1).unwrap();
     assert_eq!(resps.len(), 1);
     assert!(hook.was_called());
+
+    let audit_stats = timeout(Duration::from_secs(5), audit_stats_rx.recv())
+        .await
+        .expect("waiting for audit stats timed out")
+        .expect("audit stats not received");
+    assert_eq!(audit_stats.handshake_flights(), 1);
 }
 
 #[tokio::test]
@@ -235,15 +250,11 @@ async fn test_ioworker_state_machine_pause() {
     assert!(received_status_code_on_stream(&summary, 0, 200));
 }
 
-#[tokio::test]
-#[cfg(feature = "custom-client-dcid")]
-async fn test_connect_with_custom_dcid() {
-    use tokio_quiche::http3::settings::Http3Settings;
-    use tokio_quiche::quic::connect_with_config;
-    use tokio_quiche::socket::Socket;
-    use tokio_quiche::ClientH3Driver;
-    use tokio_quiche::ConnectionIdGenerator;
-
+/// Connects a client with `params` to a fresh test server and returns the
+/// result of its handshake.
+async fn connect_to_test_server(
+    params: &ConnectionParams<'_>,
+) -> QuicResult<QuicConnection> {
     let (url, _hook, _audit_stats_rx) = start_server();
     let addr = extract_host_ipv4(&url);
 
@@ -252,18 +263,113 @@ async fn test_connect_with_custom_dcid() {
     let socket = Socket::try_from(tokio_socket).unwrap();
     let (h3_driver, _h3_controller) =
         ClientH3Driver::new(Http3Settings::default());
+
+    timeout(
+        Duration::from_secs(5),
+        connect_with_config(socket, Some("127.0.0.1"), params, h3_driver),
+    )
+    .await
+    .expect("connection timed out")
+}
+
+#[tokio::test]
+#[cfg(feature = "custom-client-dcid")]
+async fn test_connect_with_custom_dcid() {
+    use tokio_quiche::ConnectionIdGenerator;
+
     let dcid =
         tokio_quiche::quic::SimpleConnectionIdGenerator.new_connection_id();
     let mut params = ConnectionParams::default();
     params.dcid = Some(dcid);
 
-    assert!(timeout(
-        Duration::from_secs(5),
-        connect_with_config(socket, Some("127.0.0.1"), &params, h3_driver,),
-    )
-    .await
-    .expect("connection timed out")
-    .is_ok());
+    assert!(connect_to_test_server(&params).await.is_ok());
+}
+
+/// Connects a client that picks `dcid` for its first Initial and returns the
+/// `original_dcid` the server's `InitialQuicConnection` reports.
+#[cfg(feature = "custom-client-dcid")]
+async fn server_original_dcid(
+    disable_client_ip_validation: bool, dcid: ConnectionId<'static>,
+) -> Option<ConnectionId<'static>> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+
+    let mut quic_settings = QuicSettings::default();
+    quic_settings.disable_client_ip_validation = disable_client_ip_validation;
+    let params = ConnectionParams::new_server(
+        quic_settings,
+        TlsCertificatePaths {
+            cert: TEST_CERT_FILE,
+            private_key: TEST_KEY_FILE,
+            kind: tokio_quiche::settings::CertificateKind::X509,
+        },
+        Hooks::default(),
+    );
+    let mut stream = listen(vec![socket], params, DefaultMetrics)
+        .unwrap()
+        .remove(0);
+
+    let client_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_socket.connect(addr).await.unwrap();
+    let client_socket = Socket::try_from(client_socket).unwrap();
+    let mut client_params = ConnectionParams::default();
+    client_params.dcid = Some(dcid);
+    let (h3_driver, _h3_controller) =
+        ClientH3Driver::new(Http3Settings::default());
+    tokio::spawn(async move {
+        let _ = connect_with_config(
+            client_socket,
+            Some("127.0.0.1"),
+            &client_params,
+            h3_driver,
+        )
+        .await;
+    });
+
+    let conn = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("no connection accepted")
+        .unwrap()
+        .unwrap();
+    conn.original_dcid().cloned()
+}
+
+#[tokio::test]
+#[cfg(feature = "custom-client-dcid")]
+async fn test_original_dcid_without_retry() {
+    let dcid = ConnectionId::from_vec(vec![0x02; 20]);
+    assert_eq!(server_original_dcid(true, dcid.clone()).await, Some(dcid));
+}
+
+#[tokio::test]
+#[cfg(feature = "custom-client-dcid")]
+async fn test_original_dcid_after_retry() {
+    // The client's retried Initial carries the server's Retry SCID; the
+    // original DCID must still be the one the client picked first.
+    let dcid = ConnectionId::from_vec(vec![0x02; 20]);
+    assert_eq!(server_original_dcid(false, dcid.clone()).await, Some(dcid));
+}
+
+#[tokio::test]
+async fn test_connect_reports_rejected_server_certificate() {
+    // The client has no CA for the test server's certificate.
+    let mut params = ConnectionParams::default();
+    params.settings.verify_peer = true;
+
+    let Err(err) = connect_to_test_server(&params).await else {
+        panic!("connected without verifying the server");
+    };
+
+    let closed = err
+        .downcast_ref::<std::io::Error>()
+        .and_then(|err| err.get_ref())
+        .and_then(|err| err.downcast_ref::<HandshakeClosed>())
+        .expect("error carries the handshake close");
+
+    // The client sent an `unknown_ca` alert.
+    assert_eq!(closed.local_tls_alert(), Some(48));
+    assert_eq!(closed.peer_error, None);
+    assert!(!closed.timed_out);
 }
 
 #[tokio::test]
@@ -281,8 +387,7 @@ async fn test_so_mark_receive_data() {
 
     let audit_stats = audit_stats_rx.recv().await.expect("should receive stats");
     let so_mark_data = audit_stats.initial_so_mark_data();
-    // We don't actually set SO_MARK anywhere, so we just want to ensure that the
-    // data is `Some`, indicating that we at least received the cmsg from the
-    // socket.
+    // SO_MARK is not set. Only verify that `Some` indicates receipt of the
+    // socket control message.
     assert_eq!(so_mark_data.unwrap(), &[0, 0, 0, 0]);
 }

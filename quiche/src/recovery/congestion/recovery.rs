@@ -239,12 +239,13 @@ impl RecoveryEpoch {
 
         let mut largest_lost_pkt = None;
 
-        let unacked_iter = self.sent_packets
-        .iter_mut()
-        // Skip packets that follow the largest acked packet.
-        .take_while(|p| p.pkt_num <= largest_acked)
-        // Skip packets that have already been acked or lost.
-        .filter(|p| p.time_acked.is_none() && p.time_lost.is_none());
+        let unacked_iter = self
+            .sent_packets
+            .iter_mut()
+            // Skip packets that follow the largest acked packet.
+            .take_while(|p| p.pkt_num <= largest_acked)
+            // Skip packets that have already been acked or lost.
+            .filter(|p| p.time_acked.is_none() && p.time_lost.is_none());
 
         for unacked in unacked_iter {
             // Mark packet as lost, or set time when it should be marked.
@@ -350,6 +351,39 @@ impl RecoveryEpoch {
         self.lost_frames_ack.clear();
         self.lost_frames_pto.clear();
     }
+
+    /// Stops tracking sent packets, schedules the frames of unacknowledged
+    /// ones for retransmission and returns the number of bytes they had in
+    /// flight.
+    fn abandon(&mut self) -> usize {
+        let mut unacked_bytes = 0;
+
+        for p in self.sent_packets.drain(..) {
+            if p.time_acked.is_some() || p.time_lost.is_some() {
+                continue;
+            }
+
+            if p.in_flight {
+                unacked_bytes += p.size;
+            }
+
+            // Datagrams are never retransmitted, so requeueing them would only
+            // count them as lost. MTU probes are still requeued, as PMTUD does
+            // not probe again until the previous probe is acked or lost.
+            self.lost_frames_ack.extend(
+                p.frames.into_iter().filter(|f| {
+                    !matches!(f, frame::Frame::DatagramHeader { .. })
+                }),
+            );
+        }
+
+        self.time_of_last_ack_eliciting_packet = None;
+        self.loss_time = None;
+        self.loss_probes = 0;
+        self.in_flight_count = 0;
+
+        unacked_bytes
+    }
 }
 
 pub struct LegacyRecovery {
@@ -368,8 +402,6 @@ pub struct LegacyRecovery {
     time_thresh: f64,
 
     bytes_in_flight: BytesInFlight,
-
-    bytes_sent: usize,
 
     bytes_lost: u64,
 
@@ -411,8 +443,6 @@ impl LegacyRecovery {
             time_thresh: INITIAL_TIME_THRESHOLD,
 
             bytes_in_flight: Default::default(),
-
-            bytes_sent: 0,
 
             bytes_lost: 0,
 
@@ -649,8 +679,6 @@ impl RecoveryOps for LegacyRecovery {
             self.set_loss_detection_timer(handshake_status, now);
         }
 
-        self.bytes_sent += sent_bytes;
-
         #[cfg(test)]
         {
             self.epochs[epoch].test_largest_sent_pkt_num_on_path = self.epochs
@@ -809,12 +837,15 @@ impl RecoveryOps for LegacyRecovery {
             usize::MAX
         };
 
-        let unacked_iter = epoch.sent_packets
+        let unacked_iter = epoch
+            .sent_packets
             .iter()
             .take(sent_packets_iter_limit)
             // Skip packets that have already been acked or lost, and packets
             // that don't contain either CRYPTO or STREAM frames.
-            .filter(|p| p.has_data && p.time_acked.is_none() && p.time_lost.is_none())
+            .filter(|p| {
+                p.has_data && p.time_acked.is_none() && p.time_lost.is_none()
+            })
             // Only return as many packets as the number of probe packets that
             // will be sent.
             .take(epoch.loss_probes);
@@ -845,24 +876,16 @@ impl RecoveryOps for LegacyRecovery {
     ) {
         let epoch = &mut self.epochs[epoch];
 
-        let unacked_bytes = epoch
-            .sent_packets
-            .iter()
-            .filter(|p| {
-                p.in_flight && p.time_acked.is_none() && p.time_lost.is_none()
-            })
-            .fold(0, |acc, p| acc + p.size);
+        let unacked_bytes = epoch.abandon();
 
         self.bytes_in_flight.saturating_subtract(unacked_bytes, now);
 
-        epoch.sent_packets.clear();
         epoch.clear_lost_frames();
         epoch.acked_frames.clear();
 
-        epoch.time_of_last_ack_eliciting_packet = None;
-        epoch.loss_time = None;
-        epoch.loss_probes = 0;
-        epoch.in_flight_count = 0;
+        // Discarding a packet number space is forward progress, so the PTO
+        // backoff starts over (RFC 9002, Appendix A.11).
+        self.pto_count = 0;
 
         self.set_loss_detection_timer(handshake_status, now);
     }
@@ -874,6 +897,16 @@ impl RecoveryOps for LegacyRecovery {
         self.detect_lost_packets(epoch, now, trace_id)
     }
 
+    fn on_path_abandoned(
+        &mut self, epoch: Epoch, handshake_status: HandshakeStatus, now: Instant,
+    ) {
+        let unacked_bytes = self.epochs[epoch].abandon();
+
+        self.bytes_in_flight.saturating_subtract(unacked_bytes, now);
+
+        self.set_loss_detection_timer(handshake_status, now);
+    }
+
     fn loss_detection_timer(&self) -> Option<Instant> {
         self.loss_timer.time
     }
@@ -883,11 +916,6 @@ impl RecoveryOps for LegacyRecovery {
     }
 
     fn cwnd_available(&self) -> usize {
-        // Ignore cwnd when sending probe packets.
-        if self.epochs.iter().any(|e| e.loss_probes > 0) {
-            return usize::MAX;
-        }
-
         // Open more space (snd_cnt) for PRR when allowed.
         self.cwnd().saturating_sub(self.bytes_in_flight.get()) +
             self.congestion.prr.snd_cnt
@@ -954,6 +982,7 @@ impl RecoveryOps for LegacyRecovery {
         }
 
         self.max_datagram_size = new_max_datagram_size;
+        (self.congestion.cc_ops.on_mtu_update)(&mut self.congestion);
     }
 
     fn update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
@@ -962,7 +991,6 @@ impl RecoveryOps for LegacyRecovery {
         )
     }
 
-    #[cfg(test)]
     fn sent_packets_len(&self, epoch: Epoch) -> usize {
         self.epochs[epoch].sent_packets.len()
     }
@@ -1023,7 +1051,7 @@ impl RecoveryOps for LegacyRecovery {
         self.epochs[epoch].test_largest_sent_pkt_num_on_path
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qlog"))]
     fn app_limited(&self) -> bool {
         self.congestion.app_limited
     }
@@ -1060,6 +1088,7 @@ impl RecoveryOps for LegacyRecovery {
             lost_packets: Some(self.congestion.lost_count as u64),
             lost_bytes: Some(self.bytes_lost),
             pto_count: Some(self.pto_count),
+            app_limited: Some(self.app_limited()),
             ..Default::default()
         };
 
@@ -1142,7 +1171,7 @@ pub struct Acked {
 
     pub rtt: Duration,
 
-    pub delivered: usize,
+    pub delivered: u64,
 
     pub delivered_time: Instant,
 

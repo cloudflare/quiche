@@ -104,6 +104,7 @@ use crate::QuicResultExt;
 
 mod addr_validation_token;
 pub(crate) mod connection;
+mod dscp;
 mod hooks;
 mod io;
 pub mod raw;
@@ -118,12 +119,15 @@ use self::router::connector::ClientConnector;
 use self::router::InboundPacketRouter;
 
 pub use self::connection::ConnectionShutdownBehaviour;
+pub use self::connection::HandshakeClosed;
 pub use self::connection::HandshakeError;
 pub use self::connection::HandshakeInfo;
 pub use self::connection::Incoming;
 pub use self::connection::QuicCommand;
 pub use self::connection::QuicConnectionStats;
 pub use self::connection::SimpleConnectionIdGenerator;
+pub use self::dscp::Dscp;
+pub use self::dscp::DscpHandle;
 pub use self::hooks::ConnectionHook;
 
 /// Alias of [quiche::Connection] used internally by the crate.
@@ -169,7 +173,9 @@ where
 ///
 /// When the future resolves, the connection has completed its handshake and
 /// `app` is running in the worker task. In case the handshake failed, we close
-/// the connection automatically and the future will resolve with an error.
+/// the connection automatically and the future will resolve with an error. If
+/// the connection closed before its handshake completed, that error carries a
+/// [`HandshakeClosed`] with the close details.
 ///
 /// # Note
 /// tokio-quiche currently only supports one client connection per socket.
@@ -306,6 +312,7 @@ where
     let acceptor = ConnectionAcceptor::new(
         ConnectionAcceptorConfig {
             disable_client_ip_validation: config.disable_client_ip_validation,
+            enable_per_connection_dscp: params.enable_per_connection_dscp,
             qlog_dir: config.qlog_dir.clone(),
             qlog_compression: config.qlog_compression,
             keylog_file: config

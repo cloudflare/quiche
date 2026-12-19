@@ -93,6 +93,8 @@
 //!
 //! Off by default:
 //!
+//! - `congestion_window_unchecked_available`: Expose quiche's congestion
+//!   control algorithm that provides no congestion-window protection.
 //! - `rpk`: Support for raw public keys (RPK) in QUIC handshakes (via
 //!   [boring]).
 //! - `gcongestion`: Replace quiche's original congestion control implementation
@@ -104,6 +106,11 @@
 //!   durations, including protocol overhead and network delays.
 //! - `tokio-task-metrics`: Scheduling & poll duration histograms for tokio
 //!   tasks.
+//! - `fast-apple-datapath`: Batch UDP sends and receives on macOS with
+//!   `sendmsg_x` and `recvmsg_x` once a socket opts in through
+//!   `Socket::apply_max_capabilities()`. Both are private Apple system calls
+//!   whose interface may change between macOS releases, and the App Store only
+//!   allows public APIs.
 //!
 //! Other parts of the crate are enabled by separate build flags instead, to be
 //! controlled by the final binary:
@@ -198,9 +205,12 @@ where
     let quic_sockets: Vec<QuicListener> = sockets
         .into_iter()
         .map(|s| {
-            #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+            #[cfg_attr(
+                not(any(target_os = "linux", windows)),
+                expect(unused_mut)
+            )]
             let mut socket = s.try_into()?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             socket.apply_max_capabilities();
             Ok(socket)
         })
@@ -246,10 +256,9 @@ pub(crate) fn capture_quiche_logs() {
 
         slog_stdlog::init_with_level(normalized_level).unwrap();
 
-        // The slog Drain becomes `slog::Discard` when the scope_guard is dropped,
-        // and you can't set the global logger again because of a mandate
-        // in the `log` crate. We have to retain the scope guard so that the
-        // logger remains registered for the duration of the process.
+        // Dropping the scope guard replaces the slog Drain with
+        // `slog::Discard`. The `log` crate cannot reset the global
+        // logger, so retain the guard for the process lifetime.
         let _scope_guard = std::mem::ManuallyDrop::new(scope_guard);
     });
 }

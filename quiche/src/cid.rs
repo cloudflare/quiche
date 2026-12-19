@@ -179,23 +179,24 @@ impl BoundedNonEmptyConnectionIdVecDeque {
 
     /// Removes the element in the collection having the provided `seq`.
     ///
-    /// If this method is called when there remains a single element in the
-    /// collection, this method raises an [`OutOfIdentifiers`].
+    /// If the element is the last one remaining in the collection, this method
+    /// raises an [`OutOfIdentifiers`].
     ///
     /// Returns `Some` if the element was in the collection and removed, or
     /// `None` if it was not and nothing was modified.
     ///
     /// [`OutOfIdentifiers`]: enum.Error.html#OutOfIdentifiers
     fn remove(&mut self, seq: u64) -> Result<Option<ConnectionIdEntry>> {
+        let index = match self.inner.iter().position(|e| e.seq == seq) {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+
         if self.inner.len() <= 1 {
             return Err(Error::OutOfIdentifiers);
         }
 
-        Ok(self
-            .inner
-            .iter()
-            .position(|e| e.seq == seq)
-            .and_then(|index| self.inner.remove(index)))
+        Ok(self.inner.remove(index))
     }
 
     /// Removes all elements in the collection with sequence numbers less than
@@ -241,6 +242,9 @@ pub struct ConnectionIdentifiers {
 
     /// Largest sequence number we received from the peer.
     largest_destination_seq: u64,
+
+    /// Largest sequence number of a Destination Connection ID we retired.
+    largest_retired_dcid_seq: Option<u64>,
 
     /// Next sequence number to use.
     next_scid_seq: u64,
@@ -484,8 +488,12 @@ impl ConnectionIdentifiers {
         // number smaller than the Retire Prior To field of a previously
         // received NEW_CONNECTION_ID frame MUST send a corresponding
         // RETIRE_CONNECTION_ID frame that retires the newly received connection
-        // ID, unless it has already done so for that sequence number.
-        if seq < self.largest_peer_retire_prior_to {
+        // ID, unless it has already done so for that sequence number. Do the
+        // same up to the largest sequence number we retired, as the frame
+        // might repeat a connection ID that is no longer tracked.
+        if seq < self.largest_peer_retire_prior_to ||
+            Some(seq) <= self.largest_retired_dcid_seq
+        {
             self.mark_retire_dcid_seq(seq, true)?;
             return Ok(());
         }
@@ -509,8 +517,8 @@ impl ConnectionIdentifiers {
         // After processing a NEW_CONNECTION_ID frame and adding and retiring
         // active connection IDs, if the number of active connection IDs exceeds
         // the value advertised in its active_connection_id_limit transport
-        // parameter, an endpoint MUST close the connection with an error of type
-        // CONNECTION_ID_LIMIT_ERROR.
+        // parameter, an endpoint MUST close the connection with an error of
+        // type CONNECTION_ID_LIMIT_ERROR.
         if retire_prior_to > self.largest_peer_retire_prior_to {
             let retired = &mut self.retire_dcid_seqs;
 
@@ -609,6 +617,8 @@ impl ConnectionIdentifiers {
         let e = self.dcids.remove(seq)?.ok_or(Error::InvalidState)?;
 
         self.mark_retire_dcid_seq(seq, true)?;
+        self.largest_retired_dcid_seq =
+            self.largest_retired_dcid_seq.max(Some(seq));
 
         Ok(e.path_id)
     }
@@ -971,6 +981,8 @@ mod tests {
 
         // Trying to remove the last DCID triggers an error.
         assert_eq!(ids.retire_dcid(2), Err(Error::OutOfIdentifiers));
+        assert_eq!(ids.retire_dcid(0), Err(Error::InvalidState));
+        assert_eq!(ids.retire_dcid(1), Err(Error::InvalidState));
         assert_eq!(ids.available_dcids(), 0);
         assert!(!ids.has_retire_dcids());
         assert_eq!(ids.dcids.len(), 1);
@@ -1045,8 +1057,13 @@ mod tests {
         assert!(ids.new_dcid(dcid, 4, rt, 0, &mut retired_path_ids).is_ok());
         assert_eq!(ids.dcids.len(), 5);
 
-        // Retire a DCID from the middle of the list
+        // Retire a DCID from the middle of the list, which a retransmission of
+        // its NEW_CONNECTION_ID frame must not add back.
         assert!(ids.retire_dcid(3).is_ok());
+
+        let (dcid, rt) = create_cid_and_reset_token(16);
+        assert!(ids.new_dcid(dcid, 3, rt, 0, &mut retired_path_ids).is_ok());
+        assert!(ids.get_dcid(3).is_err());
 
         // Retire prior to DCID that was just retired.
         //
@@ -1134,8 +1151,17 @@ mod tests {
         assert_eq!(ids.pop_retired_scid(), None);
 
         assert_eq!(ids.retire_scid(1, &scid3), Ok(None));
+        assert_eq!(ids.scids.len(), 1);
+
+        // The peer may retransmit RETIRE_CONNECTION_ID.
+        assert_eq!(ids.retire_scid(1, &scid3), Ok(None));
+        assert_eq!(ids.scids.len(), 1);
 
         assert_eq!(ids.pop_retired_scid(), Some(scid2));
         assert_eq!(ids.pop_retired_scid(), None);
+
+        // The last SCID cannot be retired.
+        assert_eq!(ids.retire_scid(2, &scid3), Err(Error::OutOfIdentifiers));
+        assert_eq!(ids.scids.len(), 1);
     }
 }

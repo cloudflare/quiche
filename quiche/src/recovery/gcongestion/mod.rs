@@ -108,8 +108,6 @@ pub(super) trait CongestionControl: Debug {
     /// Adjust the current cwnd to a new maximal size
     fn limit_cwnd(&mut self, _max_cwnd: usize) {}
 
-    fn is_in_recovery(&self) -> bool;
-
     #[allow(dead_code)]
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool;
 
@@ -220,6 +218,10 @@ pub struct BbrParams {
     /// the initial pacing rate, which is calculated by dividing the
     /// initial cwnd by the first RTT estimate.
     pub initial_pacing_rate_bytes_per_second: Option<u64>,
+
+    /// Lower bound on the congestion window in packets.  If not set,
+    /// the initial congestion window is used as the lower bound.
+    pub min_cwnd_packets: Option<usize>,
 
     /// If true, scale the pacing rate when updating mss when doing pmtud.
     pub scale_pacing_rate_by_mss: Option<bool>,
