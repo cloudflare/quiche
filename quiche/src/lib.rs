@@ -494,8 +494,10 @@ const MAX_CONNECTION_WINDOW: u64 = 24 * 1024 * 1024;
 const CONNECTION_WINDOW_FACTOR: f64 = 1.5;
 
 // How many probing packet timeouts do we tolerate before considering the path
-// validation as failed.
-const MAX_PROBING_TIMEOUTS: usize = 3;
+// validation as failed. As the timeout doubles with every lost probe, the
+// validation is abandoned after 3 PTOs, as recommended by RFC 9000 Section
+// 8.2.4.
+const MAX_PROBING_TIMEOUTS: usize = 2;
 
 // The default initial congestion window size in terms of packet count.
 const DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 10;
@@ -7232,10 +7234,17 @@ impl<F: BufFactory> Connection<F> {
             // detection timers. If they are both unset (i.e. `None`) then the
             // result is `None`, but if at least one of them is set then a
             // `Some(...)` value is returned.
+            let current_pto = self.paths.active_pto();
             let path_timer = self
                 .paths
                 .iter()
-                .filter_map(|(_, p)| p.recovery.loss_detection_timer())
+                .flat_map(|(_, p)| {
+                    [
+                        p.recovery.loss_detection_timer(),
+                        p.challenge_timer(current_pto),
+                    ]
+                })
+                .flatten()
                 .min();
 
             let key_update_timer = self.crypto_ctx[packet::Epoch::Application]
@@ -7310,6 +7319,7 @@ impl<F: BufFactory> Connection<F> {
         }
 
         let handshake_status = self.handshake_status();
+        let current_pto = self.paths.active_pto();
 
         for (_, p) in self.paths.iter_mut() {
             if let Some(timer) = p.recovery.loss_detection_timer() {
@@ -7322,7 +7332,6 @@ impl<F: BufFactory> Connection<F> {
                     } = p.on_loss_detection_timeout(
                         handshake_status,
                         now,
-                        self.is_server,
                         &self.trace_id,
                     );
 
@@ -7333,6 +7342,14 @@ impl<F: BufFactory> Connection<F> {
                         p.recovery.maybe_qlog(q, now);
                     });
                 }
+            }
+
+            if p.challenge_timer(current_pto)
+                .is_some_and(|timer| timer <= now)
+            {
+                trace!("{} path challenge timeout expired", self.trace_id);
+
+                p.on_challenge_timeout(current_pto, now, self.is_server);
             }
         }
 

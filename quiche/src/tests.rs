@@ -27,6 +27,7 @@
 use super::*;
 
 use crate::range_buf::RangeBuf;
+use crate::recovery::INITIAL_PACKET_THRESHOLD;
 use crate::test_utils::stream_recv_discard;
 use crate::Header;
 
@@ -7737,7 +7738,7 @@ fn validate_peer_sent_ack_range_for_multi_path(
     );
     assert_eq!(
         p2_recovery.get_largest_acked_on_epoch(epoch).unwrap(),
-        by_boring!(b4: 5, b5: 6)
+        by_boring!(b4: 6, b5: 7)
     );
     assert_eq!(p2_recovery.sent_packets_len(epoch), 0);
 
@@ -7785,7 +7786,7 @@ fn validate_peer_sent_ack_range_for_multi_path(
     );
     assert_eq!(
         p2_recovery.get_largest_acked_on_epoch(epoch).unwrap(),
-        by_boring!(b4: 5, b5: 6)
+        by_boring!(b4: 7, b5: 8)
     );
     assert_eq!(p2_recovery.sent_packets_len(epoch), 0);
 
@@ -11839,25 +11840,7 @@ fn losing_probing_packets(
     // The client creates the PATH CHALLENGE, but it is lost.
     test_utils::emit_flight(&mut pipe.client).unwrap();
 
-    // Wait until probing timer expires. Since the RTT is very low,
-    // wait a bit more.
-    let probed_pid = pipe
-        .client
-        .paths
-        .path_id_from_addrs(&(client_addr_2, server_addr))
-        .unwrap();
-    let probe_instant = pipe
-        .client
-        .paths
-        .get(probed_pid)
-        .unwrap()
-        .recovery
-        .loss_detection_timer()
-        .unwrap();
-    let timer = probe_instant.duration_since(Instant::now());
-    std::thread::sleep(timer + Duration::from_millis(1));
-
-    pipe.client.on_timeout();
+    expire_path_challenge(&mut pipe.client);
 
     assert_eq!(pipe.advance(), Ok(()));
 
@@ -11878,6 +11861,95 @@ fn losing_probing_packets(
         Some(PathEvent::Validated(server_addr, client_addr_2))
     );
     assert_eq!(pipe.server.path_event_next(), None);
+}
+
+/// Returns a pipe whose client is about to probe a new path.
+fn pipe_probing_path(cc_algorithm_name: &str) -> test_utils::Pipe {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+    let server_addr = test_utils::Pipe::server_addr();
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+
+    pipe
+}
+
+/// Acks packets on the active path in both directions. Loss detection then
+/// declares older packets sent on other paths lost by packet threshold.
+fn exceed_packet_threshold_on_active_path(pipe: &mut test_utils::Pipe) {
+    for _ in 0..INITIAL_PACKET_THRESHOLD {
+        assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+        assert_eq!(pipe.advance(), Ok(()));
+        assert_eq!(pipe.server.stream_send(0, b"a", false), Ok(1));
+        assert_eq!(pipe.advance(), Ok(()));
+    }
+}
+
+/// Waits for the path challenge sent on path 1 to time out.
+fn expire_path_challenge(conn: &mut Connection) {
+    let current_pto = conn.paths.active_pto();
+    let probed_path = conn.paths.get(1).unwrap();
+    let challenge_timer = probed_path.challenge_timer(current_pto).unwrap();
+    assert!(conn.timeout_instant().unwrap() <= challenge_timer);
+
+    let timeout = challenge_timer.duration_since(Instant::now());
+    std::thread::sleep(timeout + Duration::from_millis(1));
+
+    conn.on_timeout();
+}
+
+fn assert_probed_path_validated(pipe: &mut test_utils::Pipe) {
+    assert!(matches!(
+        pipe.client.path_event_next(),
+        Some(PathEvent::Validated(..))
+    ));
+    assert!(pipe.server.paths.get(1).unwrap().validated());
+}
+
+/// A lost PATH_CHALLENGE is retried, although packets acked on the active path
+/// leave no loss detection timer on the probed path.
+#[rstest]
+fn lost_path_challenge_with_active_path_acks(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = pipe_probing_path(cc_algorithm_name);
+
+    // The client's PATH_CHALLENGE is lost.
+    test_utils::emit_flight(&mut pipe.client).unwrap();
+
+    exceed_packet_threshold_on_active_path(&mut pipe);
+
+    expire_path_challenge(&mut pipe.client);
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_probed_path_validated(&mut pipe);
+}
+
+/// Both PATH_CHALLENGEs are retried when the server's PATH_RESPONSE and its
+/// own PATH_CHALLENGE are lost, although the client's PATH_CHALLENGE is acked
+/// on the active path.
+#[rstest]
+fn lost_path_response_with_active_path_acks(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = pipe_probing_path(cc_algorithm_name);
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // The server's PATH_RESPONSE and PATH_CHALLENGE are lost.
+    test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    exceed_packet_threshold_on_active_path(&mut pipe);
+
+    expire_path_challenge(&mut pipe.client);
+    expire_path_challenge(&mut pipe.server);
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_probed_path_validated(&mut pipe);
 }
 
 #[rstest]
@@ -11908,25 +11980,7 @@ fn failed_path_validation(
         // The client creates the PATH CHALLENGE, but it is always lost.
         test_utils::emit_flight(&mut pipe.client).unwrap();
 
-        // Wait until probing timer expires. Since the RTT is very low,
-        // wait a bit more.
-        let probed_pid = pipe
-            .client
-            .paths
-            .path_id_from_addrs(&(client_addr_2, server_addr))
-            .unwrap();
-        let probe_instant = pipe
-            .client
-            .paths
-            .get(probed_pid)
-            .unwrap()
-            .recovery
-            .loss_detection_timer()
-            .unwrap();
-        let timer = probe_instant.duration_since(Instant::now());
-        std::thread::sleep(timer + Duration::from_millis(1));
-
-        pipe.client.on_timeout();
+        expire_path_challenge(&mut pipe.client);
     }
 
     assert_eq!(
@@ -14972,4 +15026,43 @@ fn server_qlog() {
     } else {
         panic!("expected Qlog event");
     }
+}
+
+/// Frames and stream data lost on the old path are retransmitted after a
+/// migration, although ACKs then only cover packets sent on the new path.
+#[rstest]
+fn retransmit_after_migration(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    // Declared lost by packet threshold once packets sent on the new path are
+    // acked.
+    const LOST_DATA_PACKETS: usize = 2;
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(4);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
+
+    assert_eq!(pipe.server.stream_send(5, b"a", false), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Stream data and a RESET_STREAM are lost.
+    for _ in 0..LOST_DATA_PACKETS {
+        assert_eq!(pipe.server.stream_send(1, b"a", false), Ok(1));
+        let _ = test_utils::emit_flight(&mut pipe.server);
+    }
+    pipe.server.stream_shutdown(5, Shutdown::Write, 42).unwrap();
+    let _ = test_utils::emit_flight(&mut pipe.server);
+
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+    pipe.client.migrate_source(client_addr_2).unwrap();
+    pipe.client.send_ack_eliciting().unwrap();
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut buf = [0; LOST_DATA_PACKETS + 1];
+    assert_eq!(
+        pipe.client.stream_recv(1, &mut buf),
+        Ok((LOST_DATA_PACKETS, false))
+    );
+    assert_eq!(pipe.client.stats().reset_stream_count_remote, 1);
 }
