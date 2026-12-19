@@ -303,9 +303,7 @@ fn decode_int(b: &mut octets::Octets, prefix: usize) -> Result<u64> {
     while b.cap() > 0 {
         let byte = b.get_u8()?;
 
-        let inc = u64::from(byte & 0x7f)
-            .checked_shl(shift)
-            .ok_or(Error::BufferTooShort)?;
+        let inc = decode_int_increment(byte, shift)?;
 
         val = val.checked_add(inc).ok_or(Error::BufferTooShort)?;
 
@@ -317,6 +315,18 @@ fn decode_int(b: &mut octets::Octets, prefix: usize) -> Result<u64> {
     }
 
     Err(Error::BufferTooShort)
+}
+
+fn decode_int_increment(byte: u8, shift: u32) -> Result<u64> {
+    let payload = u64::from(byte & 0x7f);
+    let inc = payload.checked_shl(shift).ok_or(Error::BufferTooShort)?;
+
+    // The final group must fit in the remaining bits and end the integer.
+    if shift + 7 >= u64::BITS && (inc >> shift != payload || byte & 0x80 != 0) {
+        return Err(Error::BufferTooShort);
+    }
+
+    Ok(inc)
 }
 
 fn decode_str(b: &mut octets::Octets, max_len: usize) -> Result<Vec<u8>> {
@@ -367,6 +377,20 @@ mod tests {
         let mut b = octets::Octets::with_slice(&encoded);
 
         assert_eq!(decode_int(&mut b, 8), Ok(42));
+    }
+
+    #[test]
+    fn decode_int_increment_at_limit() {
+        let shift = u64::BITS - 1;
+        assert_eq!(decode_int_increment(0x00, shift), Ok(0));
+        assert_eq!(decode_int_increment(0x01, shift), Ok(1u64 << shift));
+
+        for byte in [0x02, 0x03, 0x80, 0x81] {
+            assert_eq!(
+                decode_int_increment(byte, shift),
+                Err(Error::BufferTooShort),
+            );
+        }
     }
 
     /// LiteralWithNameRef with the dynamic table flag (S=0) must be
