@@ -14921,6 +14921,114 @@ fn connect_custom_client_dcid_too_short() {
     assert_eq!(client.err().unwrap(), Error::InvalidDcidInitialization);
 }
 
+#[cfg(feature = "custom-client-dcid")]
+#[rstest]
+fn connect_custom_client_dcid_too_long() {
+    let mut client_scid = [0; 16];
+    rand::rand_bytes(&mut client_scid[..]);
+    let client_scid = ConnectionId::from_ref(&client_scid);
+    let client_addr = "127.0.0.1:1234".parse().unwrap();
+
+    let server_addr = "127.0.0.1:4321".parse().unwrap();
+
+    let mut client_config = Config::new(PROTOCOL_VERSION).unwrap();
+    client_config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+
+    // 20 bytes is the maximum and is accepted.
+    let mut client_dcid = [0; 20];
+    rand::rand_bytes(&mut client_dcid[..]);
+    let client_dcid = ConnectionId::from_ref(&client_dcid);
+
+    let client = connect_with_dcid(
+        Some("quic.tech"),
+        &client_scid,
+        &client_dcid,
+        client_addr,
+        server_addr,
+        &mut client_config,
+    );
+    assert!(client.is_ok());
+
+    // 21 bytes is one over the maximum.
+    let mut client_dcid = [0; 21];
+    rand::rand_bytes(&mut client_dcid[..]);
+    let client_dcid = ConnectionId::from_ref(&client_dcid);
+
+    let client = connect_with_dcid(
+        Some("quic.tech"),
+        &client_scid,
+        &client_dcid,
+        client_addr,
+        server_addr,
+        &mut client_config,
+    );
+    assert_eq!(client.err().unwrap(), Error::InvalidDcidInitialization);
+}
+
+#[rstest]
+fn connect_and_accept_reject_scid_over_max_conn_id_len() {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    let local = "127.0.0.1:1234".parse().unwrap();
+    let peer = "127.0.0.1:4321".parse().unwrap();
+
+    let ok = [0xaa; MAX_CONN_ID_LEN];
+    let long = [0xbb; MAX_CONN_ID_LEN + 1];
+
+    assert!(connect(
+        None,
+        &ConnectionId::from_ref(&ok),
+        local,
+        peer,
+        &mut config
+    )
+    .is_ok());
+    assert!(
+        accept(&ConnectionId::from_ref(&ok), None, local, peer, &mut config)
+            .is_ok()
+    );
+
+    assert_eq!(
+        connect(
+            None,
+            &ConnectionId::from_ref(&long),
+            local,
+            peer,
+            &mut config
+        )
+        .err(),
+        Some(Error::InvalidPacket)
+    );
+    assert_eq!(
+        accept(
+            &ConnectionId::from_ref(&long),
+            None,
+            local,
+            peer,
+            &mut config
+        )
+        .err(),
+        Some(Error::InvalidPacket)
+    );
+
+    // The check does not depend on the version. A reserved version forces
+    // Version Negotiation, after which the client goes on in QUIC v1.
+    let mut reserved = Config::new(0xbabababa).unwrap();
+
+    assert_eq!(
+        connect(
+            None,
+            &ConnectionId::from_ref(&long),
+            local,
+            peer,
+            &mut reserved
+        )
+        .err(),
+        Some(Error::InvalidPacket)
+    );
+}
+
 #[cfg(feature = "qlog")]
 #[test]
 fn server_qlog() {

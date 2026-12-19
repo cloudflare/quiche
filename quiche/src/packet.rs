@@ -486,6 +486,14 @@ impl<'a> Header<'a> {
             _ => return Err(Error::InvalidPacket),
         };
 
+        // Mirror the receive side check in `from_bytes()`.
+        if crate::version_is_supported(self.version) &&
+            (self.dcid.len() > MAX_CID_LEN as usize ||
+                self.scid.len() > MAX_CID_LEN as usize)
+        {
+            return Err(Error::InvalidPacket);
+        }
+
         first |= FORM_BIT | FIXED_BIT | (ty << 4);
 
         out.put_u8(first)?;
@@ -1171,6 +1179,7 @@ mod tests {
     use super::*;
     use crate::test_utils;
     use crate::MAX_SEND_UDP_PAYLOAD_SIZE;
+    use rstest::rstest;
 
     #[test]
     fn retry() {
@@ -1244,9 +1253,16 @@ mod tests {
         let mut d = [0; 50];
 
         let mut b = octets::OctetsMut::with_slice(&mut d);
-        assert!(hdr.to_bytes(&mut b).is_ok());
+        assert_eq!(hdr.to_bytes(&mut b), Err(Error::InvalidPacket));
 
-        let mut b = octets::OctetsMut::with_slice(&mut d);
+        // The receive side refuses the same header written by hand.
+        let mut wire = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 21];
+        wire.extend_from_slice(&[0xba; 21]);
+        wire.push(7);
+        wire.extend_from_slice(&[0xbb; 7]);
+        wire.push(0);
+
+        let mut b = octets::OctetsMut::with_slice(&mut wire);
         assert_eq!(Header::from_bytes(&mut b, 21), Err(Error::InvalidPacket));
     }
 
@@ -1272,10 +1288,89 @@ mod tests {
         let mut d = [0; 50];
 
         let mut b = octets::OctetsMut::with_slice(&mut d);
-        assert!(hdr.to_bytes(&mut b).is_ok());
+        assert_eq!(hdr.to_bytes(&mut b), Err(Error::InvalidPacket));
 
-        let mut b = octets::OctetsMut::with_slice(&mut d);
+        // The receive side refuses the same header written by hand.
+        let mut wire = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 9];
+        wire.extend_from_slice(&[0xba; 9]);
+        wire.push(21);
+        wire.extend_from_slice(&[0xbb; 21]);
+        wire.push(0);
+
+        let mut b = octets::OctetsMut::with_slice(&mut wire);
         assert_eq!(Header::from_bytes(&mut b, 9), Err(Error::InvalidPacket));
+    }
+
+    #[rstest]
+    fn long_header_v1_cid_length_bound(
+        #[values(Type::Initial, Type::ZeroRTT, Type::Handshake, Type::Retry)]
+        ty: Type,
+        #[values(20, 21)] dcid_len: usize, #[values(20, 21)] scid_len: usize,
+    ) {
+        let hdr = Header {
+            ty,
+            version: crate::PROTOCOL_VERSION,
+            dcid: vec![0xba; dcid_len].into(),
+            scid: vec![0xbb; scid_len].into(),
+            pkt_num: 0,
+            pkt_num_len: 0,
+            token: Some(vec![0x05, 0x06, 0x07, 0x08]),
+            versions: None,
+            key_phase: false,
+        };
+
+        let mut d = [0; 128];
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+
+        if dcid_len > 20 || scid_len > 20 {
+            assert_eq!(hdr.to_bytes(&mut b), Err(Error::InvalidPacket));
+        } else {
+            assert_eq!(hdr.to_bytes(&mut b), Ok(()));
+        }
+    }
+
+    #[test]
+    fn retry_v1_cid_too_long() {
+        let ok = [0xaa; 20];
+        let long = [0xbb; 21];
+        let mut out = [0; 128];
+
+        assert!(crate::retry(
+            &ConnectionId::from_ref(&ok),
+            &ConnectionId::from_ref(&ok),
+            &ConnectionId::from_ref(&ok),
+            b"token",
+            crate::PROTOCOL_VERSION,
+            &mut out
+        )
+        .is_ok());
+
+        // Overlong new server SCID, the `new_scid` argument.
+        assert_eq!(
+            crate::retry(
+                &ConnectionId::from_ref(&ok),
+                &ConnectionId::from_ref(&ok),
+                &ConnectionId::from_ref(&long),
+                b"token",
+                crate::PROTOCOL_VERSION,
+                &mut out
+            ),
+            Err(Error::InvalidPacket)
+        );
+
+        // Overlong client SCID, the `scid` argument, which the Retry packet
+        // carries as its DCID.
+        assert_eq!(
+            crate::retry(
+                &ConnectionId::from_ref(&long),
+                &ConnectionId::from_ref(&ok),
+                &ConnectionId::from_ref(&ok),
+                b"token",
+                crate::PROTOCOL_VERSION,
+                &mut out
+            ),
+            Err(Error::InvalidPacket)
+        );
     }
 
     #[test]
