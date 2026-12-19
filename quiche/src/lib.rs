@@ -4143,6 +4143,22 @@ impl<F: BufFactory> Connection<F> {
             out[done..done + pad_len].fill(0);
 
             done += pad_len;
+
+            let send_path = self.paths.get_mut(send_pid)?;
+            self.sent_bytes += pad_len as u64;
+            send_path.sent_bytes += pad_len as u64;
+
+            let had_send_budget = send_path.max_send_bytes > 0;
+            send_path.max_send_bytes =
+                send_path.max_send_bytes.saturating_sub(pad_len);
+            if self.is_server &&
+                !send_path.verified_peer_address &&
+                had_send_budget &&
+                send_path.max_send_bytes == 0
+            {
+                self.amplification_limited_count =
+                    self.amplification_limited_count.saturating_add(1);
+            }
         }
 
         let send_path = self.paths.get(send_pid)?;
