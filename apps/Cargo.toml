@@ -36,5 +36,9 @@ quiche = { workspace = true }
 ring = { workspace = true }
 url = { workspace = true }
 
+[dev-dependencies]
+quiche = { workspace = true, features = ["internal"] }
+rstest = { workspace = true }
+
 [lib]
 crate-type = ["lib"]

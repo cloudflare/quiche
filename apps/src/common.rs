@@ -377,6 +377,7 @@ struct Http3Request {
     hdrs: Vec<quiche::h3::Header>,
     priority: Option<Priority>,
     response_hdrs: Vec<quiche::h3::Header>,
+    final_response_received: bool,
     response_body: Vec<u8>,
     response_body_max: usize,
     response_writer: Option<std::io::BufWriter<std::fs::File>>,
@@ -833,6 +834,7 @@ impl Http3Conn {
                     hdrs,
                     priority,
                     response_hdrs: Vec::new(),
+                    final_response_received: false,
                     response_body: Vec::new(),
                     response_body_max: dump_json.unwrap_or_default(),
                     stream_id: None,
@@ -1251,6 +1253,14 @@ impl HttpConn for Http3Conn {
                         .find(|r| r.stream_id == Some(stream_id))
                         .unwrap();
 
+                    // Interim (1xx) responses precede the final response, and
+                    // trailers follow it without a status.
+                    if list.iter().any(|h| {
+                        h.name() == b":status" && !h.value().starts_with(b"1")
+                    }) {
+                        req.final_response_received = true;
+                    }
+
                     req.response_hdrs = list;
                 },
 
@@ -1291,7 +1301,33 @@ impl HttpConn for Http3Conn {
                     }
                 },
 
-                Ok((_stream_id, quiche::h3::Event::Finished)) => {
+                Ok((stream_id, quiche::h3::Event::Finished)) => {
+                    // A response without a final status is malformed and must
+                    // not be accepted, see RFC 9114 sections 4.1.2 and 4.3.2.
+                    let final_response_received = self.reqs.iter().any(|r| {
+                        r.stream_id == Some(stream_id) &&
+                            r.final_response_received
+                    });
+
+                    if !final_response_received {
+                        error!(
+                            "stream {stream_id} finished without a final response, closing..."
+                        );
+
+                        match conn.close(
+                            true,
+                            H3_MESSAGE_ERROR,
+                            b"missing final response",
+                        ) {
+                            // Already closed.
+                            Ok(_) | Err(quiche::Error::Done) => (),
+
+                            Err(e) => panic!("error closing conn: {e:?}"),
+                        }
+
+                        break;
+                    }
+
                     self.reqs_complete += 1;
                     let reqs_count = self.reqs.len();
 
@@ -1667,5 +1703,165 @@ impl HttpConn for Http3Conn {
         if resp.written == resp.body.len() {
             partial_responses.remove(&stream_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use quiche::h3::Header;
+    use quiche::test_utils::Pipe;
+
+    use rstest::rstest;
+
+    const H3_NO_ERROR: u64 = 0x100;
+
+    /// Sends a request from an `Http3Conn` client over a new `Pipe`, and
+    /// returns the pipe, the client, the server's HTTP/3 connection and the
+    /// request's stream ID once the server has received the request.
+    fn send_request() -> (Pipe, Box<dyn HttpConn>, quiche::h3::Connection, u64) {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file("src/bin/cert.crt")
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file("src/bin/cert.key")
+            .unwrap();
+        config
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        config.set_initial_max_data(10_000);
+        config.set_initial_max_stream_data_bidi_local(10_000);
+        config.set_initial_max_stream_data_bidi_remote(10_000);
+        config.set_initial_max_stream_data_uni(10_000);
+        config.set_initial_max_streams_bidi(10);
+        config.set_initial_max_streams_uni(10);
+        config.verify_peer(false);
+
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        let url = url::Url::parse("https://quic.tech/").unwrap();
+
+        let mut client = Http3Conn::with_urls(
+            &mut pipe.client,
+            &[url],
+            1,
+            &[],
+            &None,
+            "GET",
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(|_: String| {})),
+        );
+
+        let mut server = quiche::h3::Connection::with_transport(
+            &mut pipe.server,
+            &quiche::h3::Config::new().unwrap(),
+        )
+        .unwrap();
+
+        client.send_requests(&mut pipe.client, &None);
+        pipe.advance().unwrap();
+
+        loop {
+            match server.poll(&mut pipe.server) {
+                Ok((stream_id, quiche::h3::Event::Headers { .. })) =>
+                    return (pipe, client, server, stream_id),
+
+                Ok(_) => (),
+
+                Err(e) => panic!("request not received: {e:?}"),
+            }
+        }
+    }
+
+    /// Delivers the server's response to the client, and returns whether the
+    /// client completed the request and the error code it closed the
+    /// connection with.
+    fn handle_response(
+        pipe: &mut Pipe, client: &mut dyn HttpConn,
+    ) -> (bool, Option<u64>) {
+        pipe.advance().unwrap();
+
+        let start = std::time::Instant::now();
+        client.handle_responses(&mut pipe.client, &mut [0; 1500], &start);
+
+        let completed = !client.report_incomplete(&start);
+        let error_code = pipe.client.local_error().map(|e| e.error_code);
+
+        (completed, error_code)
+    }
+
+    #[rstest]
+    #[case::no_headers(None)]
+    #[case::interim_response_only(Some(Header::new(b":status", b"103")))]
+    #[case::no_status(Some(Header::new(b"server", b"quiche-test")))]
+    fn stream_finished_without_final_response_fails_request(
+        #[case] header: Option<Header>,
+    ) {
+        let (mut pipe, mut client, mut server, stream_id) = send_request();
+
+        if let Some(header) = header {
+            server
+                .send_response(&mut pipe.server, stream_id, &[header], false)
+                .unwrap();
+        }
+
+        pipe.server.stream_send(stream_id, b"", true).unwrap();
+
+        assert_eq!(
+            handle_response(&mut pipe, client.as_mut()),
+            (false, Some(H3_MESSAGE_ERROR))
+        );
+    }
+
+    #[test]
+    fn final_response_completes_request() {
+        let (mut pipe, mut client, mut server, stream_id) = send_request();
+
+        // An interim response precedes the final response, and trailers
+        // follow its body.
+        let interim = [Header::new(b":status", b"103")];
+        server
+            .send_response(&mut pipe.server, stream_id, &interim, false)
+            .unwrap();
+
+        let response = [Header::new(b":status", b"200")];
+        server
+            .send_additional_headers(
+                &mut pipe.server,
+                stream_id,
+                &response,
+                false,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            server.send_body(&mut pipe.server, stream_id, b"hello", false),
+            Ok(5)
+        );
+
+        let trailers = [Header::new(b"x-checksum", b"1234")];
+        server
+            .send_additional_headers(
+                &mut pipe.server,
+                stream_id,
+                &trailers,
+                true,
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            handle_response(&mut pipe, client.as_mut()),
+            (true, Some(H3_NO_ERROR))
+        );
     }
 }
