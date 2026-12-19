@@ -67,6 +67,10 @@ pub fn report(log_file: &LogFileParseResult, config: &AppConfig) {
         // TODO: make this more configurable
         text::print_packet_loss(&log_file.data);
         text::print_flow_control(&log_file.data);
+    } else {
+        for data in &log_file.data {
+            text::print_stats(&data.datastore, &config.stats_config);
+        }
     }
 
     if config.report_html {

@@ -134,8 +134,15 @@ fn print_sent_packet_stats(data_store: &Datastore) {
                 None => (None, None),
             };
 
+            // The trace may end before an ACK arrives.
+            let acked = match pkt_info.acked {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+
             println!(
-                "\tpkt_num={}, acked=TODO-unknown, length={:?}, payload_length={:?}, ",
+                "\tpkt_num={}, acked={acked}, length={:?}, payload_length={:?}, ",
                 pkt_num, length, payload_length
             );
         }
@@ -145,29 +152,25 @@ fn print_sent_packet_stats(data_store: &Datastore) {
 
 fn print_rx_max_data_frames(data_store: &Datastore) {
     println!("### received MAX_DATA frames ###");
-    if data_store
-        .received_stream_max_data_tracker
-        .per_stream
-        .is_empty()
-    {
-        println!("    None")
+    let frames = &data_store.received_max_data;
+    if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
+        println!("    first={first:?}, last={last:?}");
     } else {
-        println!(
-            "    first={:?}, last={:?}",
-            data_store.received_max_data.first().unwrap(),
-            data_store.received_max_data.last().unwrap()
-        );
+        println!("    None");
     }
 }
 
 fn print_tx_max_data_frames(data_store: &Datastore) {
     println!("### sent MAX_DATA frames ###");
-    println!(
-        "   total_count={}, first={:?}, last={:?}",
-        data_store.sent_max_data.len(),
-        data_store.sent_max_data.first().unwrap(),
-        data_store.sent_max_data.last().unwrap()
-    );
+    let frames = &data_store.sent_max_data;
+    if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
+        println!(
+            "   total_count={}, first={first:?}, last={last:?}",
+            frames.len()
+        );
+    } else {
+        println!("    None");
+    }
 }
 
 fn print_rx_max_stream_data_frames(data_store: &Datastore) {
@@ -479,4 +482,19 @@ pub fn print_packet_loss(data: &[LogFileData]) {
     }
 
     println!();
+}
+
+#[test]
+fn print_flow_control_stats_without_max_data() {
+    let config = PrintStatsConfig {
+        rx_flow_control: true,
+        tx_flow_control: true,
+        ..Default::default()
+    };
+    let mut data = Datastore::default();
+    print_stats(&data, &config);
+
+    // A trace can have stream updates without connection-level samples.
+    data.received_stream_max_data_tracker.update(0, 512, 1.0, 0);
+    print_stats(&data, &config);
 }
