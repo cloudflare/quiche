@@ -25,6 +25,7 @@
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::fs::File;
+use std::io::BufRead;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -57,8 +58,8 @@ impl<'a> QlogSeqReader<'a> {
     pub fn new(
         mut reader: Box<dyn std::io::BufRead + Send + Sync + 'a>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // "null record" skip it
-        Self::read_record(reader.as_mut());
+        // Skip the preamble up to the first JSON-SEQ record separator.
+        reader.skip_until(0x1e)?;
 
         let header = Self::read_record(reader.as_mut()).ok_or_else(|| {
             std::io::Error::other("error reading file header bytes")
@@ -162,15 +163,19 @@ impl<'a> QlogSeqReader<'a> {
     fn read_record(
         reader: &mut (dyn std::io::BufRead + Send + Sync),
     ) -> Option<Vec<u8>> {
-        let mut buf = Vec::<u8>::new();
-        let size = reader.read_until(b'', &mut buf).unwrap();
-        if size <= 1 {
-            return None;
+        let mut buf = Vec::new();
+        while reader.read_until(0x1e, &mut buf).unwrap() != 0 {
+            // read_until includes the separator, except at EOF. Consecutive
+            // separators mark a single record boundary.
+            if buf.last() == Some(&0x1e) {
+                buf.pop();
+            }
+            if !buf.is_empty() {
+                return Some(buf);
+            }
         }
 
-        buf.truncate(buf.len() - 1);
-
-        Some(buf)
+        None
     }
 }
 
