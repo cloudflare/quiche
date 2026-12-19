@@ -567,11 +567,12 @@ impl std::fmt::Debug for Header<'_> {
 }
 
 pub fn pkt_num_len(pn: u64, largest_acked: u64) -> usize {
-    let num_unacked: u64 = pn.saturating_sub(largest_acked) + 1;
-    // computes ceil of num_unacked.log2() + 1
+    let num_unacked: u64 = pn.saturating_sub(largest_acked);
+    // computes floor(num_unacked.log2()) + 2
+    // (== ceil(log2(num_unacked + 1)) + 1)
     let min_bits = u64::BITS - num_unacked.leading_zeros() + 1;
-    // get the num len in bytes
-    min_bits.div_ceil(8) as usize
+    // get the num len in bytes, clamped to MAX_PKT_NUM_LEN (4)
+    min_bits.div_ceil(8).clamp(1, MAX_PKT_NUM_LEN as u32) as usize
 }
 
 pub fn decrypt_hdr(
@@ -2330,5 +2331,18 @@ mod tests {
         handshake_completed = true;
         // Skip pn after handshake complete
         assert!(skip_manager.should_skip_pn(handshake_completed));
+    }
+
+    #[test]
+    fn pkt_num_len_boundaries() {
+        assert_eq!(pkt_num_len(0, 0), 1);
+        assert_eq!(pkt_num_len(127, 0), 1);
+        assert_eq!(pkt_num_len(128, 0), 2);
+        assert_eq!(pkt_num_len(32_767, 0), 2);
+        assert_eq!(pkt_num_len(32_768, 0), 3);
+        assert_eq!(pkt_num_len(8_388_607, 0), 3);
+        assert_eq!(pkt_num_len(8_388_608, 0), 4);
+        assert_eq!(pkt_num_len(2_147_483_647, 0), 4);
+        assert_eq!(pkt_num_len(octets::MAX_VAR_INT, 0), 4);
     }
 }
