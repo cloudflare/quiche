@@ -176,16 +176,25 @@ pub enum Event {
     Quic(quic::Event),
 }
 
+// Constants and events can end in LF or CRLF. The final event need not
+// have a trailing comma when the array closes on the next line.
+fn read_netlog_line<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.read_until(b'\n', &mut buf)?;
+    buf.truncate(buf.trim_ascii_end().len());
+    if buf.last() == Some(&b',') {
+        buf.pop();
+    }
+    Ok(buf)
+}
+
 /// Read the netlog constants from a netlog file accessed by a BufRead.
 pub fn read_netlog_constants<R: BufRead>(
     reader: &mut R,
 ) -> Result<Constants, serde_json::Error> {
-    let mut buf = Vec::<u8>::new();
-
-    // Read the constants line and replace the trailing comma (,) with a brace
-    // (}) to close the object and make it parseable.
-    let len = reader.read_until(b'\n', &mut buf).unwrap();
-    buf[len - 2] = b'}';
+    let mut buf = read_netlog_line(reader).map_err(serde_json::Error::io)?;
+    // Close the outer object so the constants line parses independently.
+    buf.push(b'}');
 
     let res: Result<ConstantsLine, serde_json::Error> =
         serde_json::from_slice(&buf);
@@ -207,24 +216,14 @@ pub fn read_netlog_constants<R: BufRead>(
 
 /// Reads a single record from a netlog file accessed by a BufRead.
 pub fn read_netlog_record<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
-    let mut buf = Vec::<u8>::new();
-    let size = reader.read_until(b'\n', &mut buf).unwrap();
-
-    if size <= 1 {
+    let mut buf = read_netlog_line(reader).unwrap();
+    if buf.first() != Some(&b'{') {
         return None;
     }
 
-    // After netlog events, line holds polledData struct. Ignore it and return
-    if buf[0] != b'{' {
-        return None;
-    }
-
-    // Remove trailing comma and newline
-    buf.truncate(buf.len() - 2);
-
-    // Last line of events closes array. Lets ignore it.
-    if buf[buf.len() - 1] == b']' {
-        buf.truncate(buf.len() - 1);
+    // Chrome can close the events array on the last record's line.
+    if buf.last() == Some(&b']') {
+        buf.pop();
     }
 
     log::trace!(
@@ -255,3 +254,26 @@ pub mod h2;
 pub mod h3;
 pub mod http;
 pub mod quic;
+
+#[test]
+fn netlog_event_line_endings() {
+    let event = br#"{"params":{"values":[1,2]}}"#;
+    for ending in [",\n", ",\r\n", "],\n", "],\r\n", "\n", "\r\n", ""] {
+        let line = [event.as_slice(), ending.as_bytes()].concat();
+        assert_eq!(
+            read_netlog_record(&mut line.as_slice()).unwrap(),
+            event,
+            "{ending:?}"
+        );
+    }
+}
+
+#[test]
+fn netlog_events_with_separate_closing_bracket() {
+    let mut reader = &b"{\"id\":1},\n{\"id\":2}\n],\n\"polledData\":{}\n"[..];
+    for id in [1, 2] {
+        let record = read_netlog_record(&mut reader).unwrap();
+        assert_eq!(record, format!(r#"{{"id":{id}}}"#).as_bytes());
+    }
+    assert!(read_netlog_record(&mut reader).is_none());
+}
