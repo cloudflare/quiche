@@ -351,6 +351,61 @@ fn put_varint() {
 }
 
 #[test]
+fn put_varint_with_len_boundaries() {
+    let cases = [
+        (63, 1),
+        (37, 2),
+        (16_383, 2),
+        (37, 4),
+        (1_073_741_823, 4),
+        (37, 8),
+        (octets::MAX_VAR_INT, 8),
+    ];
+
+    for (value, len) in cases {
+        let mut d = [0; 8];
+
+        {
+            let mut b = OctetsMut::with_slice(&mut d[..len]);
+            assert!(b.put_varint_with_len(value, len).is_ok());
+            assert_eq!(b.off(), len);
+            assert_eq!(b.cap(), 0);
+        }
+
+        let mut b = Octets::with_slice(&d[..len]);
+        assert_eq!(b.get_varint().unwrap(), value);
+        assert_eq!(b.off(), len);
+    }
+}
+
+#[test]
+fn put_varint_with_len_rejects_values_that_do_not_fit() {
+    let cases = [
+        (256, 1),
+        (64, 1),
+        (16_384, 2),
+        (1_073_741_824, 4),
+        (octets::MAX_VAR_INT + 1, 8),
+        (u64::MAX, 8),
+    ];
+
+    for (value, len) in cases {
+        let mut d = [0xa5; 9];
+        let mut b = OctetsMut::with_slice(&mut d);
+        b.put_u8(0x5a).unwrap();
+
+        let before = b.buf().to_vec();
+        let off = b.off();
+        let cap = b.cap();
+
+        assert!(b.put_varint_with_len(value, len).is_err());
+        assert_eq!(b.buf(), before);
+        assert_eq!(b.off(), off);
+        assert_eq!(b.cap(), cap);
+    }
+}
+
+#[test]
 #[should_panic]
 fn varint_too_large() {
     let mut d = [0; 3];

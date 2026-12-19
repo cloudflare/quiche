@@ -540,6 +540,10 @@ impl<'a> OctetsMut<'a> {
 
     /// Writes an unsigned variable-length integer of the specified length, in
     /// network byte-order at the current offset and advances the buffer.
+    ///
+    /// Returns [`BufferTooShortError`] if the buffer is too short or the
+    /// value does not fit in the requested length. Longer encodings of
+    /// smaller values are allowed.
     pub fn put_varint_with_len(
         &mut self, v: u64, len: usize,
     ) -> Result<&mut [u8]> {
@@ -548,25 +552,27 @@ impl<'a> OctetsMut<'a> {
         }
 
         let buf = match len {
-            1 => self.put_u8(v as u8)?,
+            1 if v <= 63 => self.put_u8(v as u8)?,
 
-            2 => {
+            2 if v <= 16_383 => {
                 let buf = self.put_u16(v as u16)?;
                 buf[0] |= 0x40;
                 buf
             },
 
-            4 => {
+            4 if v <= 1_073_741_823 => {
                 let buf = self.put_u32(v as u32)?;
                 buf[0] |= 0x80;
                 buf
             },
 
-            8 => {
+            8 if v <= MAX_VAR_INT => {
                 let buf = self.put_u64(v)?;
                 buf[0] |= 0xc0;
                 buf
             },
+
+            1 | 2 | 4 | 8 => return Err(BufferTooShortError),
 
             _ => panic!("value is too large for varint"),
         };
