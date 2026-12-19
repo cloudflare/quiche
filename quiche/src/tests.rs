@@ -11813,6 +11813,81 @@ fn path_validation(
 }
 
 #[rstest]
+fn ack_only_packet_on_unvalidated_migrated_path_not_padded(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.verify_peer(false);
+    config.set_active_connection_id_limit(3);
+    config.set_initial_max_data(1000);
+    config.set_initial_max_stream_data_bidi_local(1000);
+    config.set_initial_max_stream_data_bidi_remote(1000);
+    config.set_initial_max_streams_bidi(3);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+    let client_addr_3 = "127.0.0.1:5679".parse().unwrap();
+
+    // Probing packets are still expanded to 1200 bytes, as required by
+    // RFC 9000 Sections 8.2.1 and 8.2.2.
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(flight
+        .iter()
+        .filter(|(_, si)| si.from == client_addr_2)
+        .all(|(pkt, _)| pkt.len() >= 1200));
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(flight
+        .iter()
+        .filter(|(_, si)| si.to == client_addr_2)
+        .all(|(pkt, _)| pkt.len() >= 1200));
+    assert_eq!(test_utils::process_flight(&mut pipe.client, flight), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Migrate to a new, unvalidated path and send stream data on it.
+    assert!(pipe.client.migrate(client_addr_3, server_addr).is_ok());
+    assert_eq!(pipe.client.stream_send(0, b"hello", false), Ok(5));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr_3),
+        Ok(false)
+    );
+
+    // Let the server emit its first flight on the new path, but do not
+    // deliver it, so the path stays unvalidated at both endpoints.
+    let _ = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    // More stream data from the client elicits an ACK-only packet from
+    // the server on the still-unvalidated path. It must not be padded
+    // to 1200 bytes.
+    assert_eq!(pipe.client.stream_send(0, b"world", true), Ok(5));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr_3),
+        Ok(false)
+    );
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(flight
+        .iter()
+        .filter(|(_, si)| si.to == client_addr_3)
+        .all(|(pkt, _)| pkt.len() < 1200));
+}
+
+#[rstest]
 fn losing_probing_packets(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
