@@ -651,6 +651,12 @@ impl<F: BufFactory> StreamMap<F> {
         }
     }
 
+    /// Returns the number of bidirectional streams opened by the peer,
+    /// including the ones opened implicitly by using a higher stream ID.
+    pub fn peer_opened_streams_bidi(&self) -> u64 {
+        self.peer_opened_streams_bidi
+    }
+
     /// Drops completed stream.
     ///
     /// This should only be called when Stream::state() returns Collectable
