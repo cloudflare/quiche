@@ -128,7 +128,7 @@ let to = socket.local_addr().unwrap();
 loop {
     let (read, from) = socket.recv_from(&mut buf).unwrap();
 
-    let recv_info = quiche::RecvInfo { from, to };
+    let recv_info = quiche::RecvInfo::new(from, to);
 
     let read = match conn.recv(&mut buf[..read], recv_info) {
         Ok(v) => v,

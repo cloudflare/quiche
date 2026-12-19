@@ -45,6 +45,7 @@ fuzz_target!(|data: &[u8]| {
         config.discover_pmtu(true);
         config.enable_early_data();
         config.enable_hystart(true);
+        config.enable_ecn(true);
 
         Mutex::new(config)
     });
@@ -53,10 +54,14 @@ fuzz_target!(|data: &[u8]| {
         quiche::accept(&SCID, None, to, from, &mut config.lock().unwrap())
             .unwrap();
 
-    let info = quiche::RecvInfo { from, to };
-
     let mut h3_conn = None;
     for pkt in packets.iter() {
+        // Take the ECN bits from the packet, so that the corpus format doesn't
+        // change.
+        let ecn =
+            quiche::EcnCodepoint::from_tos(pkt.last().copied().unwrap_or(0));
+        let info = quiche::RecvInfo::new(from, to).with_ecn(ecn);
+
         quiche_fuzz::server_process(pkt, &mut conn, &mut h3_conn, info);
     }
 });

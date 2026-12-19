@@ -398,6 +398,11 @@ pub extern "C" fn quiche_config_enable_pacing(config: &mut Config, v: bool) {
 }
 
 #[no_mangle]
+pub extern "C" fn quiche_config_enable_ecn(config: &mut Config, v: bool) {
+    config.enable_ecn(v);
+}
+
+#[no_mangle]
 pub extern "C" fn quiche_config_set_enable_cubic_idle_restart_fix(
     config: &mut Config, v: bool,
 ) {
@@ -868,14 +873,16 @@ pub struct RecvInfo<'a> {
     from_len: socklen_t,
     to: &'a sockaddr,
     to_len: socklen_t,
+    ecn: u8,
 }
 
 impl From<&RecvInfo<'_>> for crate::RecvInfo {
     fn from(info: &RecvInfo) -> crate::RecvInfo {
-        crate::RecvInfo {
-            from: std_addr_from_c(info.from, info.from_len),
-            to: std_addr_from_c(info.to, info.to_len),
-        }
+        crate::RecvInfo::new(
+            std_addr_from_c(info.from, info.from_len),
+            std_addr_from_c(info.to, info.to_len),
+        )
+        .with_ecn(EcnCodepoint::from_tos(info.ecn))
     }
 }
 
@@ -904,6 +911,8 @@ pub struct SendInfo {
     to_len: socklen_t,
 
     at: timespec,
+
+    ecn: u8,
 }
 
 #[no_mangle]
@@ -922,6 +931,8 @@ pub extern "C" fn quiche_conn_send(
             out_info.to_len = std_addr_to_c(&info.to, &mut out_info.to);
 
             std_time_to_c(&info.at, &mut out_info.at);
+
+            out_info.ecn = info.ecn as u8;
 
             v as ssize_t
         },
@@ -950,6 +961,8 @@ pub extern "C" fn quiche_conn_send_on_path(
             out_info.to_len = std_addr_to_c(&info.to, &mut out_info.to);
 
             std_time_to_c(&info.at, &mut out_info.at);
+
+            out_info.ecn = info.ecn as u8;
 
             v as ssize_t
         },

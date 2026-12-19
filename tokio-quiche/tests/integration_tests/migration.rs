@@ -338,10 +338,7 @@ async fn process_flight(
         // We use an explicit `client_addr` here rather than the socket's
         // address to simulate cases where the client is not aware of its own
         // address changing during passive migration.
-        let recv_info = quiche::RecvInfo {
-            to: client_addr,
-            from,
-        };
+        let recv_info = quiche::RecvInfo::new(from, client_addr);
 
         // Process potentially coalesced packets.
         let _ = conn.recv(&mut buf[..len], recv_info).unwrap();

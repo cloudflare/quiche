@@ -914,10 +914,7 @@ fn crypto_limit(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) 
             .unwrap();
 
     let active_path = pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: active_path.local_addr(),
-        from: active_path.peer_addr(),
-    };
+    let info = RecvInfo::new(active_path.peer_addr(), active_path.local_addr());
 
     assert_eq!(
         pipe.server.recv(&mut buf[..written], info),
@@ -3075,10 +3072,7 @@ fn streams_blocked_bidi_retransmit(
     // The PTO probe carries the retransmitted STREAMS_BLOCKED frame.
     // Deliver it to the server.
     let server_path = &pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: server_path.local_addr(),
-        from: server_path.peer_addr(),
-    };
+    let info = RecvInfo::new(server_path.peer_addr(), server_path.local_addr());
     pipe.server.recv(&mut buf[..len], info).unwrap();
 
     // The server must have received the retransmitted STREAMS_BLOCKED frame.
@@ -3151,10 +3145,7 @@ fn streams_blocked_uni_retransmit(
     // Deliver the PTO probe (which carries the retransmitted STREAMS_BLOCKED
     // frame) to the server.
     let server_path = &pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: server_path.local_addr(),
-        from: server_path.peer_addr(),
-    };
+    let info = RecvInfo::new(server_path.peer_addr(), server_path.local_addr());
     pipe.server.recv(&mut buf[..len], info).unwrap();
 
     // The server must have received the retransmitted STREAMS_BLOCKED frame.
@@ -8263,10 +8254,7 @@ fn max_outstanding_sent_packets_multiple_paths(
         )
         .unwrap();
 
-        let info = RecvInfo {
-            from,
-            to: server_addr,
-        };
+        let info = RecvInfo::new(from, server_addr);
         assert_eq!(pipe.server.recv(&mut buf[..len], info), Ok(len));
 
         while pipe.server.send(&mut buf).is_ok() {}
@@ -9039,10 +9027,8 @@ fn retransmit_data_acked_before_fully_retransmitted(
 
     // Deliver original packets (delayed arrival).
     let server_path = &pipe.server.paths.get_active().unwrap();
-    let server_info = RecvInfo {
-        to: server_path.local_addr(),
-        from: server_path.peer_addr(),
-    };
+    let server_info =
+        RecvInfo::new(server_path.peer_addr(), server_path.local_addr());
     for (pkt, _) in &flight {
         let mut pkt_mut = pkt.clone();
         pipe.server.recv(&mut pkt_mut, server_info).unwrap();
@@ -11145,10 +11131,7 @@ fn connection_id_zero(
             .unwrap();
 
     let active_path = pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: active_path.local_addr(),
-        from: active_path.peer_addr(),
-    };
+    let info = RecvInfo::new(active_path.peer_addr(), active_path.local_addr());
 
     assert_eq!(
         pipe.server.recv(&mut buf[..written], info),
@@ -11219,10 +11202,7 @@ fn connection_id_invalid_max_len(
             .unwrap();
 
     let active_path = pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: active_path.local_addr(),
-        from: active_path.peer_addr(),
-    };
+    let info = RecvInfo::new(active_path.peer_addr(), active_path.local_addr());
 
     assert_eq!(
         pipe.server.recv(&mut buf[..written], info),
@@ -11508,10 +11488,7 @@ fn connection_id_retire_limit(
             .unwrap();
 
     let active_path = pipe.server.paths.get_active().unwrap();
-    let info = RecvInfo {
-        to: active_path.local_addr(),
-        from: active_path.peer_addr(),
-    };
+    let info = RecvInfo::new(active_path.peer_addr(), active_path.local_addr());
 
     assert_eq!(
         pipe.server.recv(&mut buf[..written], info),
@@ -12163,10 +12140,7 @@ fn send_on_path_test(
     assert_eq!(si.from, client_addr_2);
     assert_eq!(si.to, server_addr);
 
-    let ri = RecvInfo {
-        to: si.to,
-        from: si.from,
-    };
+    let ri = RecvInfo::new(si.from, si.to);
     assert_eq!(pipe.server.recv(&mut buf[..sent], ri), Ok(sent));
 
     let stats = pipe.server.stats();
@@ -12207,10 +12181,7 @@ fn send_on_path_test(
     assert_eq!(si.from, client_addr);
     assert_eq!(si.to, server_addr_2);
 
-    let ri = RecvInfo {
-        to: si.to,
-        from: si.from,
-    };
+    let ri = RecvInfo::new(si.from, si.to);
     assert_eq!(pipe.server.recv(&mut buf[..sent], ri), Ok(sent));
 
     let stats = pipe.server.stats();
@@ -12224,10 +12195,7 @@ fn send_on_path_test(
     assert_eq!(si.from, client_addr);
     assert_eq!(si.to, server_addr);
 
-    let ri = RecvInfo {
-        to: si.to,
-        from: si.from,
-    };
+    let ri = RecvInfo::new(si.from, si.to);
     assert_eq!(pipe.server.recv(&mut buf[..sent], ri), Ok(sent));
 
     let stats = pipe.server.stats();
@@ -12242,10 +12210,7 @@ fn send_on_path_test(
     assert_eq!(si.from, client_addr_3);
     assert_eq!(si.to, server_addr);
 
-    let ri = RecvInfo {
-        to: si.to,
-        from: si.from,
-    };
+    let ri = RecvInfo::new(si.from, si.to);
     assert_eq!(pipe.server.recv(&mut buf[..sent], ri), Ok(sent));
 
     let stats = pipe.server.stats();
@@ -12259,10 +12224,7 @@ fn send_on_path_test(
     assert_eq!(si.from, client_addr);
     assert_eq!(si.to, server_addr);
 
-    let ri = RecvInfo {
-        to: si.to,
-        from: si.from,
-    };
+    let ri = RecvInfo::new(si.from, si.to);
     assert_eq!(pipe.server.recv(&mut buf[..sent], ri), Ok(sent));
 
     // No more data to exchange leads to Error::Done.
@@ -13129,10 +13091,10 @@ fn path_event_queue_bounded_on_port_rotation(
         )
         .unwrap();
 
-        let info = RecvInfo {
-            to: server_addr,
-            from: format!("127.0.0.1:{}", 20000 + port).parse().unwrap(),
-        };
+        let info = RecvInfo::new(
+            format!("127.0.0.1:{}", 20000 + port).parse().unwrap(),
+            server_addr,
+        );
 
         // Ignore errors - Error::Done is expected once path Slab is full.
         let _ = pipe.server.recv(&mut buf[..written], info);
@@ -13666,10 +13628,10 @@ fn challenge_no_cids(
     pipe.client.next_pkt_num += 1;
 
     pipe.server
-        .recv(&mut pkt_buf[..written], RecvInfo {
-            to: server_addr,
-            from: client_addr_2,
-        })
+        .recv(
+            &mut pkt_buf[..written],
+            RecvInfo::new(client_addr_2, server_addr),
+        )
         .expect("server receive path challenge");
 
     // Show that the new path is not considered a destination path by quiche
@@ -14972,4 +14934,890 @@ fn server_qlog() {
     } else {
         panic!("expected Qlog event");
     }
+}
+
+/// Returns the ECN counts of the first ACK frame in a client packet.
+fn ack_ecn_counts(
+    pipe: &mut test_utils::Pipe, buf: &mut [u8],
+) -> Option<frame::EcnCounts> {
+    let frames = test_utils::decode_pkt(&mut pipe.client, buf).unwrap();
+
+    frames
+        .iter()
+        .find_map(|f| match f {
+            frame::Frame::ACK { ecn_counts, .. } => Some(*ecn_counts),
+            _ => None,
+        })
+        .expect("no ACK frame")
+}
+
+/// Creates a pipe where only the server uses ECN, so it starts counting after
+/// the handshake.
+fn ecn_server_pipe(cc_algorithm_name: &str) -> test_utils::Pipe {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_server_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    pipe
+}
+
+#[rstest]
+fn ecn_ce_mark_is_counted_once(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = ecn_server_pipe(cc_algorithm_name);
+
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let len =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+
+    // The same packet arrives twice, as a network duplicate would.
+    let mut copy = buf;
+    assert_eq!(
+        pipe.server_recv_marked(&mut buf[..len], EcnCodepoint::Ce),
+        Ok(len)
+    );
+    assert_eq!(
+        pipe.server_recv_marked(&mut copy[..len], EcnCodepoint::Ce),
+        Ok(len)
+    );
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+
+    let ce_once = frame::EcnCounts {
+        ect0_count: 0,
+        ect1_count: 0,
+        ecn_ce_count: 1,
+    };
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), Some(ce_once));
+}
+
+#[rstest]
+fn ecn_counts_not_sent_for_not_ect_packets(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = ecn_server_pipe(cc_algorithm_name);
+
+    // RecvInfo::new() leaves the ECN bits as Not-ECT, as for an application
+    // that does not read them, so ACKs carry no counts.
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), None);
+}
+
+#[rstest]
+fn ecn_counts_start_with_first_marked_packet(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = ecn_server_pipe(cc_algorithm_name);
+
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+
+    // A Not-ECT packet does not start the counts.
+    let len =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+    assert_eq!(
+        pipe.server_recv_marked(&mut buf[..len], EcnCodepoint::NotEct),
+        Ok(len)
+    );
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), None);
+
+    // An ECT(0) packet starts them, and later Not-ECT packets add nothing.
+    for ecn in [EcnCodepoint::Ect0, EcnCodepoint::NotEct] {
+        let len = test_utils::encode_pkt(
+            &mut pipe.client,
+            Type::Short,
+            &frames,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(pipe.server_recv_marked(&mut buf[..len], ecn), Ok(len));
+    }
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+
+    let ect0_once = frame::EcnCounts {
+        ect0_count: 1,
+        ect1_count: 0,
+        ecn_ce_count: 0,
+    };
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), Some(ect0_once));
+}
+
+#[rstest]
+fn ecn_marks_ignored_without_ecn(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // The server does not use ECN, so it neither reads nor reports the mark,
+    // whatever the application passes.
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let len =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+    assert_eq!(
+        pipe.server_recv_marked(&mut buf[..len], EcnCodepoint::Ce),
+        Ok(len)
+    );
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(ack_ecn_counts(&mut pipe, &mut buf[..len]), None);
+}
+
+/// Creates a pipe where both sides use ECN. The test pipe keeps the marks,
+/// so the client's path is ECN capable after the handshake.
+fn ecn_client_pipe(cc_algorithm_name: &str) -> test_utils::Pipe {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    pipe
+}
+
+/// Sends a client packet that arrives with `ecn`, and the server's ACK back.
+fn ecn_round_trip(pipe: &mut test_utils::Pipe, ecn: EcnCodepoint) {
+    let mut buf = [0; 65535];
+
+    let (len, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::Ect0);
+
+    pipe.server_recv_marked(&mut buf[..len], ecn).unwrap();
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    pipe.client_recv(&mut buf[..len]).unwrap();
+}
+
+#[rstest]
+fn ecn_sender_stops_when_marks_are_cleared(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+    let mut pipe = ecn_client_pipe(cc_algorithm_name);
+
+    // The network clears the mark, so the server sees Not-ECT.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::NotEct);
+
+    assert!(pipe.client.ecn_sender.unwrap().is_failed());
+
+    assert_eq!(pipe.client.stream_send(8, b"world", true), Ok(5));
+    let (_, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::NotEct);
+}
+
+#[rstest]
+fn ecn_sender_stops_when_peer_sends_no_counts(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+
+    // The server doesn't use ECN, so its ACK frames carry no counts.
+    let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert!(pipe.client.ecn_sender.unwrap().is_failed());
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    let (_, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::NotEct);
+}
+
+#[rstest]
+fn ecn_sender_stops_when_every_packet_is_marked_ce(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+    config.set_initial_max_data(10_000);
+    config.set_initial_max_stream_data_bidi_remote(10_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    let initial_cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    let mut marked = 0;
+
+    for _ in 0..20 {
+        if pipe.client.is_established() {
+            pipe.client.stream_send(4, b"hello", false).unwrap();
+        }
+
+        // There is nothing to send in some rounds of the handshake.
+        let mut flight =
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default();
+
+        // The network changes every ECT(0) into CE.
+        for (_, info) in &mut flight {
+            if info.ecn == EcnCodepoint::Ect0 {
+                info.ecn = EcnCodepoint::Ce;
+                marked += 1;
+            }
+        }
+
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    assert!(pipe.client.is_established());
+
+    // Only the test packets were marked, and their CE marks were not taken as
+    // congestion.
+    assert_eq!(marked, 10);
+    assert!(!pipe.client.ecn_sender.unwrap().is_capable());
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+    assert!(cwnd >= initial_cwnd);
+
+    assert_eq!(pipe.client.stream_send(4, b"world", true), Ok(5));
+    let (_, info) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::NotEct);
+}
+
+/// Runs a connection whose first data packets see one loss and, if `with_ce`,
+/// CE marks on the others, so that the path is still tested. Returns the
+/// client's congestion window once a later packet made the path capable.
+fn ecn_cwnd_after_loss_while_testing(with_ce: bool) -> usize {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // The network changes ECT(0) into CE, if `with_ce`.
+    let mark = |flight: &mut Vec<(Vec<u8>, SendInfo)>| {
+        for (_, info) in flight.iter_mut() {
+            if with_ce && info.ecn == EcnCodepoint::Ect0 {
+                info.ecn = EcnCodepoint::Ce;
+            }
+        }
+    };
+
+    while !pipe.client.is_established() || !pipe.server.is_established() {
+        let mut flight =
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default();
+        mark(&mut flight);
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    // With CE marks only, the test is still waiting for an unchanged packet.
+    assert_eq!(pipe.client.ecn_sender.unwrap().is_capable(), !with_ce);
+
+    // The first packet is lost, the others arrive.
+    let mut flight = Vec::new();
+    for _ in 0..5 {
+        pipe.client.stream_send(4, &[0; 500], false).unwrap();
+        flight.extend(
+            test_utils::emit_flight(&mut pipe.client).unwrap_or_default(),
+        );
+    }
+
+    flight.remove(0);
+    mark(&mut flight);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert_eq!(pipe.client.lost_count, 1);
+
+    // A packet sent after the loss arrives unchanged.
+    pipe.client.stream_send(4, &[0; 500], false).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    pipe.client.paths.get_active().unwrap().recovery.cwnd()
+}
+
+#[test]
+fn ecn_ce_while_testing_and_loss_reduce_cwnd_once() {
+    // The CE marks were reported for packets sent before the loss reduced
+    // the window, in the same round trip: no second reduction.
+    assert_eq!(
+        ecn_cwnd_after_loss_while_testing(true),
+        ecn_cwnd_after_loss_while_testing(false)
+    );
+}
+
+#[rstest]
+fn ecn_ce_mark_reduces_cwnd(#[values("cubic", "reno")] cc_algorithm_name: &str) {
+    let mut pipe = ecn_client_pipe(cc_algorithm_name);
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    // The network marks the packet CE.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::Ce);
+
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+    assert!(pipe.client.paths.get_active().unwrap().recovery.cwnd() < cwnd);
+}
+
+#[test]
+fn ecn_reordered_ack_does_not_fail() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+
+    // The client has counted every marked server packet so far.
+    let counted = pipe.client.pkt_num_spaces[packet::Epoch::Application]
+        .ecn_counts
+        .as_ref()
+        .unwrap()
+        .ect0_count;
+
+    // The server sends three marked packets.
+    let first = pipe.server.next_pkt_num;
+    for i in 0..3 {
+        assert_eq!(pipe.server.stream_send(1 + 4 * i, b"a", true), Ok(1));
+        pipe.server.send(&mut buf).unwrap();
+    }
+
+    let ack = |pkts: std::ops::Range<u64>, ect0_count: u64| {
+        let mut ranges = ranges::RangeSet::default();
+        ranges.insert(pkts);
+
+        [frame::Frame::ACK {
+            ack_delay: 0,
+            ranges,
+            ecn_counts: Some(frame::EcnCounts {
+                ect0_count: counted + ect0_count,
+                ect1_count: 0,
+                ecn_ce_count: 0,
+            }),
+        }]
+    };
+
+    // The newer ACK arrives first: the third packet, all 3 marks counted.
+    let frames = ack(first + 2..first + 3, 3);
+    pipe.send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+
+    // The older ACK arrives late with a lower count. It does not raise the
+    // largest acked packet, so it must not fail the check.
+    let frames = ack(first..first + 2, 2);
+    pipe.send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+}
+
+/// Drops every marked datagram the client sends, as a path that drops
+/// marked packets would. Nothing is acked, so only PTOs fire. Returns the
+/// length of the first unmarked datagram, left in `buf`, and the number of
+/// PTOs before it.
+fn drop_marked_client_dgrams(
+    pipe: &mut test_utils::Pipe, buf: &mut [u8],
+) -> (usize, u32) {
+    let mut ptos = 0;
+
+    loop {
+        match pipe.client.send(buf) {
+            Ok((_, info)) if info.ecn == EcnCodepoint::Ect0 => (),
+
+            Ok((len, ..)) => return (len, ptos),
+
+            Err(Error::Done) => {
+                assert!(ptos < 6, "still marking after {ptos} PTOs");
+
+                let timer = pipe.client.timeout().unwrap();
+                std::thread::sleep(timer + Duration::from_millis(1));
+                pipe.client.on_timeout();
+                ptos += 1;
+            },
+
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+#[test]
+fn ecn_dropped_marks_stop_testing_after_one_pto_in_handshake() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+    config.set_initial_rtt(Duration::from_millis(1));
+
+    let mut pipe = test_utils::Pipe::with_client_config(&mut config).unwrap();
+
+    // During the handshake, testing must stop after the first PTO, not after
+    // 10 marked packets.
+    let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
+    assert_eq!(ptos, 1);
+
+    // The unmarked datagram gets through and the handshake completes.
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+
+    // The path still drops marked packets.
+    for _ in 0..10 {
+        if pipe.client.handshake_confirmed && pipe.server.is_established() {
+            break;
+        }
+
+        let flight = test_utils::emit_flight(&mut pipe.client)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, info)| info.ecn != EcnCodepoint::Ect0)
+            .collect();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let flight =
+            test_utils::emit_flight(&mut pipe.server).unwrap_or_default();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    // Once the handshake is confirmed, the client tests the path again.
+    assert!(pipe.client.handshake_confirmed);
+    assert!(pipe.client.ecn_sender.unwrap().is_testing());
+
+    // That test stops too, after three PTOs.
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
+    assert_eq!(ptos, 3);
+
+    // The data lost with the marked packets arrives unmarked.
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut b = [0; 5];
+    assert_eq!(pipe.server.stream_recv(4, &mut b), Ok((5, true)));
+    assert_eq!(&b, b"hello");
+}
+
+#[test]
+fn ecn_one_lost_handshake_flight_keeps_ecn() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_ecn(true);
+    config.set_initial_rtt(Duration::from_millis(1));
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // The client's first flight is lost, as on any lossy path.
+    pipe.client.send(&mut buf).unwrap();
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    // Testing stopped at the PTO. Once the handshake is confirmed, the path is
+    // tested again, and it is ECN capable.
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+}
+
+#[test]
+fn ecn_dropped_marks_stop_marking_after_three_ptos_when_capable() {
+    let mut buf = [0; 65535];
+    let mut pipe = ecn_client_pipe("cubic");
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    ecn_round_trip(&mut pipe, EcnCodepoint::Ect0);
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    // The path changes and now drops marked packets. Without an ACK, the
+    // client must stop marking, or its PTO probes are dropped too.
+    assert_eq!(pipe.client.stream_send(8, b"world", true), Ok(5));
+    let (len, ptos) = drop_marked_client_dgrams(&mut pipe, &mut buf);
+    assert_eq!(ptos, 3);
+    assert!(pipe.client.ecn_sender.unwrap().is_failed());
+
+    // The unmarked probe gets through and is acked.
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+
+    // The data lost with the marked packets arrives unmarked.
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut b = [0; 5];
+    assert_eq!(pipe.server.stream_recv(8, &mut b), Ok((5, true)));
+    assert_eq!(&b, b"world");
+}
+
+#[rstest]
+fn ecn_ce_cut_comes_before_cwnd_growth(
+    #[values("cubic", "reno")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.enable_ecn(true);
+    config.set_initial_max_data(10_000_000);
+    config.set_initial_max_stream_data_bidi_local(10_000_000);
+    config.set_initial_max_stream_data_bidi_remote(10_000_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    // In slow start, fill the congestion window.
+    pipe.client.stream_send(4, &[0; 100_000], false).unwrap();
+
+    let mut sent = Vec::new();
+    loop {
+        match pipe.client.send(&mut buf) {
+            Ok((len, info)) => sent.push((buf[..len].to_vec(), info.ecn)),
+            Err(Error::Done) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    // The network marks every ECT(0) packet CE.
+    for (mut pkt, ecn) in sent {
+        let ecn = match ecn {
+            EcnCodepoint::Ect0 => EcnCodepoint::Ce,
+            ecn => ecn,
+        };
+
+        pipe.server_recv_marked(&mut pkt, ecn).unwrap();
+    }
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    // One ACK acks all the packets and reports the CE marks.
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    pipe.client_recv(&mut buf[..len]).unwrap();
+
+    // The cut is taken from the window before this ACK, and the packets it
+    // acks don't grow the window (RFC 9002 Appendix A.7).
+    let factor = match cc_algorithm_name {
+        "cubic" => 0.7,
+        _ => 0.5,
+    };
+
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+    assert_eq!(
+        pipe.client.paths.get_active().unwrap().recovery.cwnd(),
+        (cwnd as f64 * factor) as usize
+    );
+}
+
+#[rstest]
+fn ecn_follows_cc_algorithm_set_in_handshake(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    // The server switches to the other algorithm during the handshake. Only
+    // CUBIC responds to CE marks, so only CUBIC marks.
+    let (custom_cc_algorithm, expected_ecn) = if cc_algorithm_name == "cubic" {
+        (
+            CongestionControlAlgorithm::Bbr2Gcongestion,
+            EcnCodepoint::NotEct,
+        )
+    } else {
+        (CongestionControlAlgorithm::CUBIC, EcnCodepoint::Ect0)
+    };
+
+    let mut server_tls_ctx_builder = test_utils::Pipe::default_tls_ctx_builder();
+    server_tls_ctx_builder.set_select_certificate_callback(move |mut hello| {
+        <Connection>::set_cc_algorithm_in_handshake(
+            hello.ssl_mut(),
+            custom_cc_algorithm,
+        )
+        .unwrap();
+
+        Ok(())
+    });
+
+    let mut server_config = Config::with_boring_ssl_ctx_builder(
+        PROTOCOL_VERSION,
+        server_tls_ctx_builder,
+    )
+    .unwrap();
+    assert_eq!(
+        server_config.set_cc_algorithm_name(cc_algorithm_name),
+        Ok(())
+    );
+    server_config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    server_config.enable_ecn(true);
+
+    let mut client_config =
+        test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+
+    let mut pipe = test_utils::Pipe::with_client_and_server_config(
+        &mut client_config,
+        &mut server_config,
+    )
+    .unwrap();
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    pipe.server_recv(&mut buf[..len]).unwrap();
+
+    // The server's first flight is sent with the new algorithm.
+    assert!(
+        pipe.server
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .supports_ecn() ==
+            (custom_cc_algorithm == CongestionControlAlgorithm::CUBIC)
+    );
+
+    let (_, info) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, expected_ecn);
+}
+
+#[rstest]
+fn ecn_tested_again_after_migration(#[values(true, false)] keeps_marks: bool) {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.set_active_connection_id_limit(3);
+    config.enable_ecn(true);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+
+    // The probes on the new path are not marked, as it is not active. The
+    // packets on the active path are.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+
+    for (_, si) in &flight {
+        let expected_ecn = if si.from == client_addr_2 {
+            EcnCodepoint::NotEct
+        } else {
+            EcnCodepoint::Ect0
+        };
+
+        assert_eq!(si.ecn, expected_ecn);
+    }
+
+    assert!(flight.iter().any(|(_, si)| si.from == client_addr_2));
+
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_eq!(
+        pipe.client.is_path_validated(client_addr_2, server_addr),
+        Ok(true)
+    );
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    // Migrating starts a new test on the new path.
+    assert_eq!(pipe.client.migrate(client_addr_2, server_addr), Ok(1));
+    assert!(pipe.client.ecn_sender.unwrap().is_testing());
+
+    assert_eq!(pipe.client.stream_send(0, b"b", true), Ok(1));
+
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(flight
+        .iter()
+        .all(|(_, si)| si.from == client_addr_2 && si.ecn == EcnCodepoint::Ect0));
+
+    if !keeps_marks {
+        for (_, si) in &mut flight {
+            si.ecn = EcnCodepoint::NotEct;
+        }
+    }
+
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    // The counts kept growing from the first path, and they are checked
+    // against what the new path delivered.
+    if keeps_marks {
+        assert!(pipe.client.ecn_sender.unwrap().is_capable());
+    } else {
+        assert!(pipe.client.ecn_sender.unwrap().is_failed());
+    }
+}
+
+#[test]
+fn ecn_old_path_ce_does_not_cut_new_path() {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.set_active_connection_id_limit(3);
+    config.enable_ecn(true);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // A packet on the first path arrives marked CE.
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    for (_, si) in &mut flight {
+        si.ecn = EcnCodepoint::Ce;
+    }
+
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // Its ACK arrives after the client migrated, and acks no packet of the
+    // new path.
+    assert_eq!(pipe.client.migrate(client_addr_2, server_addr), Ok(1));
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    let cwnd = pipe.client.paths.get_active().unwrap().recovery.cwnd();
+
+    // The first ACK of the new path's packets doesn't take that CE mark as
+    // congestion on the new path.
+    assert_eq!(pipe.client.stream_send(0, b"b", true), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+    assert!(pipe.client.paths.get_active().unwrap().recovery.cwnd() >= cwnd);
+}
+
+#[test]
+fn ecn_codepoint_from_tos() {
+    // The values are the ECN bits on the wire, so a zero-initialized
+    // quiche_recv_info means Not-ECT.
+    assert_eq!(EcnCodepoint::from_tos(0), EcnCodepoint::NotEct);
+    assert_eq!(EcnCodepoint::from_tos(1), EcnCodepoint::Ect1);
+    assert_eq!(EcnCodepoint::from_tos(2), EcnCodepoint::Ect0);
+    assert_eq!(EcnCodepoint::from_tos(3), EcnCodepoint::Ce);
+
+    // The DSCP bits of a whole TOS byte are ignored.
+    assert_eq!(EcnCodepoint::from_tos((46 << 2) | 2), EcnCodepoint::Ect0);
+}
+
+#[test]
+fn ecn_coalesced_packets_share_one_mark() {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+
+    // The server's first datagram carries an Initial and a Handshake packet,
+    // under one mark.
+    let (len, info) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(info.ecn, EcnCodepoint::Ect0);
+
+    let recv_info =
+        RecvInfo::new(info.from, info.to).with_ecn(EcnCodepoint::Ect0);
+    assert_eq!(pipe.client.recv(&mut buf[..len], recv_info), Ok(len));
+
+    // The client counts the mark once per packet, in each packet number
+    // space.
+    for epoch in [packet::Epoch::Initial, packet::Epoch::Handshake] {
+        let counts = pipe.client.pkt_num_spaces[epoch].ecn_counts.as_ref();
+        assert_eq!(counts.map(|c| c.ect0_count), Some(1), "{epoch:?}");
+    }
+
+    // The server counted one marked packet in each space, so both spaces'
+    // counts are valid and the path is ECN capable.
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert!(pipe.server.ecn_sender.unwrap().is_capable());
+}
+
+#[test]
+fn ecn_zero_rtt_packets_are_marked_and_counted() {
+    let mut config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(30);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_streams_bidi(3);
+    config.enable_early_data();
+    config.verify_peer(false);
+    config.enable_ecn(true);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    let session = pipe.client.session().unwrap();
+
+    // Resume, and send stream data in 0-RTT.
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.client.set_session(session), Ok(()));
+    assert_eq!(pipe.client.stream_send(4, b"aaaaa", true), Ok(5));
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(flight.iter().all(|(_, si)| si.ecn == EcnCodepoint::Ect0));
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // Before the handshake completes, packets in the application space can
+    // only be 0-RTT packets, and their marks are counted there.
+    assert!(!pipe.server.is_established());
+    let counts = pipe.server.pkt_num_spaces[packet::Epoch::Application]
+        .ecn_counts
+        .as_ref();
+    assert!(counts.is_some_and(|c| c.ect0_count > 0));
+
+    // 1-RTT ACKs report them, and they validate the path.
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.is_established() && pipe.server.is_established());
+    assert!(pipe.client.ecn_sender.unwrap().is_capable());
+
+    let mut b = [0; 15];
+    assert_eq!(pipe.server.stream_recv(4, &mut b), Ok((5, true)));
 }

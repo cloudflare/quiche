@@ -1001,10 +1001,7 @@ where
         // the worker busy past the handshake deadline.
         self.enforce_handshake_deadline(qconn)?;
 
-        let recv_info = quiche::RecvInfo {
-            from: pkt.peer_addr,
-            to: pkt.local_addr,
-        };
+        let recv_info = quiche::RecvInfo::new(pkt.peer_addr, pkt.local_addr);
 
         if let Some(gro) = pkt.gro {
             for dgram in pkt.buf.chunks_mut(gro as usize) {

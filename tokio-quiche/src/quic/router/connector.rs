@@ -159,10 +159,8 @@ where
             return Ok(None);
         };
 
-        let recv_info = quiche::RecvInfo {
-            from: incoming.peer_addr,
-            to: incoming.local_addr,
-        };
+        let recv_info =
+            quiche::RecvInfo::new(incoming.peer_addr, incoming.local_addr);
 
         if let Some(gro) = incoming.gro {
             for dgram in incoming.buf.chunks_mut(gro as usize) {

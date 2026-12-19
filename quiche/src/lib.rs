@@ -122,7 +122,7 @@
 //! loop {
 //!     let (read, from) = socket.recv_from(&mut buf).unwrap();
 //!
-//!     let recv_info = quiche::RecvInfo { from, to };
+//!     let recv_info = quiche::RecvInfo::new(from, to);
 //!
 //!     let read = match conn.recv(&mut buf[..read], recv_info) {
 //!         Ok(v) => v,
@@ -251,6 +251,35 @@
 //!
 //! [pace]: https://datatracker.ietf.org/doc/html/rfc9002#section-7.7
 //! [`SO_TXTIME`]: https://man7.org/linux/man-pages/man8/tc-etf.8.html
+//!
+//! ### Explicit Congestion Notification
+//!
+//! With [`Config::enable_ecn()`], quiche marks outgoing packets with [ECN],
+//! so that routers can signal congestion without dropping packets. quiche
+//! only decides the marks: the application reads and writes them on the
+//! socket.
+//!
+//! - When sending, the application sets the ECN bits of the IP header to the
+//!   [`ecn`] field of the [`SendInfo`] structure, for example with the `IP_TOS`
+//!   or `IPV6_TCLASS` control message on Linux. Packets with different marks
+//!   need separate system calls when sent with GSO.
+//!
+//! - When receiving, the application passes the ECN bits of the IP header in
+//!   the [`ecn`](RecvInfo::ecn) field of the [`RecvInfo`] structure, for
+//!   example read with the `IP_RECVTOS` or `IPV6_RECVTCLASS` socket option on
+//!   Linux. quiche reports them to the peer in ACK frames, once a packet
+//!   arrives with ECT(0), ECT(1) or CE. [`EcnCodepoint::from_tos()`] reads them
+//!   from the TOS or Traffic Class byte. Without ECN enabled, quiche ignores
+//!   the field and reports nothing.
+//!
+//! quiche tests the path first, and stops marking if the marks are lost or
+//! bleached, so a path that does not carry them works as without ECN. Only
+//! the active path is marked, and a new active path is tested again. An
+//! application that enables ECN must set the marks it is given: packets that
+//! are not marked fail the test, and quiche stops marking.
+//!
+//! [ECN]: https://datatracker.ietf.org/doc/html/rfc9000#section-13.4
+//! [`ecn`]: SendInfo::ecn
 //!
 //! ## Sending and receiving stream data
 //!
@@ -516,18 +545,80 @@ const LEGACY_APP_LIMITED_BYTE_THRESHOLD: usize = 12;
 // The send capacity factor.
 const TX_CAP_FACTOR: f64 = 1.0;
 
-/// Ancillary information about incoming packets.
+/// The ECN bits of the IP header (RFC 3168), with the same values as the
+/// two ECN bits on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EcnCodepoint {
+    /// Not ECN-Capable Transport.
+    NotEct = 0,
+    /// ECN-Capable Transport, codepoint 1.
+    Ect1   = 1,
+    /// ECN-Capable Transport, codepoint 0.
+    Ect0   = 2,
+    /// Congestion Experienced.
+    Ce     = 3,
+}
+
+impl EcnCodepoint {
+    /// Returns the ECN codepoint of an IPv4 TOS or IPv6 Traffic Class byte,
+    /// as read from the socket: its two lowest bits.
+    pub fn from_tos(tos: u8) -> Self {
+        match tos & 0x03 {
+            0 => EcnCodepoint::NotEct,
+            1 => EcnCodepoint::Ect1,
+            2 => EcnCodepoint::Ect0,
+            _ => EcnCodepoint::Ce,
+        }
+    }
+}
+
+/// Ancillary information about incoming packets.
+///
+/// Create it with [`RecvInfo::new()`], then add what else the application
+/// knows, such as [`RecvInfo::with_ecn()`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecvInfo {
     /// The remote address the packet was received from.
     pub from: SocketAddr,
 
     /// The local address the packet was received on.
     pub to: SocketAddr,
+
+    /// The ECN bits of the IP header the packet was received with.
+    ///
+    /// Only read when [`Config::enable_ecn()`] is set: the marks are then
+    /// counted and reported to the peer in ACK frames. Leave it as
+    /// [`EcnCodepoint::NotEct`] if the application does not read them. See
+    /// [ECN] for more details.
+    ///
+    /// [ECN]: index.html#explicit-congestion-notification
+    pub ecn: EcnCodepoint,
+}
+
+impl RecvInfo {
+    /// Creates the information for a packet received from `from` on the
+    /// local address `to`, with the ECN bits set to
+    /// [`EcnCodepoint::NotEct`].
+    pub fn new(from: SocketAddr, to: SocketAddr) -> Self {
+        RecvInfo {
+            from,
+            to,
+            ecn: EcnCodepoint::NotEct,
+        }
+    }
+
+    /// Sets the ECN bits of the IP header the packet was received with.
+    pub fn with_ecn(mut self, ecn: EcnCodepoint) -> Self {
+        self.ecn = ecn;
+        self
+    }
 }
 
 /// Ancillary information about outgoing packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SendInfo {
     /// The local address the packet should be sent from.
     pub from: SocketAddr,
@@ -541,6 +632,37 @@ pub struct SendInfo {
     ///
     /// [Pacing]: index.html#pacing
     pub at: Instant,
+
+    /// The ECN bits to set in the IP header of the packet.
+    ///
+    /// Always [`EcnCodepoint::NotEct`] unless [`Config::enable_ecn()`] is
+    /// set. See [ECN] for more details.
+    ///
+    /// [ECN]: index.html#explicit-congestion-notification
+    pub ecn: EcnCodepoint,
+}
+
+impl SendInfo {
+    /// Creates the information for a packet to send from `from` to `to` at
+    /// `at`, with the ECN bits set to [`EcnCodepoint::NotEct`].
+    ///
+    /// quiche creates it in [`Connection::send()`]; this is for code that
+    /// needs one otherwise, such as tests.
+    ///
+    /// ```
+    /// let from = "127.0.0.1:1234".parse().unwrap();
+    /// let to = "127.0.0.1:4321".parse().unwrap();
+    /// let info = quiche::SendInfo::new(from, to, std::time::Instant::now());
+    /// assert_eq!(info.ecn, quiche::EcnCodepoint::NotEct);
+    /// ```
+    pub fn new(from: SocketAddr, to: SocketAddr, at: Instant) -> Self {
+        SendInfo {
+            from,
+            to,
+            at,
+            ecn: EcnCodepoint::NotEct,
+        }
+    }
 }
 
 /// The side of the stream to be shut down.
@@ -601,6 +723,9 @@ pub struct Config {
     pacing: bool,
     /// Send rate limit in Mbps
     max_pacing_rate: Option<u64>,
+
+    /// Whether to mark sent packets with ECT(0).
+    enable_ecn: bool,
 
     tx_cap_factor: f64,
 
@@ -682,6 +807,8 @@ impl Config {
             hystart: true,
             pacing: true,
             max_pacing_rate: None,
+
+            enable_ecn: false,
 
             tx_cap_factor: TX_CAP_FACTOR,
 
@@ -1242,6 +1369,23 @@ impl Config {
         self.max_pacing_rate = Some(v);
     }
 
+    /// Configures whether to use ECN (RFC 9000 13.4): mark sent packets, and
+    /// report the marks of received packets to the peer.
+    ///
+    /// The path is tested first, and marking stops if the path does not
+    /// carry the marks. Only the active path is marked, and it is tested
+    /// again when it changes. Only CUBIC and Reno mark packets: with BBR2,
+    /// marks are only reported. The mark to set on each datagram is in
+    /// [`SendInfo::ecn`], and the mark of each received datagram goes in
+    /// [`RecvInfo::ecn`]. See [ECN] for more details.
+    ///
+    /// The default value is `false`.
+    ///
+    /// [ECN]: index.html#explicit-congestion-notification
+    pub fn enable_ecn(&mut self, v: bool) {
+        self.enable_ecn = v;
+    }
+
     /// Configures whether to enable receiving DATAGRAM frames.
     ///
     /// When enabled, the `max_datagram_frame_size` transport parameter is set
@@ -1667,6 +1811,9 @@ where
     /// The number of tracked sent packets after which the connection is
     /// closed.
     max_outstanding_sent_packets: Option<NonZeroUsize>,
+
+    /// ECN sender state, for the active path (`None` when ECN is off).
+    ecn_sender: Option<ecn::EcnSender>,
 }
 
 /// Creates a new server-side connection.
@@ -2294,6 +2441,8 @@ impl<F: BufFactory> Connection<F> {
             max_amplification_factor: config.max_amplification_factor,
 
             max_outstanding_sent_packets: config.max_outstanding_sent_packets,
+
+            ecn_sender: config.enable_ecn.then(ecn::EcnSender::new),
         };
         if let Some(retry_cids) = retry_cids {
             conn.local_transport_params
@@ -2901,10 +3050,7 @@ impl<F: BufFactory> Connection<F> {
     /// loop {
     ///     let (read, from) = socket.recv_from(&mut buf).unwrap();
     ///
-    ///     let recv_info = quiche::RecvInfo {
-    ///         from,
-    ///         to: local,
-    ///     };
+    ///     let recv_info = quiche::RecvInfo::new(from, local);
     ///
     ///     let read = match conn.recv(&mut buf[..read], recv_info) {
     ///         Ok(v) => v,
@@ -3810,6 +3956,12 @@ impl<F: BufFactory> Connection<F> {
 
         self.pkt_num_spaces[epoch].recv_pkt_num.insert(pn);
 
+        // `info.ecn` is only used with ECN enabled, so that an application
+        // that does not know about it can't report counts by mistake.
+        if self.ecn_sender.is_some() {
+            self.pkt_num_spaces[epoch].record_ecn(info.ecn);
+        }
+
         self.pkt_num_spaces[epoch].recv_pkt_need_ack.push_item(pn);
 
         self.pkt_num_spaces[epoch].ack_elicited =
@@ -4086,6 +4238,10 @@ impl<F: BufFactory> Connection<F> {
             left = cmp::min(left, send_path.max_send_bytes);
         }
 
+        // One codepoint for the whole datagram, hence all coalesced packets
+        // get the same mark. They are all sent on `send_pid`.
+        let ecn = self.ecn_codepoint(send_pid);
+
         // Generate coalesced packets.
         while left > 0 {
             let (ty, written) = match self.send_single(
@@ -4135,6 +4291,10 @@ impl<F: BufFactory> Connection<F> {
             return Err(Error::Done);
         }
 
+        if let Some(sender) = self.ecn_sender.as_mut() {
+            sender.on_datagram_sent(ecn);
+        }
+
         if has_initial && left > 0 && done < MIN_CLIENT_INITIAL_LEN {
             let pad_len = cmp::min(left, MIN_CLIENT_INITIAL_LEN - done);
 
@@ -4152,9 +4312,34 @@ impl<F: BufFactory> Connection<F> {
             to: send_path.peer_addr(),
 
             at: send_path.recovery.get_packet_send_time(now),
+
+            ecn,
         };
 
         Ok((done, info))
+    }
+
+    /// The ECN codepoint to put on the next datagram sent on `send_pid`.
+    ///
+    /// Only the active path is marked. The peer's ECN counts are for the
+    /// whole packet number space, not per path, so if two paths were marked,
+    /// the marks of one could hide that the other clears them. Probes on
+    /// other paths are not marked (RFC 9000 Section 13.4.2).
+    ///
+    /// Packets are also only marked if the congestion controller of the path
+    /// responds to CE marks (RFC 9002 Section 7.1). It can change during the
+    /// handshake, so this is checked for every datagram.
+    fn ecn_codepoint(&self, send_pid: usize) -> EcnCodepoint {
+        let Some(sender) = self.ecn_sender.as_ref() else {
+            return EcnCodepoint::NotEct;
+        };
+
+        match self.paths.get(send_pid) {
+            Ok(path) if path.active() && path.recovery.supports_ecn() =>
+                sender.current_codepoint(),
+
+            _ => EcnCodepoint::NotEct,
+        }
     }
 
     fn send_single(
@@ -4223,6 +4408,7 @@ impl<F: BufFactory> Connection<F> {
         now: Instant, pkt_type: Type, bypass_cwnd: bool,
     ) -> Result<(Type, usize)> {
         let is_closing = self.local_error.is_some();
+        let ecn = self.ecn_codepoint(send_pid);
 
         let out_len = out.len();
 
@@ -4677,7 +4863,7 @@ impl<F: BufFactory> Connection<F> {
             let frame = frame::Frame::ACK {
                 ack_delay,
                 ranges: pkt_space.recv_pkt_need_ack.clone(),
-                ecn_counts: None, // sending ECN is not supported at this time
+                ecn_counts: pkt_space.ecn_counts,
             };
 
             // When a PING frame needs to be sent, avoid sending the ACK if
@@ -5617,7 +5803,12 @@ impl<F: BufFactory> Connection<F> {
             lost: 0,
             has_data: sent_pkt_has_data,
             is_pmtud_probe,
+            ecn,
         };
+
+        if let Some(sender) = self.ecn_sender.as_mut() {
+            sender.on_packet_sent(epoch, ecn);
+        }
 
         if in_flight && is_app_limited {
             path.recovery.delivery_rate_update_app_limited(true);
@@ -7316,6 +7507,8 @@ impl<F: BufFactory> Connection<F> {
                 if timer <= now {
                     trace!("{} loss detection timeout expired", self.trace_id);
 
+                    let pto_count = p.recovery.pto_count();
+
                     let OnLossDetectionTimeoutOutcome {
                         lost_packets,
                         lost_bytes,
@@ -7325,6 +7518,14 @@ impl<F: BufFactory> Connection<F> {
                         self.is_server,
                         &self.trace_id,
                     );
+
+                    // A PTO fired on the active path, rather than time
+                    // threshold loss detection.
+                    if p.active() && p.recovery.pto_count() > pto_count {
+                        if let Some(ecn_sender) = self.ecn_sender.as_mut() {
+                            ecn_sender.on_pto(p.recovery.pto_count());
+                        }
+                    }
 
                     self.lost_count += lost_packets;
                     self.lost_bytes += lost_bytes as u64;
@@ -8371,6 +8572,10 @@ impl<F: BufFactory> Connection<F> {
             if self.is_server {
                 self.handshake_confirmed = true;
 
+                if let Some(sender) = self.ecn_sender.as_mut() {
+                    sender.on_handshake_confirmed(self.next_pkt_num);
+                }
+
                 self.drop_epoch_state(packet::Epoch::Handshake, now);
             }
 
@@ -8553,7 +8758,10 @@ impl<F: BufFactory> Connection<F> {
             frame::Frame::Ping { .. } => (),
 
             frame::Frame::ACK {
-                ranges, ack_delay, ..
+                ranges,
+                ack_delay,
+                ecn_counts,
+                ..
             } => {
                 let ack_delay = ack_delay
                     .checked_mul(2_u64.pow(
@@ -8576,6 +8784,9 @@ impl<F: BufFactory> Connection<F> {
                     "ACK frames should always have at least one ack range",
                 );
 
+                // An ACK without ECN counts is checked as all zero.
+                let ecn_counts = ecn_counts.unwrap_or_default();
+
                 for (_, p) in self.paths.iter_mut() {
                     if self.pkt_num_spaces[epoch]
                         .largest_tx_pkt_num
@@ -8592,6 +8803,18 @@ impl<F: BufFactory> Connection<F> {
                         p.recovery.delivery_rate_update_app_limited(true);
                     }
 
+                    // Only the active path's packets are checked: packets of
+                    // an old path may still be acked, but they say nothing
+                    // about the active one.
+                    let ecn = match self.ecn_sender.as_mut() {
+                        Some(sender) if p.active() => Some(ecn::EcnAck {
+                            sender,
+                            counts: &ecn_counts,
+                        }),
+
+                        _ => None,
+                    };
+
                     let OnAckReceivedOutcome {
                         lost_packets,
                         lost_bytes,
@@ -8604,6 +8827,7 @@ impl<F: BufFactory> Connection<F> {
                         handshake_status,
                         now,
                         self.pkt_num_manager.skip_pn(),
+                        ecn,
                         &self.trace_id,
                     )?;
 
@@ -9104,6 +9328,10 @@ impl<F: BufFactory> Connection<F> {
 
                 self.handshake_confirmed = true;
 
+                if let Some(sender) = self.ecn_sender.as_mut() {
+                    sender.on_handshake_confirmed(self.next_pkt_num);
+                }
+
                 // Once the handshake is confirmed, we can drop Handshake keys.
                 self.drop_epoch_state(packet::Epoch::Handshake, now);
             },
@@ -9427,6 +9655,8 @@ impl<F: BufFactory> Connection<F> {
 
     /// Sets the path with identifier 'path_id' to be active.
     fn set_active_path(&mut self, path_id: usize, now: Instant) -> Result<()> {
+        let old_active_pid = self.paths.get_active_path_id().ok();
+
         if let Ok(old_active_path) = self.paths.get_active_mut() {
             for &e in packet::Epoch::epochs(
                 packet::Epoch::Initial..=packet::Epoch::Application,
@@ -9440,7 +9670,17 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        self.paths.set_active_path(path_id)
+        self.paths.set_active_path(path_id)?;
+
+        // ECN is validated for each new active path (RFC 9000 Section
+        // 13.4.2).
+        if old_active_pid != Some(path_id) {
+            if let Some(sender) = self.ecn_sender.as_mut() {
+                sender.restart(self.next_pkt_num);
+            }
+        }
+
+        Ok(())
     }
 
     /// Handles potential connection migration.
@@ -9900,6 +10140,7 @@ mod buffers;
 mod cid;
 mod crypto;
 mod dgram;
+mod ecn;
 mod error;
 #[cfg(feature = "ffi")]
 mod ffi;
