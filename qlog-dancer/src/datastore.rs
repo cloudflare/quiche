@@ -683,6 +683,34 @@ impl Datastore {
         }
     }
 
+    fn record_netlog_upload(&mut self, stream_id: u64, time: f64, length: u64) {
+        self.sent_data_frames
+            .entry(stream_id)
+            .or_default()
+            .push((time, length));
+        self.sent_data_frames_count_based
+            .entry(stream_id)
+            .or_default()
+            .push((self.total_sent_data_frame_count, length));
+        self.total_sent_data_frame_count += 1;
+        self.largest_data_frame_tx_length_global =
+            self.largest_data_frame_tx_length_global.max(length);
+
+        let total = self.sent_data_cumulative_max.entry(stream_id).or_default();
+        *total += length;
+        self.sent_data_cumulative
+            .entry(stream_id)
+            .or_default()
+            .push((time, *total));
+        let transferred = *total;
+
+        let req = self.get_or_insert_http_req(stream_id);
+        req.time_first_data_tx.get_or_insert(time);
+        req.time_last_data_tx = Some(time);
+        req.time_data_tx_set.push((time, length));
+        req.client_transferred_bytes = NaOption::new(Some(transferred));
+    }
+
     fn consume_netlog_h3(
         &mut self, session_start_time: u64, ev_hdr: &netlog::EventHeader,
         ev: &h3::Event, h3_session_requests: Option<&Vec<ReqOverH3>>,
@@ -794,8 +822,11 @@ impl Datastore {
                 )
             },
 
-            // TODO: add support for logging HTTP/2 sending
-            Http3DataSent(_) => (),
+            Http3DataSent(e) => self.record_netlog_upload(
+                e.params.stream_id,
+                rel_event_time,
+                e.params.payload_length,
+            ),
         }
     }
 
@@ -940,71 +971,15 @@ impl Datastore {
             },
 
             Http2SessionSendData(e) => {
-                let req = self.get_or_insert_http_req(e.params.stream_id as u64);
-
-                req.time_first_data_tx.get_or_insert(rel_event_time);
-
-                let _ = req.time_last_data_tx.insert(rel_event_time);
-
-                let length = e.params.size as u64;
-                req.time_data_tx_set.push((rel_event_time, length));
-                self.largest_data_frame_tx_length_global = std::cmp::max(
-                    self.largest_data_frame_tx_length_global,
-                    length,
+                self.record_netlog_upload(
+                    e.params.stream_id as u64,
+                    rel_event_time,
+                    e.params.size as u64,
                 );
-
-                let s = self
-                    .sent_data_frames
-                    .entry(e.params.stream_id as u64)
-                    .or_default();
-
-                s.push((rel_event_time, e.params.size as u64));
-
-                let s = self
-                    .sent_data_frames_count_based
-                    .entry(e.params.stream_id as u64)
-                    .or_default();
-                s.push((self.total_sent_data_frame_count, e.params.size as u64));
-
-                self.total_sent_data_frame_count += 1;
-
-                // counterintuitively, reduces our local send window
-                let s = self
-                    .h2_send_window_updates_balanced
+                self.h2_send_window_updates_balanced
                     .entry(e.params.stream_id)
-                    .or_default();
-                s.push((rel_event_time, -(e.params.size as i32)));
-
-                let s = self
-                    .sent_data_cumulative
-                    .entry(e.params.stream_id as u64)
-                    .or_default();
-
-                let sent_data_cumulative = if let Some(last) = s.last() {
-                    last.1 + e.params.size as u64
-                } else {
-                    // insert a 0'th point
-                    e.params.size as u64
-                };
-
-                s.push((rel_event_time, sent_data_cumulative));
-
-                let s = self
-                    .sent_data_cumulative_max
-                    .entry(e.params.stream_id as u64)
-                    .or_default();
-
-                *s = std::cmp::max(*s, sent_data_cumulative);
-
-                let s = self
-                    .http_requests
-                    .entry(e.params.stream_id as u64)
-                    .or_default();
-
-                s.client_transferred_bytes = std::cmp::max(
-                    s.client_transferred_bytes,
-                    NaOption::new(Some(sent_data_cumulative)),
-                );
+                    .or_default()
+                    .push((rel_event_time, -(e.params.size as i32)));
             },
 
             // counterintuitively, updates our local send window
@@ -1746,6 +1721,40 @@ pub struct ReqOverH3 {
 }
 
 pub type RequestOverH3Map = BTreeMap<i64, Vec<ReqOverH3>>;
+
+#[test]
+fn netlog_h3_upload_tracks_each_stream() {
+    let mut ds = Datastore::default();
+    for (time, id, length) in [(110, 0, 400), (115, 4, 0), (120, 0, 600)] {
+        let header = netlog::EventHeader {
+            ty_string: "HTTP3_DATA_SENT".into(),
+            time_num: time,
+            ..Default::default()
+        };
+        let record = serde_json::json!({
+            "params": {"stream_id": id, "payload_length": length}
+        });
+        let Some(netlog::Event::H3(event)) =
+            netlog::parse_event(&header, record.to_string().as_bytes())
+        else {
+            panic!("expected an HTTP/3 event");
+        };
+        ds.consume_netlog_h3(100, &header, &event, None);
+    }
+    ds.hydrate_http_requests();
+
+    let req = &ds.http_requests[&0];
+    assert_eq!(req.client_transferred_bytes.inner, Some(1000));
+    assert_eq!(req.avg_upload_rate.inner, Some(0.8));
+    assert_eq!(req.time_data_tx_set, [(10.0, 400), (20.0, 600)]);
+    assert_eq!(ds.sent_data_frames[&0], req.time_data_tx_set);
+    assert_eq!(ds.sent_data_frames_count_based[&0], [(0, 400), (2, 600)]);
+    assert_eq!(ds.sent_data_cumulative[&0], [(10.0, 400), (20.0, 1000)]);
+    assert_eq!(ds.sent_data_cumulative_max[&0], 1000);
+    assert_eq!(ds.http_requests[&4].client_transferred_bytes.inner, Some(0));
+    assert_eq!(ds.largest_data_frame_tx_length_global, 600);
+    assert!(ds.h2_send_window_updates_balanced.is_empty());
+}
 
 pub fn with_netlog_reader<R: std::io::BufRead>(
     reader: &mut R, hostname_filter: HashSet<String>,
