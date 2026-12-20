@@ -95,7 +95,10 @@ impl FlowControl {
     pub fn should_update_max_data(&self) -> bool {
         let available_window = self.max_data - self.consumed;
 
-        available_window < (self.window / 2)
+        // Compare against half of the window without integer division, so
+        // that a window of one byte (where `window / 2` is 0) still asks for
+        // more credit once that byte has been consumed.
+        available_window.saturating_mul(2) < self.window
     }
 
     /// Returns the new max_data limit.
@@ -160,6 +163,30 @@ mod tests {
         assert!(!fc.should_update_max_data());
 
         fc.add_consumed(10);
+        assert!(fc.should_update_max_data());
+    }
+
+    #[test]
+    fn should_update_max_data_one_byte_window() {
+        let mut fc = FlowControl::new(1, 1, 1);
+
+        assert!(!fc.should_update_max_data());
+
+        fc.add_consumed(1);
+        assert!(fc.should_update_max_data());
+        assert_eq!(fc.max_data_next(), 2);
+    }
+
+    #[test]
+    fn should_update_max_data_odd_window() {
+        let mut fc = FlowControl::new(3, 3, 3);
+
+        // Two bytes still available out of three: more than half.
+        fc.add_consumed(1);
+        assert!(!fc.should_update_max_data());
+
+        // One byte available out of three: less than half.
+        fc.add_consumed(1);
         assert!(fc.should_update_max_data());
     }
 
