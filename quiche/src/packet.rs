@@ -358,6 +358,10 @@ impl<'a> Header<'a> {
         let first = b.get_u8()?;
 
         if !Header::is_long(first) {
+            if first & FIXED_BIT == 0 {
+                return Err(Error::InvalidPacket);
+            }
+
             // Decode short header.
             let dcid = b.get_bytes(dcid_len)?;
 
@@ -376,6 +380,10 @@ impl<'a> Header<'a> {
 
         // Decode long header.
         let version = b.get_u32()?;
+
+        if crate::version_is_supported(version) && first & FIXED_BIT == 0 {
+            return Err(Error::InvalidPacket);
+        }
 
         let ty = if version == 0 {
             Type::VersionNegotiation
@@ -1203,7 +1211,7 @@ mod tests {
     fn initial() {
         let hdr = Header {
             ty: Type::Initial,
-            version: 0xafafafaf,
+            version: crate::PROTOCOL_VERSION,
             dcid: vec![0xba, 0xba, 0xba, 0xba, 0xba, 0xba, 0xba, 0xba, 0xba]
                 .into(),
             scid: vec![0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb].into(),
@@ -1221,6 +1229,10 @@ mod tests {
 
         let mut b = octets::OctetsMut::with_slice(&mut d);
         assert_eq!(Header::from_bytes(&mut b, 9).unwrap(), hdr);
+
+        d[0] &= !FIXED_BIT;
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+        assert_eq!(Header::from_bytes(&mut b, 9), Err(Error::InvalidPacket));
     }
 
     #[test]
@@ -1304,6 +1316,10 @@ mod tests {
 
         let mut b = octets::OctetsMut::with_slice(&mut d);
         assert_eq!(Header::from_bytes(&mut b, 9).unwrap(), hdr);
+
+        d[0] &= !FIXED_BIT;
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+        assert_eq!(Header::from_bytes(&mut b, 9).unwrap(), hdr);
     }
 
     #[test]
@@ -1352,6 +1368,10 @@ mod tests {
 
         let mut b = octets::OctetsMut::with_slice(&mut d);
         assert_eq!(Header::from_bytes(&mut b, 9).unwrap(), hdr);
+
+        d[0] &= !FIXED_BIT;
+        let mut b = octets::OctetsMut::with_slice(&mut d);
+        assert_eq!(Header::from_bytes(&mut b, 9), Err(Error::InvalidPacket));
     }
 
     #[test]
