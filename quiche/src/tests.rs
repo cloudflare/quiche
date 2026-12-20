@@ -14921,6 +14921,118 @@ fn connect_custom_client_dcid_too_short() {
     assert_eq!(client.err().unwrap(), Error::InvalidDcidInitialization);
 }
 
+/// A qlog writer that keeps its output after the connection drops the
+/// streamer, which happens when the connection is closed.
+#[cfg(feature = "qlog")]
+#[derive(Clone, Default)]
+struct SharedQlogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(feature = "qlog")]
+impl std::io::Write for SharedQlogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns every `connection_closed` event in a qlog written to `buf`.
+#[cfg(feature = "qlog")]
+fn qlog_connection_closed_events(
+    buf: &SharedQlogBuf,
+) -> Vec<qlog::events::quic::ConnectionClosed> {
+    use qlog::reader::QlogSeqReader;
+
+    let bytes = buf.0.lock().unwrap().clone();
+    let reader = QlogSeqReader::new(Box::new(std::io::BufReader::new(
+        std::io::Cursor::new(bytes),
+    )))
+    .unwrap();
+
+    reader
+        .filter_map(|event| match event {
+            qlog::reader::Event::Qlog(event) => match event.data {
+                EventData::QuicConnectionClosed(cc) => Some(cc),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "qlog")]
+#[test]
+fn qlog_idle_timeout_close_trigger() {
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+
+    let buf = SharedQlogBuf::default();
+    pipe.server.set_qlog(
+        Box::new(buf.clone()),
+        "test qlog".to_string(),
+        "test qlog description".to_string(),
+    );
+
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert!(pipe.server.local_error().is_none());
+    assert!(pipe.server.peer_error().is_none());
+
+    // Make the idle timer expire now.
+    pipe.server.idle_timer = Some(Instant::now());
+    pipe.server.on_timeout();
+
+    assert!(pipe.server.is_closed());
+    assert!(pipe.server.is_timed_out());
+
+    let events = qlog_connection_closed_events(&buf);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].trigger,
+        Some(qlog::events::quic::ConnectionClosedTrigger::IdleTimeout)
+    );
+    assert_eq!(events[0].reason.as_deref(), Some("Idle timeout"));
+    assert_eq!(events[0].initiator, Some(TransportInitiator::Local));
+}
+
+#[cfg(feature = "qlog")]
+#[test]
+fn qlog_idle_timeout_during_handshake_close_trigger() {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+
+    let qlog_buf = SharedQlogBuf::default();
+    pipe.client.set_qlog(
+        Box::new(qlog_buf.clone()),
+        "test qlog".to_string(),
+        "test qlog description".to_string(),
+    );
+
+    // Client sends its Initial, so the idle timer is armed, but the
+    // handshake never completes.
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    assert!(len > 0);
+    assert!(!pipe.client.is_established());
+
+    pipe.client.idle_timer = Some(Instant::now());
+    pipe.client.on_timeout();
+
+    assert!(pipe.client.is_closed());
+    assert!(pipe.client.is_timed_out());
+
+    let events = qlog_connection_closed_events(&qlog_buf);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].trigger,
+        Some(qlog::events::quic::ConnectionClosedTrigger::HandshakeTimeout)
+    );
+    assert_eq!(
+        events[0].reason.as_deref(),
+        Some("Failed to establish connection")
+    );
+}
+
 #[cfg(feature = "qlog")]
 #[test]
 fn server_qlog() {
