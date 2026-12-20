@@ -49,6 +49,7 @@ use crate::settings::Config;
 use datagram_socket::DatagramSocketRecv;
 use datagram_socket::DatagramSocketSend;
 use foundations::telemetry::log;
+use futures::future::BoxFuture;
 use quiche::ConnectionId;
 use quiche::Header;
 use quiche::MAX_CONN_ID_LEN;
@@ -176,6 +177,8 @@ where
     /// should be 0 outside of `poll_conn_map_commands`.
     conn_map_cmd_buf: Vec<ConnectionMapCommand>,
     accept_sink: mpsc::Sender<io::Result<InitialQuicConnection<Tx, M>>>,
+    /// Resolves once the app drops the accepting end of `accept_sink`.
+    accept_closed: BoxFuture<'static, ()>,
     metrics: M,
     #[cfg(target_os = "linux")]
     udp_drop_count: u32,
@@ -212,6 +215,10 @@ where
     ) -> (Self, ConnStream<Tx, M>) {
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let (accept_sink, accept_stream) = mpsc::channel(config.listen_backlog);
+        let accept_closed = {
+            let accept_sink = accept_sink.clone();
+            Box::pin(async move { accept_sink.closed().await })
+        };
         let (conn_map_cmd_tx, conn_map_cmd_rx) = mpsc::unbounded_channel();
 
         #[cfg(apple_fast)]
@@ -237,6 +244,7 @@ where
                 conn_map_cmd_rx,
                 conn_map_cmd_buf: Vec::with_capacity(4),
                 accept_sink,
+                accept_closed,
                 #[cfg(target_os = "linux")]
                 udp_drop_count: 0,
                 #[cfg(target_os = "linux")]
@@ -875,7 +883,9 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         loop {
             // First, check whether the app stopped accepting connections.
-            if self.shutdown_tx.is_some() && self.accept_sink.is_closed() {
+            if self.shutdown_tx.is_some() &&
+                self.accept_closed.as_mut().poll(cx).is_ready()
+            {
                 self.shutdown_tx = None;
             }
 

@@ -198,20 +198,20 @@ impl<'s> SocketCapabilitiesBuilder<'s> {
         }
     }
 
-    /// Enables [`UDP_SEGMENT`](https://man7.org/linux/man-pages/man7/udp.7.html),
+    /// Checks for [`UDP_SEGMENT`](https://man7.org/linux/man-pages/man7/udp.7.html),
     /// a generic segmentation offload (GSO).
     ///
     /// GSO improves transmit performance by treating multiple sequential UDP
     /// packets as a single entity in the kernel. Segmentation into
-    /// individual packets happens in the NIC, if it supports GSO. The
-    /// parameter specifies the packet size.
+    /// individual packets happens in the NIC, if it supports GSO.
+    ///
+    /// The socket's default segment size is left at 0, so only sends that
+    /// carry their own `UDP_SEGMENT` control message are segmented.
     pub fn gso(&mut self) -> io::Result<()> {
-        // Initialize GSO with the maximum segment size so later increases to
-        // `max_send_udp_payload_size` do not exceed the initial setting.
-        //
-        // https://elixir.bootlin.com/linux/v6.14.6/source/net/ipv4/udp.c#L2998
-        // https://elixir.bootlin.com/linux/v6.14.6/source/include/vdso/limits.h#L5
-        setsockopt(&self.socket.as_fd(), UdpGsoSegment, &(u16::MAX as i32))?;
+        // A nonzero default applies to every send. On a route that can't
+        // segment (no checksum offload before Linux 6.11, or IPsec), the
+        // kernel then fails every send with EIO, single datagrams included.
+        setsockopt(&self.socket.as_fd(), UdpGsoSegment, &0)?;
         self.cap.has_gso = true;
         Ok(())
     }

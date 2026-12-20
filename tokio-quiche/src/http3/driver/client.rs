@@ -76,7 +76,8 @@ pub type ClientRequestSender = RequestSender<ClientH3Command, NewClientRequest>;
 #[derive(Debug)]
 pub struct NewClientRequest {
     /// A user-defined identifier to match [`ClientH3Event::NewOutboundRequest`]
-    /// to its original [`NewClientRequest`]. This ID is not used anywhere else.
+    /// or [`ClientH3Event::OutboundRequestFailed`] to its original
+    /// [`NewClientRequest`]. This ID is not used anywhere else.
     pub request_id: u64,
     /// The [`h3::Header`]s that make up this request.
     pub headers: Vec<h3::Header>,
@@ -95,6 +96,12 @@ pub enum ClientH3Event {
         stream_id: u64,
         request_id: u64,
     },
+    /// The request with the given `request_id` was not sent to the peer
+    /// because of `error`. The connection stays open.
+    OutboundRequestFailed {
+        request_id: u64,
+        error: H3ConnectionError,
+    },
 }
 
 impl From<H3Event> for ClientH3Event {
@@ -109,7 +116,9 @@ pub enum ClientH3Command {
     Core(H3Command),
     /// Send a new HTTP request over the [`quiche::h3::Connection`]. The driver
     /// will allocate a stream ID and report it back to the controller via
-    /// [`ClientH3Event::NewOutboundRequest`].
+    /// [`ClientH3Event::NewOutboundRequest`]. A request blocked while the
+    /// retry backlog is full is reported via
+    /// [`ClientH3Event::OutboundRequestFailed`] instead.
     ClientRequest(NewClientRequest),
 }
 
@@ -154,6 +163,11 @@ struct PendingClientRequest {
 /// stream credit or flow-control window within a few milliseconds.
 const BLOCKED_RETRY_DELAY: Duration = Duration::from_millis(5);
 
+/// Maximum number of requests waiting in `queued_requests` for a retry.
+/// Further blocked requests fail with [`h3::Error::RequestCancelled`] via
+/// [`ClientH3Event::OutboundRequestFailed`].
+pub(crate) const MAX_QUEUED_REQUEST_BACKLOG: usize = 250;
+
 pub struct ClientHooks {
     /// Mapping from stream IDs to the associated [`PendingClientRequest`].
     pending_requests: BTreeMap<u64, PendingClientRequest>,
@@ -196,7 +210,9 @@ impl ClientHooks {
     ///
     /// If the connection temporarily cannot open a new stream (`StreamBlocked`
     /// or `StreamLimit`), the request is pushed onto `queued_requests` and
-    /// will be retried after [`BLOCKED_RETRY_DELAY`].
+    /// will be retried after [`BLOCKED_RETRY_DELAY`]. Once
+    /// [`MAX_QUEUED_REQUEST_BACKLOG`] requests are queued, the request is
+    /// failed instead.
     fn initiate_request(
         driver: &mut H3Driver<Self>, qconn: &mut QuicheConnection,
         request: NewClientRequest,
@@ -210,6 +226,25 @@ impl ClientHooks {
         ) {
             Ok(id) => id,
             Err(ref err) if Self::is_retriable_send_error(err) => {
+                if driver.hooks.queued_requests.len() >=
+                    MAX_QUEUED_REQUEST_BACKLOG
+                {
+                    log::warn!(
+                        "send_request blocked and retry backlog full, failing request";
+                        "request_id" => request.request_id,
+                        "error" => %err,
+                    );
+                    let _ = driver.h3_event_sender.send(
+                        ClientH3Event::OutboundRequestFailed {
+                            request_id: request.request_id,
+                            error: H3ConnectionError::H3(
+                                h3::Error::RequestCancelled,
+                            ),
+                        },
+                    );
+                    return Ok(());
+                }
+
                 log::debug!(
                     "send_request blocked, queuing for retry";
                     "request_id" => request.request_id,

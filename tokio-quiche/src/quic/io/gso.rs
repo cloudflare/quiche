@@ -227,6 +227,42 @@ pub async fn send_to(
     }
 }
 
+/// Sends `send_buf` as separate datagrams of `segment_size` bytes, each
+/// without a segment size.
+///
+/// Returns the bytes sent before the first failed datagram, or the error if
+/// the first one fails.
+#[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_unsegmented(
+    socket: &tokio::net::UdpSocket, to: SocketAddr, from: Option<SocketAddr>,
+    send_buf: &[u8], segment_size: usize, tx_time: Option<Instant>,
+    dscp: Option<Dscp>, would_block_metric: Counter,
+    send_to_wouldblock_duration_s: TimeHistogram,
+) -> io::Result<usize> {
+    let mut sent = 0;
+    for dgram in send_buf.chunks(segment_size.max(1)) {
+        match send_to(
+            socket,
+            to,
+            from,
+            dgram,
+            None,
+            tx_time,
+            dscp,
+            would_block_metric.clone(),
+            send_to_wouldblock_duration_s.clone(),
+        )
+        .await
+        {
+            Ok(n) => sent += n,
+            Err(e) if sent == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(sent)
+}
+
 /// Sends `send_buf` on the connected `socket` as datagrams of `segment_size`
 /// bytes, batched with `sendmsg_x`.
 #[cfg(all(apple_fast, not(feature = "fuzzing")))]
@@ -479,6 +515,38 @@ pub(crate) mod test {
         .await
         .unwrap();
         assert_eq!(bytes, buf.len());
+    }
+
+    #[tokio::test]
+    async fn unsegmented_send_splits_the_buffer() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let metrics = DefaultMetrics;
+
+        let buf: Vec<u8> = (0..2500).map(|i| i as u8).collect();
+        let sent = send_unsegmented(
+            &sender,
+            receiver.local_addr().unwrap(),
+            None,
+            &buf,
+            1200,
+            None,
+            None,
+            metrics.write_errors(QuicWriteError::WouldBlock),
+            metrics.send_to_wouldblock_duration_s(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, buf.len());
+
+        let mut dgram = [0u8; 2048];
+        for expected in buf.chunks(1200) {
+            let len = timeout(Duration::from_secs(2), receiver.recv(&mut dgram))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&dgram[..len], expected);
+        }
     }
 
     #[tokio::test]
