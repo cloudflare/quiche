@@ -7290,8 +7290,10 @@ impl<F: BufFactory> Connection<F> {
             if timer <= now {
                 trace!("{} idle timeout expired", self.trace_id);
 
-                self.mark_closed();
+                // Set `timed_out` first so that the qlog event emitted by
+                // `mark_closed()` records the idle timeout as the trigger.
                 self.timed_out = true;
+                self.mark_closed();
                 return;
             }
         }
