@@ -4791,8 +4791,10 @@ impl<F: BufFactory> Connection<F> {
                     ack_eliciting = true;
                     in_flight = true;
                 } else {
-                    // If there are other pending PATH_RESPONSE, don't lose them
-                    // now.
+                    // The response doesn't fit in this packet. Keep the
+                    // challenge, and the ones queued after it, for a later
+                    // packet.
+                    path.requeue_received_challenge(challenge);
                     break;
                 }
             }
