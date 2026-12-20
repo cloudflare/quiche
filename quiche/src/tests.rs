@@ -3497,6 +3497,78 @@ fn path_challenge(
 }
 
 #[rstest]
+fn path_response_kept_when_it_does_not_fit(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let data = [0xba; 8];
+    let challenge = [frame::Frame::PathChallenge { data }];
+
+    // Delivers a PATH_CHALLENGE from the client to the server.
+    fn deliver_challenge(
+        pipe: &mut test_utils::Pipe, challenge: &[frame::Frame],
+    ) {
+        let mut buf = [0; 65535];
+        let len = test_utils::encode_pkt(
+            &mut pipe.client,
+            Type::Short,
+            challenge,
+            &mut buf,
+        )
+        .unwrap();
+
+        let path = pipe.server.paths.get_active().unwrap();
+        let info = RecvInfo {
+            to: path.local_addr(),
+            from: path.peer_addr(),
+        };
+        pipe.server.recv(&mut buf[..len], info).unwrap();
+    }
+
+    let mut buf = [0; 65535];
+
+    // Measure the server's reply when there is room for it: an ACK and the
+    // PATH_RESPONSE.
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    deliver_challenge(&mut pipe, &challenge);
+
+    let (full_len, _) = pipe.server.send(&mut buf).unwrap();
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..full_len]).unwrap();
+    assert!(frames.contains(&frame::Frame::PathResponse { data }));
+
+    // Same exchange, but the first packet is one byte too short for the
+    // PATH_RESPONSE.
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    deliver_challenge(&mut pipe, &challenge);
+
+    let (len, _) = pipe.server.send(&mut buf[..full_len - 1]).unwrap();
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+    assert!(!frames.contains(&frame::Frame::PathResponse { data }));
+
+    // The challenge is still queued, and the next packet answers it.
+    assert!(pipe
+        .server
+        .paths
+        .get_active()
+        .unwrap()
+        .has_received_challenges());
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+    assert!(frames.contains(&frame::Frame::PathResponse { data }));
+    assert!(!pipe
+        .server
+        .paths
+        .get_active()
+        .unwrap()
+        .has_received_challenges());
+}
+
+#[rstest]
 /// Simulates reception of an early 1-RTT packet on the server, by
 /// delaying the client's Handshake packet that completes the handshake.
 fn early_1rtt_packet(

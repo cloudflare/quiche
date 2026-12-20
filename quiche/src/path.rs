@@ -532,6 +532,16 @@ impl Path {
         self.received_challenges.pop_front()
     }
 
+    /// Puts back a challenge taken with [`pop_received_challenge()`] whose
+    /// PATH_RESPONSE could not be written, so that it is answered in a later
+    /// packet instead of being dropped.
+    ///
+    /// [`pop_received_challenge()`]: Path::pop_received_challenge
+    #[inline]
+    pub fn requeue_received_challenge(&mut self, data: [u8; 8]) {
+        self.received_challenges.push_front(data);
+    }
+
     pub fn on_loss_detection_timeout(
         &mut self, handshake_status: HandshakeStatus, now: Instant,
         is_server: bool, trace_id: &str,
