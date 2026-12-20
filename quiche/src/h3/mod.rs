@@ -1949,7 +1949,7 @@ impl Connection {
         // While body is being received, the stream is marked as finished only
         // when all data is read by the application.
         if conn.stream_finished(stream_id) {
-            self.process_finished_stream(stream_id);
+            self.process_finished_stream(conn, stream_id)?;
         }
 
         if total == 0 {
@@ -2190,7 +2190,7 @@ impl Connection {
             };
 
             if conn.stream_finished(s) {
-                self.process_finished_stream(s);
+                self.process_finished_stream(conn, s)?;
             }
 
             // TODO: check if stream is completed so it can be freed
@@ -2900,12 +2900,15 @@ impl Connection {
                     // as qlog events, so only do it for finished streams,
                     // which include all reset streams.
                     if conn.stream_finished(stream_id) {
-                        if let Err(crate::Error::StreamReset(e)) =
-                            conn.stream_recv(stream_id, &mut [])
-                        {
-                            return Err(Error::TransportError(
-                                crate::Error::StreamReset(e),
-                            ));
+                        match conn.stream_recv(stream_id, &mut []) {
+                            Err(crate::Error::StreamReset(e)) =>
+                                return Err(Error::TransportError(
+                                    crate::Error::StreamReset(e),
+                                )),
+
+                            Ok((_, true)) => stream.set_fin_read(),
+
+                            _ => (),
                         }
                     }
 
@@ -2969,19 +2972,37 @@ impl Connection {
         Err(Error::Done)
     }
 
-    fn process_finished_stream(&mut self, stream_id: u64) {
+    fn process_finished_stream<F: BufFactory>(
+        &mut self, conn: &mut super::Connection<F>, stream_id: u64,
+    ) -> Result<()> {
         let stream = match self.streams.get_mut(&stream_id) {
             Some(v) => v,
 
-            None => return,
+            None => return Ok(()),
         };
 
         if stream.state() == stream::State::Finished {
-            return;
+            return Ok(());
         }
 
         match stream.ty() {
             Some(stream::Type::Request) | Some(stream::Type::Push) => {
+                // A stream that ends in the middle of a frame is a connection
+                // error, rather than a complete message, but only when h3
+                // itself read the stream's fin. A reset is reported as
+                // `StreamReset`, not as a fin, and a stream the application
+                // stopped reading never has its fin read, so neither closes
+                // the connection.
+                if stream.ended_mid_frame() && stream.fin_read() {
+                    conn.close(
+                        true,
+                        Error::FrameError.to_wire(),
+                        b"Stream ended in the middle of a frame.",
+                    )?;
+
+                    return Err(Error::FrameError);
+                }
+
                 stream.finished();
 
                 self.finished_streams.push_back(stream_id);
@@ -2995,6 +3016,8 @@ impl Connection {
             Some(stream::Type::QpackEncoder) |
             Some(stream::Type::QpackDecoder) => (),
         };
+
+        Ok(())
     }
 
     fn finish_local_stream<F: BufFactory>(
@@ -8241,9 +8264,276 @@ mod tests {
 
         s.advance().ok();
 
-        assert_eq!(s.poll_client(), Ok((stream, Event::Data)));
-        assert_eq!(s.poll_client(), Ok((stream, Event::Finished)));
-        assert_eq!(s.poll_client(), Err(Error::Done));
+        // The stream ended before the DATA frame did, which is a connection
+        // error of type H3_FRAME_ERROR (RFC 9114 section 7.1).
+        assert_eq!(s.poll_client(), Err(Error::FrameError));
+        assert_eq!(
+            s.pipe
+                .client
+                .local_error()
+                .map(|e| (e.is_app, e.error_code)),
+            Some((true, WireErrorCode::FrameError as u64))
+        );
+    }
+
+    #[test]
+    /// A FIN that cuts off a DATA frame is reported when the application reads
+    /// the body, instead of ending the message.
+    fn fin_mid_data_frame_recv_body() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // A DATA frame that announces 10 bytes, but carries 3.
+        let data = [0x00, 0x0a, b'a', b'b', b'c'];
+        s.send_arbitrary_stream_data_client(&data, stream, true)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Ok((stream, Event::Data)));
+
+        let mut buf = [0; 64];
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Err(Error::FrameError)
+        );
+        assert_eq!(
+            s.pipe
+                .server
+                .local_error()
+                .map(|e| (e.is_app, e.error_code)),
+            Some((true, WireErrorCode::FrameError as u64))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::headers_payload(&[0x01, 0x0a, 0x00, 0x00, 0xd1])]
+    #[case::frame_type(&[0x40])]
+    #[case::frame_length(&[0x00, 0x40])]
+    #[case::missing_payload(&[0x01, 0x05])]
+    #[case::unknown_frame_payload(&[0x21, 0x0a, 0x61, 0x62, 0x63])]
+    /// A FIN anywhere inside a frame is a connection error, not the end of the
+    /// request.
+    fn fin_mid_frame(#[case] bytes: &[u8]) {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        s.send_arbitrary_stream_data_client(bytes, stream, true)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Err(Error::FrameError));
+        assert_eq!(
+            s.pipe
+                .server
+                .local_error()
+                .map(|e| (e.is_app, e.error_code)),
+            Some((true, WireErrorCode::FrameError as u64))
+        );
+    }
+
+    #[test]
+    /// A reset that arrives after `recv_body()` started reading the next frame
+    /// is reported as a reset, not as a FRAME_ERROR.
+    fn reset_mid_frame_after_recv_body() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // A complete DATA frame, followed by the type of another frame.
+        let data = [0x00, 0x03, b'a', b'b', b'c', 0x00];
+        s.send_arbitrary_stream_data_client(&data, stream, false)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Ok((stream, Event::Data)));
+
+        let mut buf = [0; 64];
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Ok(3)
+        );
+
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Write, 42)
+            .unwrap();
+        s.advance().ok();
+
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Err(Error::Done)
+        );
+        assert_eq!(s.poll_server(), Ok((stream, Event::Reset(42))));
+        assert_eq!(s.pipe.server.local_error(), None);
+    }
+
+    #[test]
+    /// A FIN that arrives after the application shut down the read side of the
+    /// stream in the middle of a frame is not a FRAME_ERROR.
+    fn shutdown_read_mid_frame_then_fin() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // A DATA frame that announces 10 bytes, but carries 3 so far.
+        let data = [0x00, 0x0a, b'a', b'b', b'c'];
+        s.send_arbitrary_stream_data_client(&data, stream, false)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Ok((stream, Event::Data)));
+
+        let mut buf = [0; 64];
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Ok(3)
+        );
+
+        s.pipe
+            .server
+            .stream_shutdown(stream, crate::Shutdown::Read, 0x10b)
+            .unwrap();
+
+        // The client sends the rest of the frame and ends the stream.
+        s.send_arbitrary_stream_data_client(b"defghij", stream, true)
+            .unwrap();
+
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Err(Error::Done)
+        );
+        assert_eq!(s.pipe.server.local_error(), None);
+        assert_eq!(s.poll_server(), Ok((stream, Event::Finished)));
+    }
+
+    #[test]
+    /// A FIN that arrives after the application shut down the read side of the
+    /// stream in the middle of a frame, and after the transport collected the
+    /// stream, is not a FRAME_ERROR.
+    fn shutdown_read_mid_frame_collected_then_fin() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // The type of a DATA frame, without its length.
+        s.send_arbitrary_stream_data_client(&[0x00], stream, false)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Err(Error::Done));
+
+        // The server sends a complete response and stops reading the request.
+        s.send_response(stream, true).unwrap();
+
+        s.pipe
+            .server
+            .stream_shutdown(stream, crate::Shutdown::Read, 0x10c)
+            .unwrap();
+
+        // The client sends a complete DATA frame and ends the stream.
+        s.pipe
+            .client
+            .stream_send(stream, &[0x02, b'h', b'i'], true)
+            .unwrap();
+        s.advance().ok();
+        s.advance().ok();
+
+        // The transport collected the stream.
+        assert!(s.pipe.server.stream_closed(stream));
+        assert!(s.pipe.server.stream_finished(stream));
+
+        let mut buf = [0; 64];
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Err(Error::Done)
+        );
+        assert_eq!(s.pipe.server.local_error(), None);
+        assert_eq!(s.poll_server(), Ok((stream, Event::Finished)));
+    }
+
+    #[test]
+    /// A reset that arrives after the application shut down the read side of
+    /// the stream in the middle of a frame is not a FRAME_ERROR.
+    fn shutdown_read_mid_frame_then_reset() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let (stream, req) = s.send_request(false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // A DATA frame that announces 10 bytes, but carries 3 so far.
+        let data = [0x00, 0x0a, b'a', b'b', b'c'];
+        s.send_arbitrary_stream_data_client(&data, stream, false)
+            .unwrap();
+
+        assert_eq!(s.poll_server(), Ok((stream, Event::Data)));
+
+        let mut buf = [0; 64];
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Ok(3)
+        );
+
+        s.pipe
+            .server
+            .stream_shutdown(stream, crate::Shutdown::Read, 0x10b)
+            .unwrap();
+
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Write, 42)
+            .unwrap();
+        s.advance().ok();
+
+        assert_eq!(
+            s.server.recv_body(&mut s.pipe.server, stream, &mut buf),
+            Err(Error::Done)
+        );
+        assert_eq!(s.pipe.server.local_error(), None);
+        assert_eq!(s.poll_server(), Ok((stream, Event::Finished)));
     }
 
     /// The client shuts down the stream's write direction, the server
