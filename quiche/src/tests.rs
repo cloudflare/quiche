@@ -2206,6 +2206,41 @@ fn stream_flow_control_limit_uni(
 }
 
 #[rstest]
+fn flow_control_update_one_byte_window(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(1);
+    config.set_initial_max_stream_data_bidi_local(1);
+    config.set_initial_max_stream_data_bidi_remote(1);
+    config.set_max_connection_window(1);
+    config.set_max_stream_window(1);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // The client can send exactly one byte.
+    assert_eq!(pipe.client.stream_send(4, b"a", false), Ok(1));
+    assert_eq!(pipe.client.stream_capacity(4), Ok(0));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // The server reads that byte, which empties its one-byte window.
+    assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((1, false)));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // The server granted more stream and connection credit, so the client
+    // can send another byte without waiting for a BLOCKED frame.
+    assert_eq!(pipe.server.max_rx_data(), 2);
+    assert_eq!(pipe.client.stream_capacity(4), Ok(1));
+    assert_eq!(pipe.client.stream_send(4, b"b", false), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((1, false)));
+    assert_eq!(&buf[..1], b"b");
+}
+
+#[rstest]
 fn stream_flow_control_update(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
     #[values(true, false)] discard: bool,
