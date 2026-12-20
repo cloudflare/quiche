@@ -164,6 +164,9 @@ pub struct Stream {
     /// Whether a `Data` event has been triggered for this stream.
     data_event_triggered: bool,
 
+    /// Whether a read from the transport stream reached the fin.
+    fin_read: bool,
+
     /// The last `PRIORITY_UPDATE` frame encoded field value, if any.
     last_priority_update: Option<Vec<u8>>,
 
@@ -238,6 +241,8 @@ impl Stream {
 
             data_event_triggered: false,
 
+            fin_read: false,
+
             last_priority_update: None,
 
             headers_received_count: 0,
@@ -258,6 +263,31 @@ impl Stream {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// Returns true if the stream ended in the middle of a frame, i.e. the
+    /// frame type, length or payload received so far is incomplete.
+    pub(crate) fn ended_mid_frame(&self) -> bool {
+        match self.state {
+            State::FrameType => self.state_off > 0,
+
+            State::FramePayloadLen => true,
+
+            State::FramePayload | State::Data | State::SkipFramePayload =>
+                !self.state_buffer_complete(),
+
+            _ => false,
+        }
+    }
+
+    /// Returns true if a read from the transport stream reached the fin.
+    pub(crate) fn fin_read(&self) -> bool {
+        self.fin_read
+    }
+
+    /// Records that a read from the transport stream reached the fin.
+    pub(crate) fn set_fin_read(&mut self) {
+        self.fin_read = true;
     }
 
     /// Sets the stream's type and transitions to the next state.
@@ -591,6 +621,7 @@ impl Stream {
 
             match conn.stream_recv(stream_id, spare_buf) {
                 Ok((read, fin)) => {
+                    self.fin_read |= fin;
                     self.commit_state_buf_read(read);
 
                     if self.critical_stream_closed(fin) {
@@ -659,6 +690,8 @@ impl Stream {
 
         let read = match conn.stream_discard(self.id, len) {
             Ok((len, fin)) => {
+                self.fin_read |= fin;
+
                 if self.critical_stream_closed(fin) {
                     super::close_conn_critical_stream(conn)?;
                 }
@@ -862,6 +895,7 @@ impl Stream {
             },
         };
 
+        self.fin_read |= fin;
         self.state_off += len;
         debug_assert!(self.state_len >= self.state_off);
 
