@@ -359,6 +359,49 @@ fn varint_too_large() {
 }
 
 #[test]
+fn put_varint_with_len_value_fits() {
+    // The largest value that fits in each length is accepted.
+    for (len, max) in [
+        (1, 63),
+        (2, 16383),
+        (4, 1_073_741_823),
+        (8, 4_611_686_018_427_387_903),
+    ] {
+        let mut d = [0; 8];
+        let mut b = OctetsMut::with_slice(&mut d);
+        assert!(b.put_varint_with_len(max, len).is_ok());
+        assert_eq!(b.off(), len);
+
+        let mut b = Octets::with_slice(&d);
+        assert_eq!(b.get_varint(), Ok(max));
+    }
+
+    // A small value can still be written with a longer, non-minimal encoding.
+    let mut d = [0; 8];
+    let mut b = OctetsMut::with_slice(&mut d);
+    assert!(b.put_varint_with_len(5, 8).is_ok());
+    assert_eq!(&d, &[0xc0, 0, 0, 0, 0, 0, 0, 5]);
+}
+
+#[test]
+fn put_varint_with_len_value_too_large() {
+    // One more than the largest value that fits in each length is rejected,
+    // instead of being silently truncated into a different value.
+    for (len, too_big) in [
+        (1, 64),
+        (2, 16384),
+        (4, 1_073_741_824),
+        (8, 4_611_686_018_427_387_904),
+    ] {
+        let mut d = [0; 8];
+        let mut b = OctetsMut::with_slice(&mut d);
+        assert!(b.put_varint_with_len(too_big, len).is_err());
+        assert_eq!(b.off(), 0);
+        assert_eq!(&d, &[0; 8]);
+    }
+}
+
+#[test]
 fn put_u() {
     let mut d = [0; 18];
 

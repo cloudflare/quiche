@@ -540,10 +540,25 @@ impl<'a> OctetsMut<'a> {
 
     /// Writes an unsigned variable-length integer of the specified length, in
     /// network byte-order at the current offset and advances the buffer.
+    ///
+    /// Returns an error, without writing anything, if the buffer has less than
+    /// `len` bytes left or if `v` can't be represented in `len` bytes.
     pub fn put_varint_with_len(
         &mut self, v: u64, len: usize,
     ) -> Result<&mut [u8]> {
         if self.cap() < len {
+            return Err(BufferTooShortError);
+        }
+
+        // Make sure the value is not silently truncated into a different one.
+        let max = match len {
+            1 => 63,
+            2 => 16383,
+            4 => 1_073_741_823,
+            _ => MAX_VAR_INT,
+        };
+
+        if v > max {
             return Err(BufferTooShortError);
         }
 
