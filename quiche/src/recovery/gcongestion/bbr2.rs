@@ -466,6 +466,9 @@ struct BBRv2CongestionEvent {
 
     /// The congestion window prior to the processing of the ack/loss events.
     prior_cwnd: usize,
+    /// The minimum congestion window. The sender may always have this much in
+    /// flight, so a mode must not wait for less.
+    min_cwnd: usize,
     /// Total bytes inflight before the processing of the ack/loss events.
     prior_bytes_in_flight: usize,
 
@@ -498,12 +501,13 @@ struct BBRv2CongestionEvent {
 
 impl BBRv2CongestionEvent {
     fn new(
-        event_time: Instant, prior_cwnd: usize, prior_bytes_in_flight: usize,
-        is_probing_for_bandwidth: bool,
+        event_time: Instant, prior_cwnd: usize, min_cwnd: usize,
+        prior_bytes_in_flight: usize, is_probing_for_bandwidth: bool,
     ) -> Self {
         BBRv2CongestionEvent {
             event_time,
             prior_cwnd,
+            min_cwnd,
             prior_bytes_in_flight,
             is_probing_for_bandwidth,
             bytes_in_flight: 0,
@@ -715,6 +719,7 @@ impl CongestionControl for BBRv2 {
         let mut congestion_event = BBRv2CongestionEvent::new(
             event_time,
             self.cwnd,
+            self.cwnd_limits.min(),
             prior_in_flight,
             self.mode.is_probing_for_bandwidth(),
         );

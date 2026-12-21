@@ -875,6 +875,7 @@ mod tests {
         let mut event = BBRv2CongestionEvent::new(
             ack_time,
             prior_cwnd,
+            0,
             prior_in_flight,
             false,
         );
