@@ -944,6 +944,87 @@ fn crypto_limit(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) 
     );
 }
 
+/// Sends `msg` as post-handshake data, split in CRYPTO frames of at most
+/// `chunk` bytes, and returns the receiver's local error code.
+fn post_handshake_error(to_server: bool, msg: &[u8], chunk: usize) -> u64 {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let (sender, receiver) = if to_server {
+        (&mut pipe.client, &mut pipe.server)
+    } else {
+        (&mut pipe.server, &mut pipe.client)
+    };
+
+    let mut off = receiver.crypto_ctx[packet::Epoch::Application]
+        .crypto_stream
+        .recv
+        .off_front();
+
+    let frames: Vec<_> = msg
+        .chunks(chunk)
+        .map(|c| {
+            let data = RangeBuf::from(c, off, false);
+            off += c.len() as u64;
+            frame::Frame::Crypto { data }
+        })
+        .collect();
+
+    let written =
+        test_utils::encode_pkt(sender, Type::Short, &frames, &mut buf).unwrap();
+
+    assert_eq!(
+        test_utils::recv_send(receiver, &mut buf, written),
+        Err(Error::TlsFail)
+    );
+
+    receiver.local_error().unwrap().error_code
+}
+
+const CERT_REQ: &[u8] = &[
+    0x0d, 0x00, 0x00, 0x0c, 0x01, 0x01, 0x00, 0x08, 0x00, 0x0d, 0x00, 0x04, 0x00,
+    0x02, 0x08, 0x04,
+];
+
+const KEY_UPDATE: &[u8] = &[0x18, 0x00, 0x00, 0x01, 0x00];
+
+/// A valid NewSessionTicket (lifetime 60, no nonce, no extensions) with a
+/// 256-byte ticket, so that its length takes two bytes.
+fn ticket() -> Vec<u8> {
+    let hdr = [
+        0x04, 0x00, 0x01, 0x0d, 0, 0, 0, 0x3c, 0, 0, 0, 0, 0, 0x01, 0x00,
+    ];
+    [&hdr[..], &[0xaa; 256], &[0x00, 0x00]].concat()
+}
+
+/// Only a CertificateRequest that is the first post-handshake message that
+/// isn't a NewSessionTicket closes with PROTOCOL_VIOLATION; the rest keep
+/// the error of their TLS alert.
+#[rstest]
+#[case::cert_req(&[CERT_REQ], 0x0a)]
+#[case::ticket_then_cert_req(&[&ticket(), CERT_REQ], 0x0a)]
+#[case::cert_req_then_key_update(&[CERT_REQ, KEY_UPDATE], 0x0a)]
+#[case::key_update(&[KEY_UPDATE], 0x10a)]
+#[case::key_update_then_cert_req(&[KEY_UPDATE, CERT_REQ], 0x10a)]
+#[case::unknown_then_cert_req(&[&[0xfe, 0, 0, 0], CERT_REQ], 0x10a)]
+#[case::short_ticket_then_cert_req(&[&[0x04, 0, 0, 2, 0, 0], CERT_REQ], 0x132)]
+fn post_handshake_message_close_code(
+    #[case] msgs: &[&[u8]], #[case] error_code: u64,
+    #[values(1, 3, 16)] chunk: usize,
+) {
+    let msgs = msgs.concat();
+
+    assert_eq!(post_handshake_error(false, &msgs, chunk), error_code);
+}
+
+#[test]
+fn post_handshake_certificate_request_to_server_is_unexpected_message_alert() {
+    assert_eq!(post_handshake_error(true, CERT_REQ, 16), 0x10a);
+}
+
 #[rstest]
 fn limit_handshake_data(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
