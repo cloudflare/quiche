@@ -52,6 +52,10 @@ const TLS1_3_VERSION: u16 = 0x0304;
 const TLS_ALERT_ERROR: u64 = 0x100;
 const INTERNAL_ERROR: u64 = 0x01;
 
+const SSL3_MT_NEW_SESSION_TICKET: u8 = 4;
+const SSL3_MT_CERTIFICATE_REQUEST: u8 = 13;
+const SSL_AD_UNEXPECTED_MESSAGE: u64 = 10;
+
 #[allow(non_camel_case_types)]
 #[repr(transparent)]
 struct SSL_METHOD {
@@ -370,6 +374,47 @@ pub struct Handshake {
     /// SSL_process_quic_post_handshake should be called when whenever
     /// SSL_provide_quic_data is called to process the provided data.
     provided_data_outstanding: bool,
+    /// Tracks the framing of post-handshake messages.
+    post_hs_msgs: PostHandshakeMessages,
+}
+
+/// Finds the type of the first post-handshake message that is not a
+/// NewSessionTicket, as that is the one that BoringSSL rejects with an
+/// unexpected_message alert.
+#[derive(Default)]
+struct PostHandshakeMessages {
+    hdr: [u8; 4],
+    hdr_len: usize,
+    body_left: usize,
+    unexpected_type: Option<u8>,
+}
+
+impl PostHandshakeMessages {
+    fn feed(&mut self, mut buf: &[u8]) {
+        while self.unexpected_type.is_none() && !buf.is_empty() {
+            if self.body_left > 0 {
+                let len = std::cmp::min(self.body_left, buf.len());
+                self.body_left -= len;
+                buf = &buf[len..];
+                continue;
+            }
+
+            self.hdr[self.hdr_len] = buf[0];
+            self.hdr_len += 1;
+            buf = &buf[1..];
+
+            if self.hdr_len == self.hdr.len() {
+                if self.hdr[0] != SSL3_MT_NEW_SESSION_TICKET {
+                    self.unexpected_type = Some(self.hdr[0]);
+                }
+
+                self.body_left = usize::from(self.hdr[1]) << 16 |
+                    usize::from(self.hdr[2]) << 8 |
+                    usize::from(self.hdr[3]);
+                self.hdr_len = 0;
+            }
+        }
+    }
 }
 
 impl Handshake {
@@ -386,6 +431,7 @@ impl Handshake {
         Handshake {
             ptr,
             provided_data_outstanding: false,
+            post_hs_msgs: PostHandshakeMessages::default(),
         }
     }
 
@@ -540,6 +586,11 @@ impl Handshake {
         &mut self, level: crypto::Level, buf: &[u8],
     ) -> Result<()> {
         self.provided_data_outstanding = true;
+
+        if level == crypto::Level::OneRTT {
+            self.post_hs_msgs.feed(buf);
+        }
+
         let rc = unsafe {
             SSL_provide_quic_data(
                 self.as_mut_ptr(),
@@ -568,9 +619,25 @@ impl Handshake {
         }
         self.provided_data_outstanding = false;
 
+        let had_error = ex_data.local_error.is_some();
+
         self.set_ex_data(*QUICHE_EX_DATA_INDEX, ex_data)?;
         let rc = unsafe { SSL_process_quic_post_handshake(self.as_mut_ptr()) };
         self.set_ex_data::<Connection>(*QUICHE_EX_DATA_INDEX, ptr::null())?;
+
+        // RFC 9001 section 4.4: a client MUST treat receipt of a
+        // post-handshake CertificateRequest as a PROTOCOL_VIOLATION.
+        if !had_error &&
+            !ex_data.is_server &&
+            self.post_hs_msgs.unexpected_type ==
+                Some(SSL3_MT_CERTIFICATE_REQUEST)
+        {
+            if let Some(e) = ex_data.local_error.as_mut() {
+                if e.error_code == TLS_ALERT_ERROR + SSL_AD_UNEXPECTED_MESSAGE {
+                    e.error_code = crate::WireErrorCode::ProtocolViolation as u64;
+                }
+            }
+        }
 
         self.set_transport_error(ex_data, rc);
         self.map_result_ssl(rc)
