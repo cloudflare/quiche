@@ -124,6 +124,11 @@ while let Some(event) = controller.event_receiver_mut().recv().await {
             "stream_id" => stream_id,
             "request_id" => request_id
         ),
+        ClientH3Event::OutboundRequestFailed { request_id, error } => log::warn!(
+            "outbound request failed";
+            "request_id" => request_id,
+            "error" => ?error
+        ),
     }
 }
 ```

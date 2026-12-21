@@ -1,137 +1,65 @@
-# PROJECT KNOWLEDGE BASE
+# Repository Guidelines
 
-**Generated:** 2026-02-20
-**Commit:** 89d1850f
-**Branch:** master
+## Project Structure
 
-## OVERVIEW
+- Find transport code in `quiche/src/`, HTTP/3 in `quiche/src/h3/`, and
+  congestion control in `quiche/src/recovery/`.
+- `tokio-quiche/` provides async integration. `apps/` and `h3i/` contain CLI
+  tools. `qlog/`, `netlog/`, and `qlog-dancer/` handle logs and visualization.
+- Unit tests live alongside source. Integration tests live in crate `tests/`
+  directories. Use `--manifest-path` to check or format `fuzz/` and
+  `tools/http3_test/` since both are outside the workspace.
 
-Cloudflare's QUIC and HTTP/3 implementation in Rust. Workspace of 11 crates: core `quiche` protocol library, `tokio-quiche` async integration, CLI tools (`apps`, `h3i`), logging/analysis (`qlog`, `qlog-dancer`, `netlog`), and supporting primitives (`octets`, `buffer-pool`, `datagram-socket`, `task-killswitch`).
+Use crate READMEs and Rustdoc for module-specific details.
 
-## STRUCTURE
+## Build and Development
 
-```
-quiche/                     # Core QUIC+H3 library (C FFI, BoringSSL via boring-sys)
-tokio-quiche/               # Async tokio wrapper (server/client drivers)
-apps/                       # CLI binaries: quiche-client, quiche-server
-h3i/                        # HTTP/3 interactive testing/debugging tool
-qlog/                       # qlog event schema (RFC draft)
-qlog-dancer/                # qlog/netlog visualization (native + wasm)
-netlog/                     # Chrome netlog parser
-octets/                     # Zero-copy byte buffer primitives
-buffer-pool/                # Sharded lock-free buffer pool (deprecated — no longer used by other workspace crates)
-datagram-socket/            # UDP socket abstraction (sendmmsg/recvmmsg) + zero-copy buffer for datagrams
-task-killswitch/            # Async task cancellation primitive
-fuzz/                       # Fuzz targets (excluded from workspace)
-tools/                      # Android build tooling, http3_test harness
-```
+See the README for [build setup](README.md#building) and
+[CLI examples](README.md#command-line-apps). Follow the feature and platform
+settings in [stable CI](.github/workflows/stable.yml). Avoid `--all-features`
+for normal tests because it enables `fuzzing`, which bypasses packet
+protection. TLS changes must support `boring` 4.x and 5.x.
 
-## DEPENDENCY GRAPH
+- `cargo build --workspace` builds all workspace crates.
+- `cargo clippy --workspace -- -D warnings` runs Clippy with warnings as errors.
 
-```
-octets  task-killswitch  qlog  netlog  buffer-pool    (Layer 0: no workspace deps)
-  |           |            |      |     (no dependents)
-  v           |            v      v
-quiche  datagram-socket  qlog-dancer        (Layer 1)
-  |   \     |              |
-  v    \    v              v
-  tokio-quiche  <----------+                           (Layer 2: depends on most)
-  |     |
-  v     v
- h3i   apps                                           (Layer 3: end-user tools)
-```
+## Coding Style
 
-## WHERE TO LOOK
+Run `cargo +nightly fmt` after every code change. Follow `rustfmt.toml`:
+indent with four spaces, use an 82-column line width, and write one import
+per `use`. Use `snake_case` for functions and modules and `PascalCase` for
+types. Use `pub(crate)` for internal interfaces and document public APIs.
 
-| Task | Location | Notes |
-|------|----------|-------|
-| QUIC connection logic | `quiche/src/lib.rs` | 9k lines, core `Connection` struct |
-| HTTP/3 protocol | `quiche/src/h3/mod.rs` | Own `Error`/`Result` types |
-| Congestion control | `quiche/src/recovery/` | Two impls: `congestion/` (legacy) + `gcongestion/` (BBR2) |
-| TLS/crypto backends | `quiche/src/tls/`, `quiche/src/crypto/` | BoringSSL only |
-| C FFI | `quiche/src/ffi.rs` + `quiche/include/quiche.h` | Behind `ffi` feature |
-| Async server/client | `tokio-quiche/src/` | `ApplicationOverQuic` trait is the extension point |
-| H3 async driver | `tokio-quiche/src/http3/driver/` | `DriverHooks` sealed trait, channels |
-| QUIC IO worker | `tokio-quiche/src/quic/io/worker.rs` | Connection FSM, GSO/GRO |
-| Packet routing | `tokio-quiche/src/quic/router/` | Demux by DCID |
-| Test infra | `quiche/src/test_utils.rs` | `Pipe` struct for in-memory QUIC pairs |
-| Config cascade | `tokio-quiche/src/settings/` → `quiche::Config` | `ConnectionParams` → `quiche::Config` → `h3::Config` |
+Use enums for mutually exclusive protocol states. Derive state from
+authoritative data rather than duplicating it. Match lifecycle states
+exhaustively when a new variant could change transitions or cleanup.
 
-## CODE MAP
+Keep QUIC offsets and cumulative byte counters in `u64` to avoid overflow
+on 32-bit targets.
 
-| Symbol | Type | Location | Role |
-|--------|------|----------|------|
-| `Connection` | struct | `quiche/src/lib.rs` | Core QUIC connection |
-| `Config` | struct | `quiche/src/lib.rs` | Transport configuration |
-| `h3::Connection` | struct | `quiche/src/h3/mod.rs` | HTTP/3 over QUIC |
-| `ApplicationOverQuic` | trait | `tokio-quiche/src/quic/` | Async app lifecycle hook |
-| `H3Driver<H>` | struct | `tokio-quiche/src/http3/driver/` | Generic H3 driver |
-| `IoWorker<Tx,M,S>` | struct | `tokio-quiche/src/quic/io/worker.rs` | Per-connection IO loop |
-| `Pipe` | struct | `quiche/src/test_utils.rs` | In-memory test connection pair |
-| `BufFactory` | trait | `quiche/src/buffers.rs` | Zero-copy buffer creation |
-| `Recovery` | enum | `quiche/src/recovery/mod.rs` | CC dispatch via enum_dispatch |
-| `RecoveryOps` | trait | `quiche/src/recovery/mod.rs` | 40+ method CC interface |
+Keep the Rust FFI and `quiche/include/quiche.h` in sync. Preserve existing
+C ABI values and keep new unsafe code in `quiche/` at FFI boundaries.
 
-## CONVENTIONS
+## Testing
 
-- **Line width 82** (`rustfmt.toml`), comments 80. Nightly rustfmt required.
-- **MANDATORY: run `cargo +nightly fmt` after every code change, no exceptions** -- this includes trivial edits like renames, comment changes, or single-line fixes.
-- **One `use` per item** (`imports_granularity = "Item"`, vertical layout).
-- **`pub(crate)`** for cross-module internals; `pub` only for true public API.
-- **BSD-2-Clause copyright header** on every `.rs` file.
-- **`#[macro_use] extern crate log`** (legacy style, no `use log::*`).
-- **Domain abbreviations**: `cid`, `scid`/`dcid`, `pkt`, `dgram`, `bidi`/`uni`, `rtt`.
-- **`mod.rs` pattern** for submodules (not inline `foo/` + `foo.rs`).
-- **Debug symbols in release** (`profile.release.debug = true`).
-- **`#![warn(missing_docs)]`** -- public items must be documented.
+Name tests for the behavior they verify. Use Rust's built-in test harness
+and `rstest` for parameterized cases. Reuse `Pipe` in
+`quiche/src/test_utils.rs` for in-memory QUIC tests. Cover changed behavior
+that existing tests do not exercise.
 
-## ANTI-PATTERNS (THIS PROJECT)
+- `cargo test --workspace --all-targets` runs tests across workspace targets.
+- `cargo test --workspace --doc` runs doctests separately.
 
-- **Do not use `any` types or type assertions** -- this is Rust; no equivalent concern, but `unsafe` is restricted to FFI boundaries (`tls/`, `crypto/`, `ffi.rs`, `gso.rs`).
-- **Do not add clippy `#[allow]` without justification** -- 33 existing overrides all have documented reasons.
-- **Cognitive complexity lint disabled** (`clippy.toml: 100`) -- complex functions accepted for protocol code, but don't add new ones casually.
-- **Two `Acked` types exist** in `recovery/congestion` and `recovery/gcongestion` -- not unified, don't create a third.
-- **`connection_not_present()` returns `TlsFail`** in tokio-quiche driver -- misleading sentinel, don't propagate this pattern.
-- **`Error::Done` used as success signal** in H3 driver write path -- non-obvious, don't replicate.
-- **`transmute` of `Instant`** in `gso.rs` -- fragile, platform-dependent, don't extend.
+For shared recovery changes, test CUBIC and BBR2. Derive congestion window
+expectations from bytes sent or acknowledged, since BoringSSL and
+certificate updates can change handshake sizes.
 
-## FEATURE FLAGS
+## Commits and Pull Requests
 
-```
-quiche:        default=boringssl-boring-crate
-               qlog, gcongestion, internal, ffi, fuzzing, sfv, custom-client-dcid,
-               pkg-config-meta
-tokio-quiche:  fuzzing, quiche_internal, gcongestion, zero-copy, rpk
-               (hardcodes: quiche/boringssl-boring-crate + quiche/qlog)
-h3i:           async (enables tokio-quiche dependency)
-```
+Use a short, imperative subject, usually `<area>: <change>`, such as
+`tokio-quiche: report why a client handshake closed`. In both the commit
+body and the pull request description, link related issues and summarize
+what changed and why.
 
-## COMMANDS
-
-```bash
-# Dev
-cargo build                                           # build workspace (boring-sys builds BoringSSL)
-cargo test --all-targets --features=async,ffi,qlog --workspace  # full test suite
-cargo test --doc --features=async,ffi,qlog --workspace          # doc tests (separate!)
-
-# Lint
-cargo clippy --features=async,ffi,qlog --workspace -- -D warnings
-cargo +nightly fmt -- --check                                  
-
-# Fuzz
-cargo fuzz run packet_recv_client -- -runs=1
-
-# Docker
-make docker-build                                     # quiche-base + quiche-qns images
-```
-
-## NOTES
-
-- **No git submodules**: BoringSSL is built by `boring-sys`; `cmake` must be available.
-- **MSRV 1.88**: `rust-version` field in Cargo.toml.
-- **Doc tests are separate**: `cargo test --all-targets` does NOT run doc tests (cargo#6669).
-- **`BORING_BSSL_PATH`**: env var to point `boring-sys` at a custom BoringSSL source tree.
-- **`RUSTFLAGS="-D warnings"`**: CI enforces; all warnings are errors.
-- **Cargo.lock is gitignored** (library project).
-- **Dual CI**: GitHub Actions (real) + GitLab CI (no-op stub).
-- **`cargo package` disabled**: commented out due to unpublished local crate version issues.
+For each issue the change closes, add a GitHub closing reference such as
+`Fixes #123.` to the commit body.

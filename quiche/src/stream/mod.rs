@@ -45,6 +45,8 @@ use crate::BufFactory;
 use crate::Error;
 use crate::Result;
 
+pub(crate) use self::send_buf::PeerStopSendingState;
+
 const DEFAULT_URGENCY: u8 = 127;
 
 /// The maximum size of the receiver stream flow control window.
@@ -443,6 +445,10 @@ impl<F: BufFactory> StreamMap<F> {
     pub fn remove_writable(&mut self, priority_key: &Arc<StreamPriorityKey>) {
         if priority_key.stopped_writable.is_linked() {
             let ptr = Arc::as_ptr(priority_key);
+            // SAFETY: `priority_key` originates from this `StreamMap`, and its
+            // `stopped_writable` link is only inserted into this map's
+            // corresponding tree. The link is linked, and the `Arc` keeps the
+            // allocation alive, so `ptr` identifies an element of this tree.
             let mut c = unsafe { self.stopped_writable.cursor_mut_from_ptr(ptr) };
             c.remove();
         }
@@ -536,14 +542,16 @@ impl<F: BufFactory> StreamMap<F> {
         self.blocked.remove(&stream_id);
     }
 
-    /// Adds the stream ID to the reset streams set with the
-    /// given error code and final size values.
-    ///
-    /// If the stream was already in the list, this does nothing.
+    /// Queues RESET_STREAM unless the send side is already complete or the
+    /// stream has been collected.
     pub fn insert_reset(
         &mut self, stream_id: u64, error_code: u64, final_size: u64,
     ) {
-        self.reset.insert(stream_id, (error_code, final_size));
+        if let Some(stream) = self.streams.get(&stream_id) {
+            if !stream.send.is_complete() {
+                self.reset.insert(stream_id, (error_code, final_size));
+            }
+        }
     }
 
     /// Removes the stream ID from the reset streams set.
@@ -628,12 +636,13 @@ impl<F: BufFactory> StreamMap<F> {
         self.peer_max_streams_uni - self.local_opened_streams_uni
     }
 
-    /// Updates stream state before its STOP error is returned to the caller.
-    pub fn mark_stop_reported(&mut self, stream_id: u64) {
-        let stream = self.streams.get_mut(&stream_id).unwrap();
-        stream.send.mark_stop_reported();
+    /// Collects or disarms a stream after reporting STOP_SENDING to the caller.
+    pub fn on_stop_sending_reported(&mut self, stream_id: u64) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
 
-        if stream.is_collectable() {
+        if stream.state() == StreamState::Collectable {
             let local = stream.local;
             self.collect(stream_id, local);
         } else {
@@ -644,7 +653,7 @@ impl<F: BufFactory> StreamMap<F> {
 
     /// Drops completed stream.
     ///
-    /// This should only be called when Stream::is_collectable() returns true
+    /// This should only be called when Stream::state() returns Collectable
     /// for the given stream.
     pub fn collect(&mut self, stream_id: u64, local: bool) {
         if !local {
@@ -668,6 +677,19 @@ impl<F: BufFactory> StreamMap<F> {
         self.remove_flushable(&s.priority_key);
 
         self.collected.insert(stream_id);
+    }
+
+    /// Collects a completed stream when no application notification remains.
+    pub(crate) fn try_collect(&mut self, stream_id: u64) {
+        let Some(stream) = self.get(stream_id) else {
+            return;
+        };
+
+        let local = stream.local;
+
+        if stream.state() == StreamState::Collectable {
+            self.collect(stream_id, local);
+        }
     }
 
     /// Creates an iterator over streams that have outstanding data to read.
@@ -870,6 +892,17 @@ impl<F: BufFactory> StreamMap<F> {
     }
 }
 
+/// Completion derived from transport buffers and pending app notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamState {
+    /// At least one relevant direction is not complete.
+    Incomplete,
+    /// Directions are complete, but receive data or a STOP error remains.
+    CompleteWithPendingDelivery,
+    /// No transport work or application notification remains.
+    Collectable,
+}
+
 /// A QUIC stream.
 pub struct Stream<F: BufFactory = DefaultBufFactory> {
     /// Receive-side stream buffer.
@@ -933,16 +966,23 @@ impl<F: BufFactory> Stream<F> {
     }
 
     /// Returns true if the stream has data to send and is allowed to send at
-    /// least some of it.
+    /// least some of it, or if only its final size remains to be sent.
     pub fn is_flushable(&self) -> bool {
         let off_front = self.send.off_front();
+
+        // A pending FIN can be sent on its own only once there is no data left
+        // to send before the final offset, e.g. when retransmitted data ends
+        // before an already acknowledged tail.
+        if self.send.is_fin_pending() && off_front == self.send.off_back() {
+            return true;
+        }
 
         !self.send.is_empty() &&
             off_front < self.send.off_back() &&
             off_front < self.send.max_off()
     }
 
-    /// Returns true if the stream is complete.
+    /// Derives completion without duplicating buffer or acknowledgement state.
     ///
     /// For bidirectional streams this happens when both the receive and send
     /// sides are complete. That is when all incoming data has been read by the
@@ -951,8 +991,8 @@ impl<F: BufFactory> Stream<F> {
     /// For unidirectional streams this happens when either the receive or send
     /// side is complete, depending on whether the stream was created locally
     /// or not.
-    pub fn is_complete(&self) -> bool {
-        match (self.bidi, self.local) {
+    pub(crate) fn state(&self) -> StreamState {
+        let complete = match (self.bidi, self.local) {
             // For bidirectional streams we need to check both receive and send
             // sides for completion.
             (true, _) => self.recv.is_fin() && self.send.is_complete(),
@@ -964,14 +1004,21 @@ impl<F: BufFactory> Stream<F> {
             // For unidirectional streams generated by the peer, we only need
             // to check the receive side for completion.
             (false, false) => self.recv.is_fin(),
-        }
-    }
+        };
 
-    /// Returns true when no receive data or STOP error remains to deliver.
-    pub fn is_collectable(&self) -> bool {
-        self.is_complete() &&
-            !self.is_readable() &&
-            !self.send.has_unreported_stop()
+        let pending_stop_sending = match self.send.peer_stop_sending_state() {
+            PeerStopSendingState::NotReported(_) => !self.send.is_shutdown(),
+            PeerStopSendingState::NotReceived |
+            PeerStopSendingState::Reported(_) => false,
+        };
+
+        if !complete {
+            StreamState::Incomplete
+        } else if self.is_readable() || pending_stop_sending {
+            StreamState::CompleteWithPendingDelivery
+        } else {
+            StreamState::Collectable
+        }
     }
 }
 
@@ -1822,6 +1869,8 @@ mod tests {
         assert!(!stream.send.is_complete());
         assert!(stream.send.is_fin());
 
+        assert_eq!(stream.send.emit(&mut [0; 10]), Ok((10, true)));
+
         let buf = RangeBuf::from(b"hello", 0, true);
         assert!(stream.recv.write(buf).is_ok());
         assert!(!stream.recv.is_fin());
@@ -1842,13 +1891,40 @@ mod tests {
         stream.send.ack_fin();
         assert!(stream.send.is_complete());
 
-        assert!(!stream.is_complete());
+        assert_eq!(stream.state(), StreamState::Incomplete);
 
         let mut buf = [0; 3];
         assert_eq!(stream.recv.emit(&mut buf), Ok((3, true)));
         assert!(stream.recv.is_fin());
 
-        assert!(stream.is_complete());
+        assert_eq!(stream.state(), StreamState::Collectable);
+
+        // A completed stream must retain each undelivered terminal event.
+        stream.send.stop(42).unwrap();
+        assert_eq!(stream.state(), StreamState::CompleteWithPendingDelivery);
+        assert_eq!(
+            stream.send.cap_and_report_stop_sending(),
+            Err(Error::StreamStopped(42))
+        );
+        assert_eq!(stream.state(), StreamState::Collectable);
+
+        let mut stream =
+            <Stream>::new(0, 30, 30, true, 30, DEFAULT_STREAM_WINDOW);
+        stream.send.shutdown().unwrap();
+        stream.send.ack_reset_stream();
+        stream.recv.reset(43, 5).unwrap();
+        assert_eq!(stream.state(), StreamState::CompleteWithPendingDelivery);
+        assert_eq!(stream.recv.emit(&mut buf), Err(Error::StreamReset(43)));
+        assert_eq!(stream.state(), StreamState::Collectable);
+
+        // Local shutdown permits collection without reporting a later peer
+        // STOP.
+        stream.send.stop(42).unwrap();
+        assert_eq!(stream.state(), StreamState::Collectable);
+        assert_eq!(
+            stream.send.peer_stop_sending_state(),
+            PeerStopSendingState::NotReported(42)
+        );
     }
 
     #[test]
@@ -2117,6 +2193,35 @@ mod tests {
         assert_eq!(stream.send.emit(&mut buf[..5]), Ok((2, false)));
         assert_eq!(stream.send.off_front(), 20);
         assert_eq!(&buf[..2], b"ro");
+    }
+
+    #[test]
+    fn send_buf_empty_fin_next() {
+        let mut stream = <Stream>::new(0, 0, 20, true, 0, DEFAULT_STREAM_WINDOW);
+
+        assert!(!stream.send.empty_fin_next());
+        assert!(!stream.is_flushable());
+        assert_eq!(stream.send.write(b"hello", false), Ok(5));
+        assert!(stream.is_flushable());
+
+        let mut buf = [0; 5];
+        assert_eq!(stream.send.emit(&mut buf), Ok((5, false)));
+        assert!(!stream.send.empty_fin_next());
+        assert!(!stream.is_flushable());
+
+        assert_eq!(stream.send.write(b"", true), Ok(0));
+        assert!(stream.send.empty_fin_next());
+
+        // The pending FIN is the only thing left to send.
+        assert!(stream.is_flushable());
+
+        let mut empty = [];
+        assert_eq!(stream.send.emit(&mut empty), Ok((0, true)));
+        assert!(!stream.is_flushable());
+
+        // Writing the FIN again doesn't schedule another one.
+        assert_eq!(stream.send.write(b"", true), Ok(0));
+        assert!(!stream.is_flushable());
     }
 
     #[test]
@@ -2645,28 +2750,39 @@ mod tests {
     fn retransmit_returns_zero_when_already_acked() {
         let mut stream = <Stream>::new(0, 15, 15, true, 0, 15);
 
-        // Write and emit some data.
-        assert_eq!(stream.send.write(b"hello", false), Ok(5));
+        // Write and emit some data, with the final size.
+        assert_eq!(stream.send.write(b"hello", true), Ok(5));
         assert_eq!(stream.send.buffered_bytes(), 5);
+        assert!(stream.is_flushable());
 
         let mut buf = [0; 10];
         let (written, _) = stream.send.emit(&mut buf).unwrap();
         assert_eq!(written, 5);
         assert_eq!(stream.send.buffered_bytes(), 0);
+        assert!(!stream.is_flushable());
 
         // Mark data for retransmission.
         let retransmitted = stream.send.retransmit(0, 5);
         assert_eq!(retransmitted, 5);
         assert_eq!(stream.send.buffered_bytes(), 5);
+        assert!(stream.is_flushable());
 
-        // Ack the data.
+        // Ack the data and the FIN.
         stream.send.ack_and_drop(0, 5);
+        stream.send.ack_fin();
         assert_eq!(stream.send.buffered_bytes(), 0);
+        assert!(!stream.is_flushable());
 
         // Try to retransmit again - should return 0 since data is acked.
         let retransmitted = stream.send.retransmit(0, 5);
+        stream.send.retransmit_fin();
         assert_eq!(retransmitted, 0);
         assert_eq!(stream.send.buffered_bytes(), 0);
+        assert!(!stream.is_flushable());
+
+        // A stale queue entry can still emit the FIN after it was acked.
+        stream.send.emit(&mut buf).unwrap();
+        assert!(stream.send.is_complete());
     }
 
     #[test]

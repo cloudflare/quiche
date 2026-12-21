@@ -723,6 +723,8 @@ pub struct ExData<'a> {
 
     pub tx_cap_factor: f64,
 
+    pub max_outstanding_sent_packets: Option<std::num::NonZeroUsize>,
+
     /// PMTUD configuration: (enable, max_probes)
     pub pmtud: Option<(bool, u8)>,
 
@@ -1252,7 +1254,9 @@ extern "C" {
     // ERR
     fn ERR_peek_error() -> c_uint;
 
-    fn ERR_error_string_n(err: c_uint, buf: *mut c_char, len: usize);
+    fn ERR_error_string_n(
+        err: c_uint, buf: *mut c_char, len: usize,
+    ) -> *mut c_char;
 
     // OPENSSL
     #[allow(dead_code)]

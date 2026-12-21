@@ -1,6 +1,6 @@
 [package]
 name = "tokio-quiche"
-version = "0.20.0"
+version = "0.23.0"
 description = "Asynchronous wrapper around quiche"
 repository = { workspace = true }
 edition = { workspace = true }
@@ -15,6 +15,7 @@ build = "build.rs"
 default = ["qlog-gzip", "qlog-zstd"]
 
 # Forwarded quiche features for re-exports
+congestion_window_unchecked_available = ["quiche/congestion_window_unchecked_available"]
 fuzzing = ["quiche/fuzzing"]
 quiche_internal = ["quiche/internal"]
 
@@ -42,6 +43,12 @@ capture_keylogs = []
 
 # Enable scheduling & poll duration histograms for tokio tasks.
 tokio-task-metrics = []
+
+# Batch UDP sends and receives on macOS with `sendmsg_x` and `recvmsg_x`
+# once a socket opts in through `Socket::apply_max_capabilities()`. Both are
+# private Apple system calls whose interface may change between macOS
+# releases, and the App Store only allows public APIs.
+fast-apple-datapath = []
 
 # Enable gzip compression for QLOG output files. Forwards to the
 # `qlog` crate's `gzip` feature so `QuicSettings::qlog_compression =
@@ -79,12 +86,14 @@ boring = { workspace = true }
 boring-sys = { workspace = true }
 bytes = { workspace = true }
 crossbeam = { workspace = true, default-features = false }
+debug_panic = { workspace = true }
 datagram-socket = { workspace = true }
 foundations = { workspace = true, default-features = false, features = [
   "server-client-common-default",
 ] }
 futures = { workspace = true }
 futures-util = { workspace = true }
+hashlink = { workspace = true }
 ipnetwork = { workspace = true }
 log = { workspace = true }
 octets = { workspace = true }
@@ -107,7 +116,6 @@ tokio-util = { workspace = true, features = [
   "io",
   "rt",
 ] }
-url = { workspace = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }
@@ -118,10 +126,22 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 regex = { workspace = true }
+rstest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["time", "test-util", "rt-multi-thread"] }
+url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["signal"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+windows-sys = { version = "0.59", features = [
+  "Win32_Networking_WinSock",
+  "Win32_System_IO",
+] }

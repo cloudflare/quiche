@@ -45,11 +45,13 @@ use crate::metrics::labels;
 use crate::metrics::Metrics;
 use crate::quic::connection::ApplicationOverQuic;
 use crate::quic::connection::HandshakeError;
+use crate::quic::connection::HandshakeInfo;
 use crate::quic::connection::Incoming;
+use crate::quic::connection::IncomingPacketReceiver;
 use crate::quic::connection::QuicConnectionStats;
 use crate::quic::connection::SharedConnectionIdGenerator;
 use crate::quic::hooks::ConnectionHook;
-use crate::quic::router::ConnectionMapCommand;
+use crate::quic::DscpHandle;
 use crate::quic::QuicheConnection;
 use crate::QuicResult;
 
@@ -59,7 +61,8 @@ use datagram_socket::DatagramSocketSendExt;
 use datagram_socket::MaybeConnectedSocket;
 use datagram_socket::QuicAuditStats;
 use foundations::telemetry::log;
-use quiche::ConnectionId;
+use foundations::telemetry::metrics::Gauge;
+use foundations::telemetry::metrics::GaugeGuard;
 use quiche::Error as QuicheError;
 use quiche::SendInfo;
 use tokio::select;
@@ -236,7 +239,6 @@ impl AsMut<[u8]> for TransientSendBuf {
 }
 
 pub struct WriterConfig {
-    pub pending_cid: Option<ConnectionId<'static>>,
     pub peer_addr: SocketAddr,
     pub local_addr: SocketAddr,
     pub with_gso: bool,
@@ -251,6 +253,8 @@ pub struct WriterConfig {
 #[derive(Default)]
 pub(crate) struct WriteState {
     conn_established: bool,
+    // A receive can produce a flight later, after an async TLS callback.
+    handshake_flight_pending: bool,
     bytes_written: usize,
     segment_size: usize,
     num_pkts: usize,
@@ -272,11 +276,13 @@ pub(crate) struct IoWorkerParams<Tx, M> {
     pub(crate) cfg: WriterConfig,
     pub(crate) audit_log_stats: Arc<QuicAuditStats>,
     pub(crate) write_state: WriteState,
-    pub(crate) conn_map_cmd_tx: mpsc::UnboundedSender<ConnectionMapCommand>,
+    pub(crate) dscp_handle: Option<DscpHandle>,
     pub(crate) cid_generator: Option<SharedConnectionIdGenerator>,
     #[cfg(feature = "perf-quic-listener-metrics")]
     pub(crate) init_rx_time: Option<SystemTime>,
     pub(crate) metrics: M,
+    pub(crate) handshake_info: HandshakeInfo,
+    pub(crate) active_conn_guard: GaugeGuard<Gauge>,
 }
 
 fn notify_path_events(
@@ -299,13 +305,21 @@ pub(crate) struct IoWorker<Tx, M, S> {
     cfg: WriterConfig,
     audit_log_stats: Arc<QuicAuditStats>,
     write_state: WriteState,
-    conn_map_cmd_tx: mpsc::UnboundedSender<ConnectionMapCommand>,
+    dscp_handle: Option<DscpHandle>,
     cid_generator: Option<SharedConnectionIdGenerator>,
     #[cfg(feature = "perf-quic-listener-metrics")]
     init_rx_time: Option<SystemTime>,
     metrics: M,
+    /// The handshake deadline is enforced by the worker until the handshake
+    /// completes, regardless of the connection stage. With 0-RTT early data,
+    /// the application is started before the handshake completes, and a peer
+    /// that never completes it could otherwise keep the connection in early
+    /// data indefinitely.
+    handshake_info: HandshakeInfo,
     conn_stage: S,
     bw_estimator: BandwidthReporter,
+    /// Guard to decrement the `connections_in_memory` gauge on drop.
+    active_conn_guard: GaugeGuard<Gauge>,
 }
 
 impl<Tx, M, S> IoWorker<Tx, M, S>
@@ -326,17 +340,22 @@ where
             cfg: params.cfg,
             audit_log_stats: params.audit_log_stats,
             write_state: params.write_state,
-            conn_map_cmd_tx: params.conn_map_cmd_tx,
+            dscp_handle: params.dscp_handle,
             cid_generator: params.cid_generator,
             #[cfg(feature = "perf-quic-listener-metrics")]
             init_rx_time: params.init_rx_time,
             metrics: params.metrics,
+            handshake_info: params.handshake_info,
             conn_stage,
             bw_estimator,
+            active_conn_guard: params.active_conn_guard,
         }
     }
 
-    fn fill_available_scids(&self, qconn: &mut QuicheConnection) {
+    fn fill_available_scids(
+        &self, qconn: &mut QuicheConnection,
+        incoming_pkt_receiver: &mut IncomingPacketReceiver,
+    ) {
         if qconn.scids_left() == 0 {
             return;
         }
@@ -344,20 +363,12 @@ where
             return;
         };
 
-        let current_cid = qconn.source_id().into_owned();
         for _ in 0..qconn.scids_left() {
             // We don't emit stateless resets, so any unguessable value is fine
             let reset_token = random_u128();
             let new_cid = cid_generator.new_connection_id();
 
-            if self
-                .conn_map_cmd_tx
-                .send(ConnectionMapCommand::MapCid {
-                    existing_cid: current_cid.clone(),
-                    new_cid: new_cid.clone(),
-                })
-                .is_err()
-            {
+            if !incoming_pkt_receiver.map_cid(&new_cid) {
                 // Can't do anything if the connection map is gone
                 return;
             }
@@ -369,20 +380,16 @@ where
         }
     }
 
-    fn unmap_cid(&self, cid: ConnectionId<'static>) {
-        // If the connection map is gone, the ID is already "unmapped"
-        let _ = self
-            .conn_map_cmd_tx
-            .send(ConnectionMapCommand::UnmapCid(cid));
-    }
-
-    fn refresh_connection_ids(&self, qconn: &mut QuicheConnection) {
+    fn refresh_connection_ids(
+        &self, qconn: &mut QuicheConnection,
+        incoming_pkt_receiver: &mut IncomingPacketReceiver,
+    ) {
         // Top up the connection's active CIDs
-        self.fill_available_scids(qconn);
+        self.fill_available_scids(qconn, incoming_pkt_receiver);
 
         // Remove retired CIDs from the ingress router
         while let Some(retired_cid) = qconn.retired_scid_next() {
-            self.unmap_cid(retired_cid);
+            incoming_pkt_receiver.unmap_cid(&retired_cid);
         }
     }
 
@@ -422,7 +429,7 @@ where
                 while let Some(pkt) = ctx
                     .in_pkt
                     .take()
-                    .or_else(|| ctx.incoming_pkt_receiver.try_recv().ok())
+                    .or_else(|| ctx.incoming_pkt_receiver.rx.try_recv().ok())
                 {
                     self.process_incoming(qconn, pkt)?;
                     did_recv = true;
@@ -436,7 +443,10 @@ where
 
                 // Deliver events generated by application reads or writes.
                 notify_path_events(ctx.connection_hook.as_deref(), qconn);
-                self.refresh_connection_ids(qconn);
+                self.refresh_connection_ids(
+                    qconn,
+                    &mut ctx.incoming_pkt_receiver,
+                );
 
                 let can_release = match self.write_state.next_release_time {
                     None => true,
@@ -448,6 +458,10 @@ where
                 };
 
                 self.write_state.has_pending_data &= can_release;
+
+                if did_recv && !qconn.is_established() {
+                    self.write_state.handshake_flight_pending = true;
+                }
 
                 while self.write_state.has_pending_data &&
                     packets_sent < CHECK_INCOMING_QUEUE_RATIO
@@ -509,7 +523,7 @@ where
                 self.write_state.next_release_time,
             );
             let new_deadline =
-                min_of_some(new_deadline, self.conn_stage.wait_deadline());
+                min_of_some(new_deadline, self.handshake_deadline(qconn));
 
             if new_deadline != current_deadline {
                 current_deadline = new_deadline;
@@ -519,7 +533,7 @@ where
                     .reset(new_deadline.unwrap_or(now + DEFAULT_SLEEP).into());
             }
 
-            let incoming_recv = &mut ctx.incoming_pkt_receiver;
+            let incoming_recv = &mut ctx.incoming_pkt_receiver.rx;
             let application = &mut ctx.application;
 
             select! {
@@ -552,9 +566,7 @@ where
                 },
             };
 
-            if let ControlFlow::Break(reason) = self.conn_stage.post_wait(qconn) {
-                return reason;
-            }
+            self.enforce_handshake_deadline(qconn)?;
         }
     }
 
@@ -622,6 +634,11 @@ where
         } else {
             None
         };
+
+        let handshake_bytes_before = self
+            .write_state
+            .handshake_flight_pending
+            .then(|| qconn.stats().handshake_sent_bytes);
 
         let buffer_write_outcome = loop {
             let outcome = self.write_packet_to_buffer(
@@ -703,7 +720,8 @@ where
         let tx_time = if gcongestion_enabled {
             initial_release_decision
                 .filter(|_| self.pacing_enabled(qconn))
-                // Return the time from the release decision if release_decision.time > now, else None.
+                // Return the time from the release decision if
+                // release_decision.time > now, else None.
                 .and_then(|v| v.time(now))
         } else {
             send_info
@@ -712,6 +730,23 @@ where
         };
 
         self.write_state.conn_established = qconn.is_established();
+
+        // A failed gather can advance the byte counter even if the batch is
+        // never sent.
+        let count_flight = !self.write_state.conn_established &&
+            buffer_write_outcome.is_ok() &&
+            handshake_bytes_before.is_some_and(|before| {
+                qconn.stats().handshake_sent_bytes > before
+            });
+
+        if count_flight {
+            self.audit_log_stats.increment_handshake_flights();
+        }
+
+        if count_flight || self.write_state.conn_established {
+            self.write_state.handshake_flight_pending = false;
+        }
+
         self.write_state.tx_time = tx_time;
         self.write_state.segment_size =
             segment_size.unwrap_or(self.write_state.bytes_written);
@@ -856,22 +891,62 @@ where
             let to = to.unwrap_or(self.cfg.peer_addr);
             let from = from.filter(|_| self.cfg.with_pktinfo);
 
+            let dscp = self.dscp_handle.as_ref().and_then(DscpHandle::get);
+            let tx_time = self.write_state.tx_time;
+            // Don't bypass the socket wrapper when control messages cannot be
+            // applied.
+            let needs_cmsg =
+                cfg!(all(target_os = "linux", not(feature = "fuzzing"))) &&
+                    (dscp.is_some() || from.is_some() || tx_time.is_some());
+
             let send_res = if let (Some(udp_socket), true) =
-                (self.socket.as_udp_socket(), self.cfg.with_gso)
+                (self.socket.as_udp_socket(), self.cfg.with_gso || needs_cmsg)
             {
-                // Only UDP supports GSO.
-                send_to(
+                // Only UDP supports GSO and per-packet control messages.
+                let segment_size =
+                    self.cfg.with_gso.then_some(self.write_state.segment_size);
+                match send_to(
                     udp_socket,
                     to,
                     from,
                     current_send_buf,
-                    self.write_state.segment_size,
-                    self.write_state.tx_time,
+                    segment_size,
+                    tx_time,
+                    dscp,
                     self.metrics
                         .write_errors(labels::QuicWriteError::WouldBlock),
                     self.metrics.send_to_wouldblock_duration_s(),
                 )
                 .await
+                {
+                    // Routes that can't segment, such as those without
+                    // checksum offload before Linux 6.11 or through IPsec,
+                    // fail every segmented send with EIO. The kernel sent
+                    // nothing, so resend unsegmented.
+                    #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+                    Err(e)
+                        if segment_size.is_some() &&
+                            e.raw_os_error() == Some(libc::EIO) =>
+                    {
+                        log::debug!("UDP segmentation failed with EIO, sending one datagram per call"; "peer_addr" => to);
+                        self.cfg.with_gso = false;
+                        self.metrics.gso_fallback_count().inc();
+                        send_unsegmented(
+                            udp_socket,
+                            to,
+                            from,
+                            current_send_buf,
+                            self.write_state.segment_size,
+                            tx_time,
+                            dscp,
+                            self.metrics
+                                .write_errors(labels::QuicWriteError::WouldBlock),
+                            self.metrics.send_to_wouldblock_duration_s(),
+                        )
+                        .await
+                    },
+                    res => res,
+                }
             } else {
                 self.socket.send_to(current_send_buf, to).await
             };
@@ -894,10 +969,38 @@ where
         }
     }
 
+    /// The deadline before which the handshake must complete, if it hasn't
+    /// completed yet.
+    fn handshake_deadline(&self, qconn: &QuicheConnection) -> Option<Instant> {
+        if qconn.is_established() {
+            return None;
+        }
+
+        self.handshake_info.deadline()
+    }
+
+    /// Closes the connection if the handshake didn't complete before its
+    /// deadline.
+    fn enforce_handshake_deadline(
+        &self, qconn: &mut QuicheConnection,
+    ) -> QuicResult<()> {
+        if !qconn.is_established() && self.handshake_info.is_expired() {
+            let err = quiche::WireErrorCode::ApplicationError as u64;
+            let _ = qconn.close(false, err, &[]);
+            return Err(HandshakeError::Timeout.into());
+        }
+
+        Ok(())
+    }
+
     /// Process the incoming packet
     fn process_incoming(
         &mut self, qconn: &mut QuicheConnection, mut pkt: Incoming,
     ) -> QuicResult<()> {
+        // Checked for every packet, so that a peer flooding packets can't keep
+        // the worker busy past the handshake deadline.
+        self.enforce_handshake_deadline(qconn)?;
+
         let recv_info = quiche::RecvInfo {
             from: pkt.peer_addr,
             to: pkt.local_addr,
@@ -1093,7 +1196,7 @@ where
         };
 
         let on_conn_established_result =
-            self.on_conn_established(&mut qconn, &mut ctx.application);
+            self.on_conn_established(&mut qconn, &mut ctx);
         notify_path_events(ctx.connection_hook.as_deref(), &mut qconn);
 
         match on_conn_established_result {
@@ -1117,24 +1220,25 @@ where
         }
     }
 
-    fn on_conn_established<App: ApplicationOverQuic>(
-        &mut self, qconn: &mut QuicheConnection, driver: &mut App,
+    fn on_conn_established<A: ApplicationOverQuic>(
+        &mut self, qconn: &mut QuicheConnection,
+        ctx: &mut ConnectionStageContext<A>,
     ) -> QuicResult<()> {
         // Only calculate the QUIC handshake duration and call the driver's
         // on_conn_established hook if this is the first time
         // is_established == true.
         if self.audit_log_stats.transport_handshake_duration_us() == -1 {
-            self.conn_stage.handshake_info.set_elapsed();
-            let handshake_info = &self.conn_stage.handshake_info;
+            self.handshake_info.set_elapsed();
+            let handshake_info = &self.handshake_info;
 
             self.audit_log_stats
                 .set_transport_handshake_duration(handshake_info.elapsed());
 
-            driver.on_conn_established(qconn, handshake_info)?;
+            ctx.application.on_conn_established(qconn, handshake_info)?;
         }
 
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
+        if let Some(cid) = self.conn_stage.pending_cid.take() {
+            ctx.incoming_pkt_receiver.unmap_cid(&cid);
         }
 
         Ok(())
@@ -1149,11 +1253,13 @@ impl<Tx, M, S> From<IoWorker<Tx, M, S>> for IoWorkerParams<Tx, M> {
             cfg: value.cfg,
             audit_log_stats: value.audit_log_stats,
             write_state: value.write_state,
-            conn_map_cmd_tx: value.conn_map_cmd_tx,
+            dscp_handle: value.dscp_handle,
             cid_generator: value.cid_generator,
             #[cfg(feature = "perf-quic-listener-metrics")]
             init_rx_time: value.init_rx_time,
             metrics: value.metrics,
+            handshake_info: value.handshake_info,
+            active_conn_guard: value.active_conn_guard,
         }
     }
 }
@@ -1167,23 +1273,36 @@ where
         mut self, mut qconn: Box<QuicheConnection>,
         mut ctx: ConnectionStageContext<A>,
     ) -> Closing<Tx, M, A> {
-        // Perform a single call to process_reads()/process_writes(),
-        // unconditionally, to ensure that any application data (e.g.
-        // STREAM frames or datagrams) processed by the Handshake
-        // stage are properly passed to the application.
-        let on_read_result = self.conn_stage.on_read(true, &mut qconn, &mut ctx);
-        notify_path_events(ctx.connection_hook.as_deref(), &mut qconn);
-        if let Err(e) = on_read_result {
-            return Closing {
-                params: self.into(),
-                context: ctx,
-                work_loop_result: Err(e),
-                qconn,
-            };
-        };
+        // With 0-RTT early data, the application may be resumed after the
+        // handshake deadline, in which case no data must be passed to it.
+        let mut work_loop_result = self.enforce_handshake_deadline(&mut qconn);
 
-        let work_loop_result = self.work_loop(&mut qconn, &mut ctx).await;
-        notify_path_events(ctx.connection_hook.as_deref(), &mut qconn);
+        if work_loop_result.is_ok() {
+            // Perform a single call to process_reads()/process_writes(),
+            // unconditionally, to ensure that any application data (e.g.
+            // STREAM frames or datagrams) processed by the Handshake
+            // stage are properly passed to the application.
+            work_loop_result =
+                self.conn_stage.on_read(true, &mut qconn, &mut ctx);
+            notify_path_events(ctx.connection_hook.as_deref(), &mut qconn);
+        }
+
+        if work_loop_result.is_ok() {
+            work_loop_result = self.work_loop(&mut qconn, &mut ctx).await;
+            notify_path_events(ctx.connection_hook.as_deref(), &mut qconn);
+        }
+
+        // Only connections started with 0-RTT early data can get here before
+        // the handshake completes, in which case this is a failed handshake,
+        // as in the Handshake stage.
+        if !qconn.is_established() {
+            let reason = match &work_loop_result {
+                Err(err) => err.into(),
+                Ok(()) => labels::HandshakeError::Disconnect,
+            };
+
+            self.metrics.failed_handshakes(reason).inc();
+        }
 
         Closing {
             params: self.into(),
@@ -1268,7 +1387,7 @@ where
             }
         }
 
-        self.close_connection(qconn);
+        self.close_connection(qconn, &mut ctx.incoming_pkt_receiver);
 
         if let Err(work_loop_error) = self.conn_stage.work_loop_result {
             self.audit_log_stats
@@ -1276,18 +1395,16 @@ where
         }
     }
 
-    fn close_connection(&mut self, qconn: &mut QuicheConnection) {
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
-        }
+    fn close_connection(
+        &mut self, qconn: &mut QuicheConnection,
+        incoming_pkt_receiver: &mut IncomingPacketReceiver,
+    ) {
         while let Some(retired_cid) = qconn.retired_scid_next() {
-            self.unmap_cid(retired_cid);
+            incoming_pkt_receiver.unmap_cid(&retired_cid);
         }
-        for cid in qconn.source_ids().cloned() {
-            self.unmap_cid(cid.into_owned());
+        for cid in qconn.source_ids() {
+            incoming_pkt_receiver.unmap_cid(cid);
         }
-
-        self.metrics.connections_in_memory().dec();
     }
 }
 

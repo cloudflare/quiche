@@ -55,6 +55,25 @@ macro_rules! by_boring {
     }};
 }
 
+/// Returns the congestion window `conn` is expected to have after the
+/// handshake, without hardcoding the handshake size (which depends on the TLS
+/// stack and on the certificate in use).
+///
+/// Cubic leaves the initial window (10 packets of 1200 bytes) untouched,
+/// while BBR2 in STARTUP grows it by the number of bytes acked. This assumes
+/// that every acked in-flight packet carried CRYPTO, STREAM or DATAGRAM
+/// frames. BBR2 ignores other packets, such as one carrying only
+/// HANDSHAKE_DONE, when growing cwnd, but `Stats::acked_bytes` still counts
+/// them.
+fn cwnd_after_handshake(conn: &Connection, cc_algorithm_name: &str) -> usize {
+    const INITIAL_CWND: usize = 10 * 1200;
+
+    match cc_algorithm_name {
+        "cubic" => INITIAL_CWND,
+        _ => INITIAL_CWND + conn.stats().acked_bytes as usize,
+    }
+}
+
 #[test]
 fn transport_params() {
     // Server encodes, client decodes.
@@ -1029,7 +1048,13 @@ fn amplification_limited_stat() {
 }
 
 #[rstest]
-fn streamio(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
+#[case::cubic("cubic")]
+#[case::bbr2_gcongestion("bbr2_gcongestion")]
+#[cfg_attr(
+    feature = "congestion_window_unchecked_available",
+    case::congestion_window_unchecked("congestion_window_unchecked")
+)]
+fn streamio(#[case] cc_algorithm_name: &str) {
     let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
 
@@ -1683,6 +1708,8 @@ fn flow_control_empty_stream_frame_after_shutdown(
 fn zero_length_stream_frame_not_sent(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
+    const STREAM_ID: u64 = 1 << 14;
+
     let mut buf = [0; 65535];
 
     let mut config = Config::new(PROTOCOL_VERSION).unwrap();
@@ -1699,25 +1726,25 @@ fn zero_length_stream_frame_not_sent(
     config.set_initial_max_data(4_000_000_000);
     config.set_initial_max_stream_data_bidi_local(2_000_000_000);
     config.set_initial_max_stream_data_bidi_remote(2_000_000_000);
-    config.set_initial_max_streams_bidi(20);
+    config.set_initial_max_streams_bidi((STREAM_ID >> 2) + 1);
     config.verify_peer(false);
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
 
-    // Only a STREAM header longer than MAX_STREAM_OVERHEAD can leave room for
-    // the header but not the payload, which needs an eight-byte offset varint.
-    // Seed the offset rather than transferring a gigabyte.
-    assert_eq!(pipe.client.stream_send(64, b"", false), Ok(0));
+    // Use four-byte stream ID and eight-byte offset varints, producing a
+    // 15-byte STREAM header. Seed the offset rather than transferring a
+    // gigabyte.
+    assert_eq!(pipe.client.stream_send(STREAM_ID, b"", false), Ok(0));
     pipe.client
         .streams
-        .get_mut(64)
+        .get_mut(STREAM_ID)
         .unwrap()
         .send
         .seed_offsets_for_test(1 << 30);
 
     let data = [0xa; 4096];
-    assert_eq!(pipe.client.stream_send(64, &data, false), Ok(4096));
+    assert_eq!(pipe.client.stream_send(STREAM_ID, &data, false), Ok(4096));
 
     // Sweep output buffer sizes across the range where the packet has room
     // for the STREAM frame header but not for any payload.
@@ -1748,7 +1775,7 @@ fn zero_length_stream_frame_not_sent(
     assert_eq!(pipe.advance(), Ok(()));
 
     assert_eq!(
-        pipe.server.streams.get(64).unwrap().recv.max_off(),
+        pipe.server.streams.get(STREAM_ID).unwrap().recv.max_off(),
         (1 << 30) + 4096
     );
 }
@@ -3293,7 +3320,7 @@ fn reset_stream_data_recvd(
 /// been read, discards all buffered data and notifies the application.
 fn reset_stream_data_not_recvd(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
-    #[values(true, false)] discard: bool,
+    #[values(true, false)] discard: bool, #[values(true, false)] fin_known: bool,
 ) {
     let mut buf = [0; 65535];
 
@@ -3330,6 +3357,12 @@ fn reset_stream_data_not_recvd(
         Ok((0, true))
     );
     assert!(pipe.client.stream_finished(0));
+
+    if fin_known {
+        assert_eq!(pipe.client.stream_send(0, b"ello", true), Ok(4));
+        assert_eq!(pipe.advance(), Ok(()));
+        assert!(pipe.server.stream_readable(0));
+    }
 
     // Client sends RESET_STREAM, closing stream.
     let frames = [frame::Frame::ResetStream {
@@ -3618,8 +3651,8 @@ fn stop_sending(
         Err(Error::StreamStopped(42)),
     );
 
-    // Returning `StreamStopped` causes the stream to be collected.
-    assert_eq!(pipe.server.streams.len(), 0);
+    // Reporting STOP leaves the stream alive until RESET_STREAM is ACKed.
+    assert_eq!(pipe.server.streams.len(), 1);
 
     // Client acks RESET_STREAM frame.
     let mut ranges = ranges::RangeSet::default();
@@ -3632,6 +3665,7 @@ fn stop_sending(
     }];
 
     assert_eq!(pipe.send_pkt_to_server(pkt_type, &frames, &mut buf), Ok(0));
+    assert!(pipe.server.streams.is_collected(0));
 
     // Sending STOP_SENDING again shouldn't trigger RESET_STREAM again.
     let frames = [frame::Frame::StopSending {
@@ -3795,15 +3829,30 @@ fn stop_sending_recv_completion_preserves_unreported_error(
         pipe.server.stream_capacity(0),
         Err(Error::StreamStopped(42))
     );
+    assert_eq!(pipe.server.streams.len(), 1);
+
+    pipe.server.send(&mut buf).unwrap();
+    let mut ranges = ranges::RangeSet::default();
+    ranges.insert(pipe.server.next_pkt_num - 1..pipe.server.next_pkt_num);
+    let frames = [frame::Frame::ACK {
+        ack_delay: 0,
+        ranges,
+        ecn_counts: None,
+    }];
+    let written =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+    assert_eq!(pipe.server_recv(&mut buf[..written]), Ok(written));
     assert_eq!(pipe.server.streams.len(), 0);
     assert!(pipe.server.streams.is_collected(0));
     assert_eq!(pipe.server.streams.max_streams_bidi_next(), max_streams + 1);
 }
 
-/// A duplicate FIN collects a stopped stream without another application read.
+/// A first FIN on consumed data remains readable before stream collection.
 #[rstest]
-fn stop_sending_duplicate_fin_collects_stream(
+fn stop_sending_duplicate_data_fin_requires_read(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] discard: bool,
 ) {
     let mut buf = [0; 65535];
     let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
@@ -3824,7 +3873,7 @@ fn stop_sending_duplicate_fin_collects_stream(
     assert_eq!(pipe.server.writable().next(), None);
     let max_streams = pipe.server.streams.max_streams_bidi_next();
 
-    // The consumed data is discarded, but its FIN completes the receive side.
+    // The consumed data is discarded, but its FIN still needs to be delivered.
     let frames = [frame::Frame::Stream {
         stream_id: 0,
         data: RangeBuf::from(b"req", 0, true),
@@ -3835,8 +3884,16 @@ fn stop_sending_duplicate_fin_collects_stream(
     assert_eq!(pipe.server_recv(&mut buf[..written]), Ok(written));
 
     assert!(pipe.server.stream_finished(0));
-    assert!(!pipe.server.stream_readable(0));
+    assert!(pipe.server.stream_readable(0));
     assert_eq!(pipe.server.writable().next(), None);
+    assert!(!pipe.server.streams.is_collected(0));
+    assert_eq!(pipe.server.streams.max_streams_bidi_next(), max_streams);
+
+    assert_eq!(
+        stream_recv_discard(&mut pipe.server, discard, 0),
+        Ok((0, true))
+    );
+    assert!(!pipe.server.stream_readable(0));
     assert!(pipe.server.streams.is_collected(0));
     assert_eq!(pipe.server.streams.max_streams_bidi_next(), max_streams + 1);
 }
@@ -4022,6 +4079,23 @@ fn stop_sending_implicitly_opened_local_stream(
     );
 
     if stream_id == 2 {
+        assert!(!pipe.client.streams.is_collected(stream_id));
+        pipe.client.send(&mut buf).unwrap();
+        let mut ranges = ranges::RangeSet::default();
+        ranges.insert(pipe.client.next_pkt_num - 1..pipe.client.next_pkt_num);
+        let frames = [frame::Frame::ACK {
+            ack_delay: 0,
+            ranges,
+            ecn_counts: None,
+        }];
+        let written = test_utils::encode_pkt(
+            &mut pipe.server,
+            Type::Short,
+            &frames,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(pipe.client_recv(&mut buf[..written]), Ok(written));
         assert!(pipe.client.streams.is_collected(stream_id));
         let written = test_utils::encode_pkt(
             &mut pipe.server,
@@ -4169,8 +4243,13 @@ fn stop_sending_unsent_tx_cap(
     }];
 
     let pkt_type = Type::Short;
-    pipe.send_pkt_to_server(pkt_type, &frames, &mut buf)
-        .unwrap();
+    let written =
+        test_utils::encode_pkt(&mut pipe.client, pkt_type, &frames, &mut buf)
+            .unwrap();
+    assert_eq!(pipe.server_recv(&mut buf[..written]), Ok(written));
+
+    // The stopped stream has nothing left to flush.
+    assert!(!pipe.server.streams.has_flushable());
 
     // Server can now send more data (on a different stream).
     assert_eq!(pipe.client.stream_send(8, b"hello", true), Ok(5));
@@ -4186,12 +4265,11 @@ fn stop_sending_unsent_tx_cap(
 }
 
 #[rstest]
-/// Tests that the `StreamStopped` error is propagated even if the RESET_STREAM
-/// in response to STOP_SENDING is acked before the application processes
-/// writable streams.
+/// Tests that RESET_STREAM ACK preserves an unreported STOP until the
+/// application observes it or shuts down the write side.
 fn stop_sending_ack_race(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
-    #[values(true, false)] discard: bool,
+    #[values(true, false)] discard: bool, #[values(true, false)] shutdown: bool,
 ) {
     let mut buf = [0; 65535];
 
@@ -4276,12 +4354,16 @@ fn stop_sending_ack_race(
     assert_eq!(r.next(), Some(0));
     assert_eq!(r.next(), None);
 
-    assert_eq!(
-        pipe.server.stream_send(0, b"world", true),
-        Err(Error::StreamStopped(42)),
-    );
+    if shutdown {
+        assert_eq!(pipe.server.stream_shutdown(0, Shutdown::Write, 42), Ok(()));
+    } else {
+        assert_eq!(
+            pipe.server.stream_send(0, b"world", true),
+            Err(Error::StreamStopped(42)),
+        );
+    }
 
-    // Stream is collected on the server after `StreamStopped` is returned.
+    // Reporting or dismissing STOP collects the already acknowledged stream.
     assert_eq!(pipe.server.streams.len(), 0);
 
     // Sending STOP_SENDING again shouldn't trigger RESET_STREAM again.
@@ -4430,6 +4512,55 @@ fn stop_sending_stream_ack_race(
 
     let mut r = pipe.server.writable();
     assert_eq!(r.next(), None);
+}
+
+#[rstest]
+fn uni_stream_local_shutdown_before_read(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] send_fin: bool,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    pipe.handshake().unwrap();
+
+    let mut buf = [0u8; 32];
+
+    // Client sends some data.
+    assert_eq!(pipe.client.stream_send(2, b"hello", send_fin), Ok(5));
+    pipe.advance().unwrap();
+
+    if !send_fin {
+        // Client resets the stream.
+        pipe.client.stream_shutdown(2, Shutdown::Write, 0).unwrap();
+        pipe.advance().unwrap();
+    }
+
+    // Client state is cleaned up, while the server retains the stream until a
+    // local operation.
+    assert_eq!(pipe.client.streams.len(), 0);
+    assert_eq!(pipe.server.streams.len(), 1);
+
+    // Server shuts down stream before any read.
+    pipe.server.stream_shutdown(2, Shutdown::Read, 0).unwrap();
+
+    // Server state is correctly cleaned up.
+    assert_eq!(pipe.server.streams.len(), 0);
+    assert_eq!(pipe.server.stream_readable_next(), None);
+    assert_eq!(
+        pipe.server.stream_recv(2, &mut buf),
+        Err(Error::InvalidStreamState(2))
+    );
+    assert_eq!(pipe.server.streams.len(), 0);
+
+    // State remains cleaned up even after packet exchange.
+    pipe.advance().unwrap();
+
+    assert_eq!(pipe.server.stream_readable_next(), None);
+    assert_eq!(
+        pipe.server.stream_recv(2, &mut buf),
+        Err(Error::InvalidStreamState(2))
+    );
+    assert_eq!(pipe.server.streams.len(), 0);
 }
 
 #[rstest]
@@ -4941,6 +5072,16 @@ fn stream_shutdown_write_unsent_tx_cap(
     assert_eq!(pipe.server.stream_shutdown(4, Shutdown::Write, 42), Ok(()));
     // Unsend data is dropped and returned to flow control credit
     assert_eq!(pipe.server.tx_data, 5);
+
+    // The abandoned data is not sent.
+    assert!(!pipe.server.streams.has_flushable());
+    let mut buf = [0; 65535];
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+    assert!(!frames
+        .iter()
+        .any(|frame| matches!(frame, frame::Frame::Stream { .. })));
 
     // Server can now send more data (on a different stream).
     assert_eq!(pipe.client.stream_send(8, b"hello", true), Ok(5));
@@ -5561,12 +5702,12 @@ fn stop_sending_before_flushed_packets(
         Err(Error::StreamStopped(42)),
     );
 
-    // Returning `StreamStopped` causes the stream to be collected.
-    assert_eq!(pipe.server.streams.len(), 0);
+    // Reporting STOP leaves the stream alive until RESET_STREAM is ACKed.
+    assert_eq!(pipe.server.streams.len(), 1);
 
     // Client acks RESET_STREAM frame.
     let mut ranges = ranges::RangeSet::default();
-    ranges.insert(0..6);
+    ranges.insert(pipe.server.next_pkt_num - 1..pipe.server.next_pkt_num);
 
     let frames = [frame::Frame::ACK {
         ack_delay: 15,
@@ -5575,6 +5716,7 @@ fn stop_sending_before_flushed_packets(
     }];
 
     assert_eq!(pipe.send_pkt_to_server(pkt_type, &frames, &mut buf), Ok(0));
+    assert!(pipe.server.streams.is_collected(0));
 }
 
 #[rstest]
@@ -6350,7 +6492,13 @@ fn retry_with_pto(
 
     let mut pipe = test_utils::Pipe::with_server_config(&mut config).unwrap();
 
-    // Client sends initial flight.
+    // Client's first Initial is lost, so the Retry answers its PTO probe.
+    pipe.client.send(&mut buf).unwrap();
+
+    let timer = pipe.client.timeout().unwrap();
+    std::thread::sleep(timer + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
     let (mut len, _) = pipe.client.send(&mut buf).unwrap();
 
     // Server sends Retry packet.
@@ -6370,6 +6518,9 @@ fn retry_with_pto(
 
     // Client receives Retry and sends new Initial.
     assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+
+    let recovery = &pipe.client.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.pto_count(), 0);
 
     let (len, send_info) = pipe.client.send(&mut buf).unwrap();
 
@@ -7127,15 +7278,19 @@ fn client_rst_stream_while_bytes_in_flight(
 
     // Server sends stream data bigger than cwnd.
     let send_buf = [0; 50000];
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let initial_cwnd = cwnd_after_handshake(&pipe.server, cc_algorithm_name);
+    assert_eq!(recovery.cwnd(), initial_cwnd);
+    assert_eq!(pipe.server.tx_cap, initial_cwnd);
+    assert!(initial_cwnd < send_buf.len());
     assert_eq!(
         pipe.server.stream_send(4, &send_buf, false),
-        if cc_algorithm_name == "cubic" {
-            Ok(12000)
-        } else {
-            Ok(by_boring!(b4: 13878, b5: 15030))
-        }
+        Ok(initial_cwnd)
     );
     let server_flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    let flight_bytes: usize =
+        server_flight.iter().map(|(pkt, _)| pkt.len()).sum();
 
     // And generate a stop sending or reset at the client.
     assert_eq!(pipe.client.stream_shutdown(4, Shutdown::Read, 42), Ok(()));
@@ -7152,26 +7307,17 @@ fn client_rst_stream_while_bytes_in_flight(
 
     // tx_buffered goes down to 0 after the reset and acks are
     // processed.  A full cwnd's worth of packets can be sent.
-    let expected_cwnd = match cc_algorithm_name {
-        "bbr2" | "bbr2_gcongestion" => by_boring!(b4: 27756, b5: 30060),
-        _ => 24000,
-    };
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let cwnd = recovery.cwnd();
+    // The whole flight was acked while in slow start (cubic) or STARTUP
+    // (BBR2), so cwnd grew by the number of bytes sent.
+    assert_eq!(cwnd, initial_cwnd + flight_bytes);
+    assert_eq!(pipe.server.tx_cap, cwnd);
 
     assert_eq!(pipe.server.streams.tx_buffered(), 0);
-    assert_eq!(
-        pipe.server.stream_send(8, &send_buf, false),
-        Ok(expected_cwnd)
-    );
-    assert_eq!(pipe.server.streams.tx_buffered(), expected_cwnd);
-    assert_eq!(
-        pipe.server
-            .paths
-            .get_active()
-            .expect("no active")
-            .recovery
-            .cwnd(),
-        expected_cwnd
-    );
+    assert_eq!(pipe.server.stream_send(8, &send_buf, false), Ok(cwnd));
+    assert_eq!(pipe.server.streams.tx_buffered(), cwnd);
     assert_eq!(pipe.advance(), Ok(()));
 }
 
@@ -7216,22 +7362,26 @@ fn client_rst_stream_while_bytes_in_flight_with_packet_loss(
 
     // Server sends stream data bigger than cwnd.
     let send_buf = [0; 50000];
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let initial_cwnd = cwnd_after_handshake(&pipe.server, cc_algorithm_name);
+    assert_eq!(recovery.cwnd(), initial_cwnd);
+    assert_eq!(pipe.server.tx_cap, initial_cwnd);
+    assert!(initial_cwnd < send_buf.len());
     assert_eq!(
         pipe.server.stream_send(4, &send_buf, false),
-        if cc_algorithm_name == "cubic" {
-            Ok(12000)
-        } else {
-            Ok(by_boring!(b4: 13878, b5: 15030))
-        }
+        Ok(initial_cwnd)
     );
     let mut server_flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    let flight_bytes: usize =
+        server_flight.iter().map(|(pkt, _)| pkt.len()).sum();
 
     // And generate a STOP_SENDING at the client.
     assert_eq!(pipe.client.stream_shutdown(4, Shutdown::Read, 42), Ok(()));
     let client_flight = test_utils::emit_flight(&mut pipe.client).unwrap();
 
     // Lose the first packet of the server flight.
-    server_flight.remove(0);
+    let (lost_pkt, _) = server_flight.remove(0);
 
     test_utils::process_flight(&mut pipe.server, client_flight).unwrap();
     test_utils::process_flight(&mut pipe.client, server_flight).unwrap();
@@ -7241,8 +7391,12 @@ fn client_rst_stream_while_bytes_in_flight_with_packet_loss(
     // tx_buffered goes down to 0 after the reset and acks are
     // processed.  A full cwnd's worth of packets can be sent.
     let expected_cwnd = match cc_algorithm_name {
-        "bbr2" | "bbr2_gcongestion" => by_boring!(b4: 26556, b5: 28860),
-        _ => 8400,
+        // BBR2 in STARTUP ignores a single loss and grows by bytes acked,
+        // i.e. everything except the lost packet.
+        "bbr2" | "bbr2_gcongestion" =>
+            initial_cwnd + flight_bytes - lost_pkt.len(),
+        // Cubic reduces cwnd by its multiplicative decrease factor (0.7).
+        _ => initial_cwnd * 7 / 10,
     };
 
     assert_eq!(pipe.server.streams.tx_buffered(), 0);
@@ -7297,14 +7451,12 @@ fn sends_ack_only_pkt_when_full_cwnd_and_ack_elicited(
     // Client sends stream data bigger than cwnd (it will never arrive to the
     // server).
     let send_buf1 = [0; 20000];
-    assert_eq!(
-        pipe.client.stream_send(0, &send_buf1, false),
-        if cc_algorithm_name == "cubic" {
-            Ok(12000)
-        } else {
-            Ok(by_boring!(b4: 12299, b5: 13587))
-        }
-    );
+    let recovery = &pipe.client.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let cwnd = cwnd_after_handshake(&pipe.client, cc_algorithm_name);
+    assert_eq!(recovery.cwnd(), cwnd);
+    assert!(cwnd < send_buf1.len());
+    assert_eq!(pipe.client.stream_send(0, &send_buf1, false), Ok(cwnd));
 
     test_utils::emit_flight(&mut pipe.client).ok();
 
@@ -7372,14 +7524,12 @@ fn sends_ack_only_pkt_when_full_cwnd_and_ack_elicited_despite_max_unacknowledgin
     // Client sends stream data bigger than cwnd (it will never arrive to the
     // server). This exhausts the congestion window.
     let send_buf1 = [0; 20000];
-    assert_eq!(
-        pipe.client.stream_send(0, &send_buf1, false),
-        if cc_algorithm_name == "cubic" {
-            Ok(12000)
-        } else {
-            Ok(by_boring!(b4: 12299, b5: 13587))
-        }
-    );
+    let recovery = &pipe.client.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let cwnd = cwnd_after_handshake(&pipe.client, cc_algorithm_name);
+    assert_eq!(recovery.cwnd(), cwnd);
+    assert!(cwnd < send_buf1.len());
+    assert_eq!(pipe.client.stream_send(0, &send_buf1, false), Ok(cwnd));
 
     test_utils::emit_flight(&mut pipe.client).ok();
 
@@ -7982,6 +8132,177 @@ fn limit_ack_ranges(
 }
 
 #[rstest]
+/// The server closes the connection once it tracks more than the maximum
+/// number of outstanding sent packets.
+fn max_outstanding_sent_packets(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    const MAX_OUTSTANDING_SENT_PACKETS: usize = 100;
+
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_max_outstanding_sent_packets(NonZeroUsize::new(
+        MAX_OUTSTANDING_SENT_PACKETS,
+    ));
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_local(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // The client sends a request, which the server answers with stream data
+    // that the client never receives, and so never acknowledges.
+    assert_eq!(pipe.client.stream_send(0, b"GET /", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let response = [42; 65535];
+    assert!(pipe.server.stream_send(0, &response, false).unwrap() > 0);
+    assert!(test_utils::emit_flight(&mut pipe.server).is_ok());
+
+    // The client drops all the packets sent by the server.
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let mut peer_pkts = 0;
+
+    while pipe.server.local_error().is_none() {
+        assert!(peer_pkts <= MAX_OUTSTANDING_SENT_PACKETS);
+
+        pipe.send_pkt_to_server(Type::Short, &frames, &mut buf)
+            .unwrap();
+
+        peer_pkts += 1;
+    }
+
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    let tracked_sent_packets: usize = packet::Epoch::epochs(
+        packet::Epoch::Initial..=packet::Epoch::Application,
+    )
+    .iter()
+    .map(|&e| recovery.sent_packets_len(e))
+    .sum();
+    assert_eq!(tracked_sent_packets, MAX_OUTSTANDING_SENT_PACKETS + 1);
+
+    let error = ConnectionError {
+        is_app: false,
+        error_code: WireErrorCode::ProtocolViolation as u64,
+        reason: b"too many outstanding sent packets".to_vec(),
+    };
+    assert_eq!(pipe.server.local_error(), Some(&error));
+
+    // The CONNECTION_CLOSE frame is sent right away, even though the
+    // congestion window is full of unacknowledged packets.
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    let cwnd_available = recovery.cwnd_available();
+
+    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert!(len > cwnd_available);
+    assert!(pipe.server.is_draining());
+
+    assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+    assert_eq!(pipe.client.peer_error(), Some(&error));
+}
+
+#[rstest]
+/// The limit on outstanding sent packets applies to all the paths of the
+/// connection.
+fn max_outstanding_sent_packets_multiple_paths(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    const MAX_OUTSTANDING_SENT_PACKETS: usize = 1000;
+
+    let mut buf = [0; 65535];
+
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.verify_peer(false);
+    config.set_active_connection_id_limit(3);
+    config.set_max_outstanding_sent_packets(NonZeroUsize::new(
+        MAX_OUTSTANDING_SENT_PACKETS,
+    ));
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr = test_utils::Pipe::client_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+    // The client drops all the packets sent by the server, and sends packets
+    // from two addresses, so the server sends packets on two paths.
+    let frames = [
+        frame::Frame::Ping { mtu_probe: None },
+        frame::Frame::Padding { len: 100 },
+    ];
+
+    let mut peer_pkts = 0;
+
+    while pipe.server.local_error().is_none() {
+        assert!(peer_pkts <= MAX_OUTSTANDING_SENT_PACKETS * 2);
+
+        let from = if peer_pkts < MAX_OUTSTANDING_SENT_PACKETS * 2 / 3 {
+            client_addr
+        } else {
+            client_addr_2
+        };
+
+        let len = test_utils::encode_pkt(
+            &mut pipe.client,
+            Type::Short,
+            &frames,
+            &mut buf,
+        )
+        .unwrap();
+
+        let info = RecvInfo {
+            from,
+            to: server_addr,
+        };
+        assert_eq!(pipe.server.recv(&mut buf[..len], info), Ok(len));
+
+        while pipe.server.send(&mut buf).is_ok() {}
+
+        peer_pkts += 1;
+    }
+
+    assert_eq!(
+        pipe.server.local_error(),
+        Some(&ConnectionError {
+            is_app: false,
+            error_code: WireErrorCode::ProtocolViolation as u64,
+            reason: b"too many outstanding sent packets".to_vec(),
+        })
+    );
+
+    // None of the paths exceeded the limit on its own.
+    let mut tracked_sent_packets = 0;
+
+    for (_, p) in pipe.server.paths.iter() {
+        let path_sent_packets: usize = packet::Epoch::epochs(
+            packet::Epoch::Initial..=packet::Epoch::Application,
+        )
+        .iter()
+        .map(|&e| p.recovery.sent_packets_len(e))
+        .sum();
+
+        assert!(path_sent_packets < MAX_OUTSTANDING_SENT_PACKETS);
+
+        tracked_sent_packets += path_sent_packets;
+    }
+
+    assert!(tracked_sent_packets > MAX_OUTSTANDING_SENT_PACKETS);
+}
+
+#[rstest]
 /// Tests that streams are correctly scheduled based on their priority.
 fn stream_priority(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
@@ -8465,6 +8786,60 @@ fn stream_datagram_priority(
     }
 }
 
+#[cfg(feature = "congestion_window_unchecked_available")]
+#[test]
+fn congestion_window_unchecked_pto_probe() -> Result<()> {
+    let window =
+        DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS * MAX_SEND_UDP_PAYLOAD_SIZE;
+    let mut config =
+        test_utils::Pipe::default_config("congestion_window_unchecked")?;
+    config.set_unchecked_congestion_window(window);
+    config.discover_pmtu(false);
+    config.set_initial_max_data(100_000);
+    config.set_initial_max_stream_data_bidi_local(100_000);
+    config.set_initial_max_stream_data_bidi_remote(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config)?;
+    pipe.handshake()?;
+    pipe.advance()?;
+
+    let data = vec![0; window];
+    assert_eq!(pipe.client.stream_send(0, &data, false), Ok(window));
+    test_utils::emit_flight(&mut pipe.client)?;
+
+    let recovery = &pipe.client.paths.get_active()?.recovery;
+    assert_eq!(recovery.bytes_in_flight(), window);
+    assert_eq!(recovery.cwnd(), window);
+    assert!(pipe.client.streams.tx_buffered() > 0);
+
+    let mut buffer = [0; MAX_SEND_UDP_PAYLOAD_SIZE];
+    assert_eq!(pipe.client.send(&mut buffer), Err(Error::Done));
+
+    let timeout = pipe.client.timeout().expect("PTO timer is armed");
+    std::thread::sleep(timeout + Duration::from_millis(1));
+    pipe.client.on_timeout();
+
+    let epoch = packet::Epoch::Application;
+    assert_eq!(
+        pipe.client.paths.get_active()?.recovery.loss_probes(epoch),
+        1
+    );
+
+    let (probe_len, _) = pipe.client.send(&mut buffer)?;
+    let frames =
+        test_utils::decode_pkt(&mut pipe.server, &mut buffer[..probe_len])?;
+    assert!(frames.iter().any(frame::Frame::ack_eliciting));
+
+    let recovery = &pipe.client.paths.get_active()?.recovery;
+    assert_eq!(recovery.loss_probes(epoch), 0);
+    assert_eq!(recovery.cwnd(), window);
+    assert!(recovery.bytes_in_flight() > window);
+    assert!(pipe.client.streams.tx_buffered() > 0);
+    assert_eq!(pipe.client.send(&mut buffer), Err(Error::Done));
+
+    Ok(())
+}
+
 #[rstest]
 /// Tests that old data is retransmitted on PTO.
 fn early_retransmit(
@@ -8499,6 +8874,18 @@ fn early_retransmit(
             .loss_probes(epoch),
         1,
     );
+    // The PTO exception is local to packet generation. Other users, including
+    // send-capacity and PMTUD calculations, observe the actual congestion
+    // window.
+    assert_ne!(
+        pipe.client
+            .paths
+            .get_active()
+            .expect("no active")
+            .recovery
+            .cwnd_available(),
+        usize::MAX,
+    );
 
     // Client retransmits stream data in PTO probe.
     let (len, _) = pipe.client.send(&mut buf).unwrap();
@@ -8528,6 +8915,76 @@ fn early_retransmit(
         })
     );
     assert_eq!(pipe.client.stats().retrans, 1);
+}
+
+#[rstest]
+fn pto_probe_not_stranded_by_earlier_epoch_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(0, 1, 2_400)] remaining_cwnd: usize,
+) {
+    let mut buf = [0; 65535];
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    // Advance until the client has Application keys but retains Handshake
+    // state.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    assert!(pipe.client.is_established());
+    assert!(!pipe.client.handshake_confirmed);
+
+    // Queue Handshake CRYPTO data ahead of an Application PTO probe.
+    let handshake_send = &mut pipe.client.crypto_ctx[packet::Epoch::Handshake]
+        .crypto_stream
+        .send;
+    let handshake_len = handshake_send.off_back() as usize;
+    assert!(handshake_send.retransmit(0, handshake_len) > 0);
+
+    let active_pid = pipe.client.paths.get_active_path_id().expect("no active");
+    let handshake_status = pipe.client.handshake_status();
+    let pkt_num = pipe.client.next_pkt_num;
+    pipe.client.next_pkt_num += 1;
+    let now = Instant::now();
+    let path = pipe.client.paths.get_mut(active_pid).expect("no active");
+    let cwnd_available = path.recovery.cwnd_available();
+    assert!(cwnd_available > remaining_cwnd);
+
+    path.recovery.on_packet_sent(
+        test_utils::helper_packet_sent(
+            pkt_num,
+            now,
+            cwnd_available - remaining_cwnd,
+        ),
+        packet::Epoch::Application,
+        handshake_status,
+        now,
+        "",
+    );
+    assert_eq!(path.recovery.cwnd_available(), remaining_cwnd);
+    path.recovery.inc_loss_probes(packet::Epoch::Application);
+
+    // The Application probe bypasses cwnd instead of being stranded behind
+    // the earlier Handshake data.
+    let (ty, _) = pipe
+        .client
+        .send_single(&mut buf, active_pid, false, Instant::now())
+        .unwrap();
+    assert_eq!(ty, Type::Short);
+    assert_eq!(
+        pipe.client
+            .paths
+            .get(active_pid)
+            .expect("no active")
+            .recovery
+            .loss_probes(packet::Epoch::Application),
+        0,
+    );
 }
 
 #[rstest]
@@ -8600,6 +9057,10 @@ fn retransmit_data_acked_before_fully_retransmitted(
         0,
         "tx_buffered should be 0 after ACK"
     );
+    assert!(!pipe.client.streams.has_flushable());
+
+    assert_eq!(pipe.client.stream_send(0, b"more", false), Ok(4));
+    assert!(pipe.client.streams.has_flushable());
 }
 
 #[rstest]
@@ -8709,6 +9170,8 @@ fn dont_coalesce_probes(
     let (len, _) = pipe.client.send(&mut buf).unwrap();
     assert_eq!(len, 1200);
     assert_eq!(pipe.client.path_stats().next().unwrap().total_pto_count, 0);
+    let handshake_sent_bytes = pipe.client.stats().handshake_sent_bytes;
+    assert!(handshake_sent_bytes > 0);
 
     // Wait for PTO to expire.
     let timer = pipe.client.timeout().unwrap();
@@ -8731,6 +9194,9 @@ fn dont_coalesce_probes(
     // Client sends PTO probe.
     let (len, _) = pipe.client.send(&mut buf).unwrap();
     assert_eq!(len, 1200);
+    let stats = pipe.client.stats();
+    assert_eq!(stats.retrans, 1);
+    assert_eq!(stats.handshake_sent_bytes, handshake_sent_bytes);
     assert_eq!(
         pipe.client
             .paths
@@ -9488,14 +9954,26 @@ fn app_close_by_client(
         assert!(pipe.client.is_established());
         assert!(!pipe.client.handshake_confirmed);
 
-        // Model a Handshake PTO expiring before the client closes the
-        // connection.
-        pipe.client
-            .paths
-            .get_active_mut()
-            .unwrap()
-            .recovery
-            .inc_loss_probes(packet::Epoch::Handshake);
+        // Exhaust cwnd and model a Handshake PTO expiring before the client
+        // closes the connection.
+        let active_pid = pipe.client.paths.get_active_path_id().unwrap();
+        let handshake_status = pipe.client.handshake_status();
+        let pkt_num = pipe.client.next_pkt_num;
+        pipe.client.next_pkt_num += 1;
+        let now = Instant::now();
+        let path = pipe.client.paths.get_mut(active_pid).unwrap();
+        let cwnd_available = path.recovery.cwnd_available();
+        assert!(cwnd_available > 0);
+
+        path.recovery.on_packet_sent(
+            test_utils::helper_packet_sent(pkt_num, now, cwnd_available),
+            packet::Epoch::Application,
+            handshake_status,
+            now,
+            "",
+        );
+        assert_eq!(path.recovery.cwnd_available(), 0);
+        path.recovery.inc_loss_probes(packet::Epoch::Handshake);
     } else {
         assert_eq!(pipe.handshake(), Ok(()));
     }
@@ -9926,42 +10404,26 @@ fn update_max_datagram_size(
     };
 
     // Before handshake
-    assert_eq!(
-        pipe.server
-            .paths
-            .get_active()
-            .expect("no active")
-            .recovery
-            .max_datagram_size(),
-        1500,
-    );
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.max_datagram_size(), 1500);
+    assert_eq!(recovery.cwnd(), 10 * 1500);
 
-    assert_eq!(pipe.handshake(), Ok(()));
+    // Deliver the client's first flight, carrying its transport parameters.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
 
-    // After handshake, max_datagram_size should match to client's
-    // max_recv_udp_payload_size which is smaller
-    assert_eq!(
-        pipe.server
-            .paths
-            .get_active()
-            .expect("no active")
-            .recovery
-            .max_datagram_size(),
-        1200,
-    );
-    assert_eq!(
-        pipe.server
-            .paths
-            .get_active()
-            .expect("no active")
-            .recovery
-            .cwnd(),
-        if cc_algorithm_name == "cubic" {
-            12000
-        } else {
-            by_boring!(b4: 13421, b5: 14573)
-        },
-    );
+    // max_datagram_size should match to client's max_recv_udp_payload_size
+    // which is smaller, and since nothing the server sent has been acked
+    // yet, cwnd is exactly the initial window rescaled to the new size.
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.max_datagram_size(), 1200);
+    assert_eq!(recovery.cwnd(), 10 * 1200);
+
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.server.is_established());
+
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.max_datagram_size(), 1200);
 }
 
 #[rstest]
@@ -10029,28 +10491,21 @@ fn send_capacity(
         Ok((6, true))
     );
 
-    assert_eq!(
-        pipe.server.tx_cap,
-        if cc_algorithm_name == "cubic" {
-            12000
-        } else {
-            by_boring!(b4: 13873, b5: 15025)
-        }
-    );
+    // Send capacity is bounded by the congestion window (connection flow
+    // control is not the binding limit here).
+    let cap = cwnd_after_handshake(&pipe.server, cc_algorithm_name);
+    assert_eq!(pipe.server.tx_cap, cap);
+    // Two 5000 byte writes fit, and the remainder fits in a third stream's
+    // flow control window (10000), so it is tx_cap that runs out.
+    assert!(cap > 10000 && cap < 20000);
 
     assert_eq!(pipe.server.stream_send(0, &buf[..5000], false), Ok(5000));
+    assert_eq!(pipe.server.tx_cap, cap - 5000);
     assert_eq!(pipe.server.stream_send(4, &buf[..5000], false), Ok(5000));
-    // Offer enough bytes on the third stream that the connection-level
-    // `tx_cap` is the binding constraint rather than the input buffer;
-    // this keeps the test invariant "no connection send capacity left after
-    // three sends" true across backends with different handshake sizes.
+    assert_eq!(pipe.server.tx_cap, cap - 10000);
     assert_eq!(
-        pipe.server.stream_send(8, &buf[..6000], false),
-        if cc_algorithm_name == "cubic" {
-            Ok(2000)
-        } else {
-            Ok(by_boring!(b4: 3873, b5: 5025))
-        }
+        pipe.server.stream_send(8, &buf[..10000], false),
+        Ok(cap - 10000)
     );
 
     // No more connection send capacity.
@@ -10126,6 +10581,7 @@ fn in_handshake_config(
     const CUSTOM_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 30;
     const CUSTOM_INITIAL_MAX_STREAMS_BIDI: u64 = 30;
     const CUSTOM_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+    const CUSTOM_MAX_OUTSTANDING_SENT_PACKETS: usize = 1000;
 
     let custom_cc_algorithm = if cc_algorithm_name == "cubic" {
         CongestionControlAlgorithm::Bbr2Gcongestion
@@ -10166,6 +10622,12 @@ fn in_handshake_config(
         <Connection>::set_initial_max_streams_bidi_in_handshake(
             hello.ssl_mut(),
             CUSTOM_INITIAL_MAX_STREAMS_BIDI,
+        )
+        .unwrap();
+
+        <Connection>::set_max_outstanding_sent_packets_in_handshake(
+            hello.ssl_mut(),
+            NonZeroUsize::new(CUSTOM_MAX_OUTSTANDING_SENT_PACKETS),
         )
         .unwrap();
 
@@ -10253,6 +10715,11 @@ fn in_handshake_config(
     );
 
     assert_eq!(pipe.server.idle_timeout(), Some(CUSTOM_MAX_IDLE_TIMEOUT));
+
+    assert_eq!(
+        pipe.server.max_outstanding_sent_packets,
+        NonZeroUsize::new(CUSTOM_MAX_OUTSTANDING_SENT_PACKETS)
+    );
 
     // Server sends initial flight.
     let (len, _) = pipe.server.send(&mut buf).unwrap();
@@ -10481,46 +10948,29 @@ fn initial_cwnd(
     config.set_ack_delay_exponent(8);
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+
+    // Before anything is sent or acked, cwnd is exactly the configured
+    // initial window.
+    assert_eq!(
+        pipe.server.paths.get_active().unwrap().recovery.cwnd(),
+        CUSTOM_INITIAL_CONGESTION_WINDOW_PACKETS * 1200
+    );
+
     assert_eq!(pipe.handshake(), Ok(()));
 
+    // After the handshake, cubic's window is untouched, while BBR2 in
+    // STARTUP grows cwnd by exactly the bytes acked (the handshake size, and
+    // thus the amount acked, depends on the TLS stack and certificate).
+    let initial_cwnd = CUSTOM_INITIAL_CONGESTION_WINDOW_PACKETS * 1200;
+    let cwnd = pipe.server.paths.get_active().unwrap().recovery.cwnd();
     if cc_algorithm_name == "cubic" {
-        assert_eq!(
-            pipe.server.tx_cap,
-            CUSTOM_INITIAL_CONGESTION_WINDOW_PACKETS * 1200
-        );
+        assert_eq!(cwnd, initial_cwnd);
+        assert_eq!(pipe.server.tx_cap, initial_cwnd);
     } else {
-        // For BBR2 in Startup mode the cwnd grows by exactly
-        // `bytes_acked` per ACK (see `BBRv2::update_congestion_window`),
-        // so `tx_cap` here equals `initial_cwnd` plus the bytes the
-        // server sent during the handshake that have already been
-        // acknowledged. That total varies a byte or two across architectures,
-        // primarily because the ACK frame's `ack_delay` field is a VarInt
-        // of microseconds since receipt and the elapsed time differs by a
-        // tick or two between platforms.
-        //
-        // Pin the lower bound (catches gross regressions like initial
-        // cwnd not being honored) and allow a small upper-bound
-        // tolerance, well below a packet so any meaningful regression
-        // would still trip the assertion.
-        // Handshake size (and hence the extra acked bytes on top of
-        // `initial_cwnd`) is larger under boring 5 because the
-        // ClientHello carries a post-quantum key share by default.
-        let expected = CUSTOM_INITIAL_CONGESTION_WINDOW_PACKETS * 1200 +
-            by_boring!(b4: 1447, b5: 2598);
-        const TOLERANCE: usize = 4;
-
-        assert!(
-            pipe.server.tx_cap >= expected,
-            "{} vs {}",
-            pipe.server.tx_cap,
-            expected
-        );
-        assert!(
-            pipe.server.tx_cap <= expected + TOLERANCE,
-            "{} vs {}",
-            pipe.server.tx_cap,
-            expected + TOLERANCE
-        );
+        let acked_bytes = pipe.server.stats().acked_bytes as usize;
+        assert!(acked_bytes > 0);
+        assert_eq!(cwnd, initial_cwnd + acked_bytes);
+        assert_eq!(pipe.server.tx_cap, cwnd);
     }
 
     Ok(())
@@ -11877,6 +12327,7 @@ fn connection_migration(
     config.set_initial_max_stream_data_bidi_remote(15);
     config.set_initial_max_stream_data_uni(10);
     config.set_initial_max_streams_bidi(3);
+    config.enable_dgram(true, 10, 10);
 
     let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 2);
 
@@ -11915,9 +12366,27 @@ fn connection_migration(
         pipe.server.migrate(server_addr, client_addr_2),
         Err(Error::InvalidState)
     );
+
+    // Hold back a server flight sent on the original path, so that it arrives
+    // after the client processed the retirement of the CID it uses.
+    assert_eq!(pipe.server.dgram_send(b"dgram"), Ok(()));
+    let delayed = test_utils::emit_flight(&mut pipe.server).unwrap();
+
     assert_eq!(pipe.client.migrate(client_addr_2, server_addr), Ok(1));
     assert_eq!(pipe.client.stream_send(0, b"data", true), Ok(4));
     assert_eq!(pipe.advance(), Ok(()));
+
+    // The server released the original path, retiring its DCID without
+    // counting its datagram as lost. Its SCID stays linked to it, so that a
+    // reuse of that SCID on a new path is still reported. The client drops
+    // the packets still in flight on it.
+    assert!(pipe.client.retired_scid_next().is_some());
+    assert_eq!(pipe.server.ids.get_scid(0).unwrap().path_id, Some(0));
+    assert!(pipe.server.path_stats().all(|s| s.dgram_lost == 0));
+    assert_eq!(
+        test_utils::process_flight(&mut pipe.client, delayed),
+        Ok(())
+    );
     assert_eq!(
         pipe.client
             .paths
@@ -11957,9 +12426,34 @@ fn connection_migration(
     );
 
     // Case 2: the client migrates on a path that was not previously
-    // validated, and has spare SCIDs/DCIDs to do so.
+    // validated, and has spare SCIDs/DCIDs to do so. A flight from the
+    // previous address releases the new path before the server's flight with
+    // its PATH_CHALLENGE arrives, so the response to that challenge does not
+    // validate the path, and the server challenges it again.
     assert_eq!(pipe.client.migrate(client_addr_3, server_addr), Ok(2));
     assert_eq!(pipe.client.stream_send(4, b"data", true), Ok(4));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    let delayed = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = client_addr_2);
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+
+    assert_eq!(
+        test_utils::process_flight(&mut pipe.client, delayed),
+        Ok(())
+    );
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr_3),
+        Ok(false)
+    );
+
     assert_eq!(pipe.advance(), Ok(()));
     assert_eq!(
         pipe.client
@@ -11980,6 +12474,10 @@ fn connection_migration(
     assert_eq!(
         pipe.server.path_event_next(),
         Some(PathEvent::New(server_addr, client_addr_3))
+    );
+    assert_eq!(
+        pipe.server.path_event_next(),
+        Some(PathEvent::PeerMigrated(server_addr, client_addr_2))
     );
     assert_eq!(
         pipe.server.path_event_next(),
@@ -12068,6 +12566,171 @@ fn connection_migration(
             .expect("no active")
             .peer_addr(),
         server_addr
+    );
+
+    // Case 5: the client returns to a released path, but the server has no
+    // spare DCID and cannot reuse one. The server stays on the current path.
+    pipe.server.disable_dcid_reuse = true;
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = client_addr_2);
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server
+            .paths
+            .get_active()
+            .expect("no active")
+            .peer_addr(),
+        client_addr_3
+    );
+
+    // Case 6: with new spare DCIDs, the server follows the client back to a
+    // released path, and responds to probes on another one. The client also
+    // retires the CID of its original path, and the one replacing it after the
+    // ACK of the packet advertising it is lost. The server must not advertise
+    // that CID again when it abandons the packet.
+    for seq in [3, 4] {
+        let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+        assert_eq!(pipe.client.new_scid(&cid, reset_token, true), Ok(seq));
+    }
+    assert_eq!(pipe.client.retire_dcid(0), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.server.new_scid(&cid, reset_token, false), Ok(3));
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.client, flight), Ok(()));
+    test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(pipe.client.retire_dcid(3), Ok(()));
+
+    assert_eq!(pipe.client.migrate(client_addr_2, server_addr), Ok(1));
+    pipe.client.send_ack_eliciting().unwrap();
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(
+        pipe.server
+            .paths
+            .get_active()
+            .expect("no active")
+            .peer_addr(),
+        client_addr_2
+    );
+
+    assert_eq!(pipe.client.probe_path(client_addr_3, server_addr), Ok(2));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert!(flight.iter().any(|(_, si)| si.to == client_addr_3));
+}
+
+#[rstest]
+fn repeated_passive_migration_reuses_path(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+
+    let client_addr = test_utils::Pipe::client_addr();
+    let spoofed_client_addr = "127.0.0.1:6666".parse().unwrap();
+    let rebound_client_addrs: [SocketAddr; 2] = [
+        "127.0.0.1:5678".parse().unwrap(),
+        "127.0.0.1:9012".parse().unwrap(),
+    ];
+
+    // A flight from a spoofed address moves the server to an unvalidated path,
+    // and the stream data sent on it is lost.
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = spoofed_client_addr);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    assert_eq!(pipe.server.stream_send(1, b"data", true), Ok(4));
+    test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    // The next flight from the client moves the server back, which releases
+    // the spoofed path. A flight from a new address must not evict that path
+    // before the server retransmits the lost data.
+    pipe.client.send_ack_eliciting().unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // Hold back a flight from the original address until it is released.
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut delayed = Some(test_utils::emit_flight(&mut pipe.client).unwrap());
+
+    for (stream_id, rebound_client_addr) in
+        [0, 4].into_iter().zip(rebound_client_addrs)
+    {
+        assert_eq!(pipe.client.stream_send(stream_id, b"data", true), Ok(4));
+
+        let mut client_done = false;
+        let mut server_done = false;
+
+        while !client_done || !server_done {
+            match test_utils::emit_flight(&mut pipe.client) {
+                Ok(mut flight) => {
+                    flight
+                        .iter_mut()
+                        .for_each(|(_, si)| si.from = rebound_client_addr);
+                    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+                },
+
+                Err(Error::Done) => client_done = true,
+
+                Err(e) => panic!("failed to emit client flight: {e:?}"),
+            }
+
+            match test_utils::emit_flight(&mut pipe.server) {
+                Ok(mut flight) => {
+                    flight.iter_mut().for_each(|(_, si)| si.to = client_addr);
+                    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+                },
+
+                Err(Error::Done) => server_done = true,
+
+                Err(e) => panic!("failed to emit server flight: {e:?}"),
+            }
+        }
+
+        assert_eq!(
+            stream_recv_discard(&mut pipe.server, false, stream_id),
+            Ok((4, true))
+        );
+
+        let (active_pid, active_path) =
+            pipe.server.paths.get_active_with_pid().expect("no active");
+        assert_eq!(active_path.peer_addr(), rebound_client_addr);
+
+        // The CIDs used on the active path are linked to it, including those
+        // shared with the released path.
+        let dcid_seq = active_path.active_dcid_seq.unwrap();
+        let scid_seq = active_path.active_scid_seq.unwrap();
+        let dcid_path_id = pipe.server.ids.get_dcid(dcid_seq).unwrap().path_id;
+        let scid_path_id = pipe.server.ids.get_scid(scid_seq).unwrap().path_id;
+        assert_eq!(dcid_path_id, Some(active_pid));
+        assert_eq!(scid_path_id, Some(active_pid));
+
+        // The late flight from the original address must not make its
+        // released path take the spare DCID provided by the client.
+        if let Some(delayed) = delayed.take() {
+            let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+            assert_eq!(pipe.client.new_scid(&cid, reset_token, true), Ok(2));
+            let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+            flight
+                .iter_mut()
+                .for_each(|(_, si)| si.from = rebound_client_addr);
+            test_utils::process_flight(&mut pipe.server, flight).unwrap();
+            test_utils::process_flight(&mut pipe.server, delayed).unwrap();
+        }
+    }
+
+    assert_eq!(
+        stream_recv_discard(&mut pipe.client, false, 1),
+        Ok((4, true))
     );
 }
 
@@ -12222,6 +12885,58 @@ fn connection_migration_reordered_non_probing(
 }
 
 #[rstest]
+fn connection_migration_max_udp_payload_size(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(1200, 1800)] max_recv_udp_payload_size: usize,
+) {
+    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config.set_application_protos(&[b"proto1"]).unwrap();
+    config.verify_peer(false);
+    config.set_active_connection_id_limit(2);
+    config.set_initial_max_data(30);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_stream_data_uni(10);
+    config.set_initial_max_streams_bidi(3);
+    config.set_max_send_udp_payload_size(1500);
+    config.set_max_recv_udp_payload_size(max_recv_udp_payload_size);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+    let expected_size = 1500.min(max_recv_udp_payload_size);
+
+    assert_eq!(pipe.client.max_send_udp_payload_size(), expected_size);
+    assert_eq!(pipe.server.max_send_udp_payload_size(), expected_size);
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr = "127.0.0.1:5678".parse().unwrap();
+
+    // Migrate directly so the client creates a path and the server discovers
+    // it.
+    assert_eq!(pipe.client.migrate(client_addr, server_addr), Ok(1));
+    assert_eq!(pipe.client.max_send_udp_payload_size(), expected_size);
+    assert_eq!(pipe.client.stream_send(0, b"data", true), Ok(4));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_eq!(
+        pipe.server.paths.get_active().unwrap().peer_addr(),
+        client_addr
+    );
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr),
+        Ok(true)
+    );
+    assert_eq!(pipe.client.max_send_udp_payload_size(), expected_size);
+    assert_eq!(pipe.server.max_send_udp_payload_size(), expected_size);
+}
+
+#[rstest]
 fn resilience_against_migration_attack(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
@@ -12243,7 +12958,7 @@ fn resilience_against_migration_attack(
     config.set_initial_max_stream_data_bidi_remote(100000);
     config.set_initial_max_streams_bidi(2);
 
-    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 0);
 
     let client_addr = test_utils::Pipe::client_addr();
     let server_addr = test_utils::Pipe::server_addr();
@@ -12252,11 +12967,17 @@ fn resilience_against_migration_attack(
     const DATA_BYTES: usize = 24000;
     let buf = [42; DATA_BYTES];
     let mut recv_buf = [0; DATA_BYTES];
+    // The first write is limited by the congestion window, so the rest of
+    // the data is sent after the (spoofed) migration.
+    //
+    // The window also depends on the (TLS-dependent) amount of data acked
+    // while exchanging CIDs, so read it back instead of hardcoding it.
+    let recovery = &pipe.server.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.bytes_in_flight(), 0);
+    let cwnd = recovery.cwnd();
+    assert!(cwnd < DATA_BYTES);
     let send1_bytes = pipe.server.stream_send(1, &buf, true).unwrap();
-    assert_eq!(send1_bytes, match cc_algorithm_name {
-        "bbr2" | "bbr2_gcongestion" => by_boring!(b4: 13880, b5: 15032),
-        _ => 12000,
-    });
+    assert_eq!(send1_bytes, cwnd);
     assert_eq!(
         test_utils::process_flight(
             &mut pipe.client,
@@ -12355,6 +13076,35 @@ fn resilience_against_migration_attack(
     let (rcv_data_2, fin) = pipe.client.stream_recv(1, &mut recv_buf).unwrap();
     assert!(fin);
     assert_eq!(rcv_data_1 + rcv_data_2, DATA_BYTES);
+
+    // The client then migrates to a new address with a new CID. This releases
+    // the original path and retires its DCID, which the spoofed path reused as
+    // there was no spare one, so another flight from the spoofed address must
+    // not make the server send with it.
+    let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&cid, reset_token, true), Ok(1));
+    let (cid, reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.server.new_scid(&cid, reset_token, true), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let new_client_addr = "127.0.0.1:5678".parse().unwrap();
+    assert_eq!(pipe.client.probe_path(new_client_addr, server_addr), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.migrate(new_client_addr, server_addr), Ok(1));
+    assert_eq!(pipe.client.send_ack_eliciting(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_eq!(pipe.client.send_ack_eliciting(), Ok(()));
+    let mut faked_addr_flight =
+        test_utils::emit_flight(&mut pipe.client).unwrap();
+    faked_addr_flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = spoofed_client_addr);
+    assert_eq!(
+        test_utils::process_flight(&mut pipe.server, faked_addr_flight),
+        Ok(())
+    );
+    assert_eq!(pipe.advance(), Ok(()));
 }
 
 #[rstest]
@@ -12473,13 +13223,52 @@ fn send_ack_eliciting_causes_ping(
     // First establish a connection
     let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
 
     // Queue a PING frame
     pipe.server.send_ack_eliciting().unwrap();
 
-    // Make sure ping is sent
+    // Leave cwnd for the packet overhead, but not for the minimum payload.
+    let crypto_overhead = pipe.server.crypto_ctx[packet::Epoch::Application]
+        .crypto_overhead()
+        .unwrap();
+    let overhead = 1 + pipe.client.source_id().len() + 1 + crypto_overhead;
+    let active_pid = pipe.server.paths.get_active_path_id().unwrap();
+    let path = pipe.server.paths.get(active_pid).unwrap();
+    let cwnd_available = path.recovery.cwnd_available();
+    let pkt_num = pipe.server.next_pkt_num;
+    pipe.server.next_pkt_num += 1;
+    let sent_pkt = test_utils::helper_packet_sent(
+        pkt_num,
+        Instant::now(),
+        cwnd_available - overhead - PAYLOAD_MIN_LEN + 1,
+    );
+    let handshake_status = pipe.server.handshake_status();
+    pipe.server
+        .on_packet_sent(
+            active_pid,
+            sent_pkt,
+            packet::Epoch::Application,
+            handshake_status,
+            Instant::now(),
+        )
+        .unwrap();
+
+    // Make sure ping is not sent when it can't be padded
     let mut buf = [0; 1500];
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
+    assert_eq!(pipe.server.send(&mut buf), Err(Error::Done));
+
+    // Make sure ping is sent once the packet is acknowledged
+    let mut ranges = ranges::RangeSet::default();
+    ranges.insert(pkt_num..pkt_num + 1);
+    let frames = [frame::Frame::ACK {
+        ack_delay: 0,
+        ranges,
+        ecn_counts: None,
+    }];
+    let len = pipe
+        .send_pkt_to_server(Type::Short, &frames, &mut buf)
+        .unwrap();
 
     let frames =
         test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
@@ -12659,13 +13448,13 @@ fn stop_sending_stream_send_after_reset_stream_ack(
         Err(Error::StreamStopped(42))
     );
 
-    // Returning `StreamStopped` causes the stream to be collected.
-    assert_eq!(pipe.server.streams.len(), 9);
+    // Reporting STOP removes writability but still waits for RESET_STREAM ACK.
+    assert_eq!(pipe.server.streams.len(), 10);
     assert_eq!(pipe.server.writable().len(), 9);
 
     // Client acks RESET_STREAM frame.
     let mut ranges = ranges::RangeSet::default();
-    ranges.insert(0..12);
+    ranges.insert(pipe.server.next_pkt_num - 1..pipe.server.next_pkt_num);
 
     let frames = [frame::Frame::ACK {
         ack_delay: 15,
@@ -13541,9 +14330,54 @@ fn connect_custom_client_dcid() {
 }
 
 #[rstest]
-/// Tests that RESET_STREAM is retransmitted when the packet containing it is
-/// lost, even if the stream has been collected.
-fn reset_stream_retransmit_after_stream_collected(
+fn reset_stream_ack_cancels_retransmission(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] receive_fin: bool,
+) {
+    let mut buf = [0; 65535];
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(0, b"req", receive_fin), Ok(3));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((3, receive_fin)));
+    assert_eq!(pipe.server.stream_shutdown(0, Shutdown::Write, 42), Ok(()));
+
+    pipe.server.send(&mut buf).unwrap();
+    let reset_packet = pipe.server.next_pkt_num - 1;
+    pipe.server.streams.insert_reset(0, 42, 0);
+    pipe.server.send(&mut buf).unwrap();
+    pipe.server.streams.insert_reset(0, 42, 0);
+    assert!(pipe.server.streams.has_reset());
+
+    let mut ranges = ranges::RangeSet::default();
+    ranges.insert(reset_packet..reset_packet + 1);
+    let frames = [frame::Frame::ACK {
+        ack_delay: 0,
+        ranges,
+        ecn_counts: None,
+    }];
+    let written =
+        test_utils::encode_pkt(&mut pipe.client, Type::Short, &frames, &mut buf)
+            .unwrap();
+    assert_eq!(pipe.server_recv(&mut buf[..written]), Ok(written));
+    assert!(!pipe.server.streams.has_reset());
+    assert_eq!(pipe.server.streams.is_collected(0), receive_fin);
+
+    test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
+    pipe.server.send_ack_eliciting().unwrap();
+    let (written, _) = pipe.server.send(&mut buf).unwrap();
+    let frames =
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..written]).unwrap();
+    assert!(!frames
+        .iter()
+        .any(|frame| matches!(frame, frame::Frame::ResetStream { .. })));
+    assert!(!pipe.server.streams.has_reset());
+}
+
+#[rstest]
+/// Tests that a reset stream is retained for retransmission until RESET_STREAM
+/// is acknowledged.
+fn reset_stream_retransmit_before_collection(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
     let mut buf = [0; 65535];
@@ -13593,15 +14427,13 @@ fn reset_stream_retransmit_after_stream_collected(
     });
     assert!(has_reset_stream, "Expected RESET_STREAM in response");
 
-    // Now the application tries to write to the stream, which will return
-    // StreamStopped error and cause the stream to be collected.
+    // Reporting STOP does not collect the stream before RESET_STREAM is ACKed.
     assert_eq!(
         pipe.server.stream_writable(0, 1),
         Err(Error::StreamStopped(42))
     );
 
-    // Stream 0 should now be collected.
-    assert_eq!(pipe.server.streams.len(), 0);
+    assert_eq!(pipe.server.streams.len(), 1);
 
     // Trigger loss detection for the first RESET_STREAM packet and subsequent
     // retransmission. Confirm the new packet contains RESET_STREAM.
@@ -13609,7 +14441,8 @@ fn reset_stream_retransmit_after_stream_collected(
 
     let (len, _) = pipe.server.send(&mut buf).unwrap();
     let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len].to_vec())
+            .unwrap();
     let has_reset_stream = frames.iter().any(|f| {
         matches!(f, frame::Frame::ResetStream {
             stream_id: 0,
@@ -13620,8 +14453,11 @@ fn reset_stream_retransmit_after_stream_collected(
 
     assert!(
         has_reset_stream,
-        "RESET_STREAM should be retransmitted even after stream is collected"
+        "RESET_STREAM should be retransmitted before stream collection"
     );
+    assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.server.streams.is_collected(0));
 }
 
 #[rstest]
@@ -13771,10 +14607,11 @@ fn stream_empty_fin_is_not_complete_until_fin_acked(
 }
 
 #[rstest]
-/// Tests that a lost zero-length FIN is retransmitted after all stream data has
-/// already been acknowledged.
+/// Tests that a lost FIN is retransmitted after its data was already
+/// acknowledged, whether the lost frame carried data or not.
 fn stream_empty_fin_is_retransmitted(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] fin_with_data: bool,
 ) {
     let mut buf = [0; 65535];
 
@@ -13786,20 +14623,50 @@ fn stream_empty_fin_is_retransmitted(
     assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((5, true)));
 
     assert_eq!(pipe.server.stream_send(4, b"response", false), Ok(8));
-    assert_eq!(pipe.advance(), Ok(()));
-    assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
 
-    assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+    if fin_with_data {
+        // The PTO probe retransmits the data together with the FIN.
+        let data_flight = test_utils::emit_flight(&mut pipe.server).unwrap();
 
-    let (len, _) = pipe.server.send(&mut buf).unwrap();
-    let frames =
-        test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+        let timer = pipe.server.timeout().unwrap();
+        std::thread::sleep(timer + Duration::from_millis(1));
+        pipe.server.on_timeout();
 
-    assert!(frames.iter().any(|f| matches!(
-        f,
-        frame::Frame::Stream { stream_id: 4, data }
-            if data.off() == 8 && data.is_empty() && data.fin()
-    )));
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+
+        let (len, _) = pipe.server.send(&mut buf).unwrap();
+        let frames =
+            test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data }
+                if data.off() == 0 && data.len() == 8 && data.fin()
+        )));
+
+        // Lose the probe, but deliver and acknowledge the original data.
+        test_utils::process_flight(&mut pipe.client, data_flight).unwrap();
+        assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+        assert_eq!(pipe.server.streams.get(4).unwrap().send.ack_off(), 8);
+    } else {
+        assert_eq!(pipe.advance(), Ok(()));
+        assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, false)));
+
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+
+        let (len, _) = pipe.server.send(&mut buf).unwrap();
+        let frames =
+            test_utils::decode_pkt(&mut pipe.client, &mut buf[..len]).unwrap();
+
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data }
+                if data.off() == 8 && data.is_empty() && data.fin()
+        )));
+    }
 
     test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
 
@@ -13812,6 +14679,71 @@ fn stream_empty_fin_is_retransmitted(
         frame::Frame::Stream { stream_id: 4, data }
             if data.off() == 8 && data.is_empty() && data.fin()
     )));
+}
+
+#[rstest]
+/// Tests that a FIN is sent when retransmitted data ends before an already
+/// acknowledged tail, unless the FIN was already sent with that tail.
+fn stream_fin_is_sent_after_retransmission_before_acked_tail(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] fin_with_tail: bool,
+) {
+    let mut buf = [0; 65535];
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(4096);
+    config.set_initial_max_stream_data_bidi_local(1024);
+    config.set_initial_max_stream_data_bidi_remote(1024);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert_eq!(pipe.client.stream_send(4, b"hello", true), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((5, true)));
+
+    let data = vec![42; 256];
+    assert_eq!(pipe.server.stream_send(4, &data, fin_with_tail), Ok(256));
+
+    let mut flight =
+        test_utils::emit_flight_with_max_buffer(&mut pipe.server, 64, None, None)
+            .unwrap();
+    assert!(flight.len() > 3);
+
+    // Only deliver the last packet. Its ACK declares all the others lost.
+    let tail = flight.pop().unwrap();
+    test_utils::process_flight(&mut pipe.client, vec![tail]).unwrap();
+    test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
+
+    if !fin_with_tail {
+        assert_eq!(pipe.server.stream_send(4, b"", true), Ok(0));
+    }
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    let mut frames = Vec::new();
+
+    for (mut pkt, _) in flight.clone() {
+        frames
+            .extend(test_utils::decode_pkt(&mut pipe.client, &mut pkt).unwrap());
+    }
+
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        frame::Frame::Stream { stream_id: 4, data } if data.off() == 0
+    )));
+
+    // The FIN must be sent only when it wasn't already sent with the tail.
+    assert_eq!(
+        frames.iter().any(|f| matches!(
+            f,
+            frame::Frame::Stream { stream_id: 4, data } if data.fin()
+        )),
+        !fin_with_tail,
+        "unexpected FIN in {frames:?}"
+    );
+
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((256, true)));
 }
 
 #[rstest]

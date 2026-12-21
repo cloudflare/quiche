@@ -27,6 +27,7 @@
 use foundations::telemetry::log;
 use std::borrow::Cow;
 use std::fs::File;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +52,8 @@ pub(crate) struct Config {
     pub qlog_dir: Option<String>,
     pub qlog_compression: QlogCompression,
     pub has_gso: bool,
+    #[cfg_attr(not(apple_fast), expect(dead_code))]
+    pub has_gro: bool,
     pub pacing_offload: bool,
     pub enable_expensive_packet_count_metrics: bool,
     pub keylog_file: Option<File>,
@@ -90,6 +93,7 @@ impl Config {
 
         let SocketCapabilities {
             has_gso,
+            has_gro,
             has_txtime: pacing_offload,
             has_ippktinfo,
             has_ipv6pktinfo,
@@ -106,6 +110,7 @@ impl Config {
             qlog_dir: quic_settings.qlog_dir.clone(),
             qlog_compression: quic_settings.qlog_compression,
             has_gso,
+            has_gro,
             pacing_offload,
             enable_expensive_packet_count_metrics: quic_settings
                 .enable_expensive_packet_count_metrics,
@@ -180,6 +185,9 @@ fn make_quiche_config(
     config.set_initial_congestion_window_packets(
         quic_settings.initial_congestion_window_packets,
     );
+    config.set_unchecked_congestion_window(
+        quic_settings.unchecked_congestion_window,
+    );
     config.set_enable_relaxed_loss_threshold(
         quic_settings.enable_relaxed_loss_threshold,
     );
@@ -203,6 +211,11 @@ fn make_quiche_config(
     );
     config.grease(quic_settings.grease);
     config.set_max_amplification_factor(quic_settings.max_amplification_factor);
+    config.set_max_outstanding_sent_packets(
+        quic_settings
+            .max_outstanding_sent_packets
+            .and_then(NonZeroUsize::new),
+    );
     config.set_send_capacity_factor(quic_settings.send_capacity_factor);
     config.set_ack_delay_exponent(quic_settings.ack_delay_exponent);
     config.set_max_ack_delay(quic_settings.max_ack_delay);
@@ -305,4 +318,102 @@ fn read_file(path: &str) -> QuicResult<Vec<u8>> {
     std::fs::read(path)
         .with_context(|| format!("read {path}"))
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use quiche::CongestionControlAlgorithm;
+    use quiche::Error;
+
+    use super::make_quiche_config;
+    use crate::settings::ConnectionParams;
+    use crate::settings::QuicSettings;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn unchecked_congestion_window_reaches_connections() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 443));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let connection_id = quiche::ConnectionId::from_ref(&[0xba; 16]);
+
+        for algorithm in [
+            "reno",
+            "cubic",
+            "bbr2_gcongestion",
+            "congestion_window_unchecked",
+        ] {
+            let unsupported_algorithm =
+                algorithm.parse::<CongestionControlAlgorithm>().err();
+            for window in [
+                QuicSettings::default().unchecked_congestion_window,
+                0,
+                7,
+                40 * 1024 * 1024,
+            ] {
+                let settings = QuicSettings {
+                    cc_algorithm: algorithm.to_string(),
+                    unchecked_congestion_window: window,
+                    ..QuicSettings::default()
+                };
+                let expected_window =
+                    if algorithm == "congestion_window_unchecked" {
+                        window
+                    } else {
+                        settings.max_send_udp_payload_size *
+                            settings.initial_congestion_window_packets
+                    };
+                let params = ConnectionParams::new_client(
+                    settings,
+                    None,
+                    Default::default(),
+                );
+                let config = make_quiche_config(&params, false);
+                if let Some(expected_error) = &unsupported_algorithm {
+                    let error = config
+                        .err()
+                        .expect("unsupported controller must be rejected");
+                    assert_eq!(
+                        error.downcast_ref::<Error>(),
+                        Some(expected_error),
+                    );
+                    continue;
+                }
+                let mut config = config.expect("build shared QUIC configuration");
+
+                for (endpoint, connection) in [
+                    (
+                        "client",
+                        quiche::connect(
+                            None,
+                            &connection_id,
+                            local,
+                            peer,
+                            &mut config,
+                        )
+                        .expect("create client connection"),
+                    ),
+                    (
+                        "server",
+                        quiche::accept(
+                            &connection_id,
+                            None,
+                            local,
+                            peer,
+                            &mut config,
+                        )
+                        .expect("create server connection"),
+                    ),
+                ] {
+                    let path = connection
+                        .path_stats()
+                        .next()
+                        .expect("connection has an initial path");
+                    assert_eq!(
+                        path.cwnd, expected_window,
+                        "{endpoint}: {algorithm}, configured window {window}",
+                    );
+                }
+            }
+        }
+    }
 }

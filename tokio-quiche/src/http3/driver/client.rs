@@ -29,13 +29,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datagram_socket::StreamClosureKind;
 use foundations::telemetry::log;
 use quiche::h3;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use super::datagram;
+use super::DatagramFlowInfo;
+use super::DgramFlowId;
 use super::DriverHooks;
 use super::H3Command;
 use super::H3ConnectionError;
@@ -43,6 +44,7 @@ use super::H3ConnectionResult;
 use super::H3Controller;
 use super::H3Driver;
 use super::H3Event;
+use super::InboundFrame;
 use super::InboundFrameStream;
 use super::InboundHeaders;
 use super::IncomingH3Headers;
@@ -74,7 +76,8 @@ pub type ClientRequestSender = RequestSender<ClientH3Command, NewClientRequest>;
 #[derive(Debug)]
 pub struct NewClientRequest {
     /// A user-defined identifier to match [`ClientH3Event::NewOutboundRequest`]
-    /// to its original [`NewClientRequest`]. This ID is not used anywhere else.
+    /// or [`ClientH3Event::OutboundRequestFailed`] to its original
+    /// [`NewClientRequest`]. This ID is not used anywhere else.
     pub request_id: u64,
     /// The [`h3::Header`]s that make up this request.
     pub headers: Vec<h3::Header>,
@@ -93,6 +96,12 @@ pub enum ClientH3Event {
         stream_id: u64,
         request_id: u64,
     },
+    /// The request with the given `request_id` was not sent to the peer
+    /// because of `error`. The connection stays open.
+    OutboundRequestFailed {
+        request_id: u64,
+        error: H3ConnectionError,
+    },
 }
 
 impl From<H3Event> for ClientH3Event {
@@ -107,7 +116,9 @@ pub enum ClientH3Command {
     Core(H3Command),
     /// Send a new HTTP request over the [`quiche::h3::Connection`]. The driver
     /// will allocate a stream ID and report it back to the controller via
-    /// [`ClientH3Event::NewOutboundRequest`].
+    /// [`ClientH3Event::NewOutboundRequest`]. A request blocked while the
+    /// retry backlog is full is reported via
+    /// [`ClientH3Event::OutboundRequestFailed`] instead.
     ClientRequest(NewClientRequest),
 }
 
@@ -134,15 +145,28 @@ impl From<NewClientRequest> for ClientH3Command {
 ///
 /// The `send` and `recv` halves are passed to the [ClientH3Controller] in an
 /// [`H3Event::IncomingHeaders`] once the server's response has been received.
+/// If this was a DATAGRAM-capable request (e.g. CONNECT-UDP), `dgram_flow`
+/// carries the pre-allocated flow channels.
+/// The lifetime of the DATAGRAM exchange is tied to the lifetime of the
+/// regular stream-based `send` and `recv`. Dropping them closes the datagram
+/// exchange.
 struct PendingClientRequest {
     send: OutboundFrameSender,
     recv: InboundFrameStream,
+    /// Pre-allocated DATAGRAM flow channels, if this request carries datagram
+    /// semantics. `None` for ordinary requests.
+    dgram_flow: Option<DatagramFlowInfo>,
 }
 
 /// Retry delay when `StreamBlocked` or `StreamLimit` is returned by
 /// `send_request`. Both errors are transient: the peer will open more
 /// stream credit or flow-control window within a few milliseconds.
 const BLOCKED_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Maximum number of requests waiting in `queued_requests` for a retry.
+/// Further blocked requests fail with [`h3::Error::RequestCancelled`] via
+/// [`ClientH3Event::OutboundRequestFailed`].
+pub(crate) const MAX_QUEUED_REQUEST_BACKLOG: usize = 250;
 
 pub struct ClientHooks {
     /// Mapping from stream IDs to the associated [`PendingClientRequest`].
@@ -186,7 +210,9 @@ impl ClientHooks {
     ///
     /// If the connection temporarily cannot open a new stream (`StreamBlocked`
     /// or `StreamLimit`), the request is pushed onto `queued_requests` and
-    /// will be retried after [`BLOCKED_RETRY_DELAY`].
+    /// will be retried after [`BLOCKED_RETRY_DELAY`]. Once
+    /// [`MAX_QUEUED_REQUEST_BACKLOG`] requests are queued, the request is
+    /// failed instead.
     fn initiate_request(
         driver: &mut H3Driver<Self>, qconn: &mut QuicheConnection,
         request: NewClientRequest,
@@ -200,6 +226,25 @@ impl ClientHooks {
         ) {
             Ok(id) => id,
             Err(ref err) if Self::is_retriable_send_error(err) => {
+                if driver.hooks.queued_requests.len() >=
+                    MAX_QUEUED_REQUEST_BACKLOG
+                {
+                    log::warn!(
+                        "send_request blocked and retry backlog full, failing request";
+                        "request_id" => request.request_id,
+                        "error" => %err,
+                    );
+                    let _ = driver.h3_event_sender.send(
+                        ClientH3Event::OutboundRequestFailed {
+                            request_id: request.request_id,
+                            error: H3ConnectionError::H3(
+                                h3::Error::RequestCancelled,
+                            ),
+                        },
+                    );
+                    return Ok(());
+                }
+
                 log::debug!(
                     "send_request blocked, queuing for retry";
                     "request_id" => request.request_id,
@@ -212,44 +257,47 @@ impl ClientHooks {
         };
 
         // log::info!("sent h3 request"; "stream_id" => stream_id);
-        let (mut stream_ctx, send, recv) =
-            StreamCtx::new(stream_id, STREAM_CAPACITY);
+        let (mut stream_ctx, send, recv) = StreamCtx::new(
+            stream_id,
+            STREAM_CAPACITY,
+            driver.ready_stream_sender.clone(),
+        );
 
         if body_finished {
             // `send_request()` already sent FIN for bodyless requests, so
             // mark the send side complete and drop the outbound-frame receiver
             // since no body will be sent.
-            stream_ctx.fin_or_reset_sent = true;
-            stream_ctx.recv = None;
-            stream_ctx
-                .audit_stats
-                .set_sent_stream_fin(StreamClosureKind::Explicit);
+            H3Driver::<ClientHooks>::on_fin_sent(&mut stream_ctx)?;
         }
 
-        if let Some(quarter_stream_id) =
+        let dgram_flow_info = if let Some(quarter_stream_id) =
             datagram::extract_quarter_stream_id(stream_id, &request.headers)
         {
             log::info!(
                 "creating new flow for MASQUE request";
                 "stream_id" => stream_id,
-                "quarter_stream_id" => quarter_stream_id,
+                "quarter_stream_id" => quarter_stream_id.id(),
             );
-            let _ = driver.get_or_insert_flow(quarter_stream_id)?;
             stream_ctx.associated_dgram_flow_id = Some(quarter_stream_id);
-        }
+            Some(driver.establish_flow(qconn, stream_id, quarter_stream_id)?)
+        } else {
+            None
+        };
 
         if let Some(body_writer) = request.body_writer {
             let _ = body_writer.send(send.clone());
-            driver
-                .waiting_streams
-                .push(stream_ctx.wait_for_recv(stream_id));
+            stream_ctx.wait_for_recv();
         }
 
         driver.insert_stream(stream_id, stream_ctx);
         driver
             .hooks
             .pending_requests
-            .insert(stream_id, PendingClientRequest { send, recv });
+            .insert(stream_id, PendingClientRequest {
+                send,
+                recv,
+                dgram_flow: dgram_flow_info,
+            });
 
         // Notify the H3Controller that we've allocated a stream_id for a
         // given request_id.
@@ -287,12 +335,18 @@ impl ClientHooks {
             recv: pending_request.recv,
             read_fin: !has_body,
             h3_audit_stats: Arc::clone(&stream_ctx.audit_stats),
+            dgram_flow: pending_request.dgram_flow,
         };
 
         driver
             .h3_event_sender
             .send(H3Event::IncomingHeaders(headers).into())
             .map_err(|_| H3ConnectionError::ControllerWentAway)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_request_count(&self) -> usize {
+        self.pending_requests.len()
     }
 }
 
@@ -333,6 +387,27 @@ impl DriverHooks for ClientHooks {
             return Ok(());
         };
         Self::handle_response(driver, headers, pending_request)
+    }
+
+    fn stream_recv_closed(driver: &mut H3Driver<Self>, stream_id: u64) {
+        driver.hooks.pending_requests.remove(&stream_id);
+    }
+
+    fn stream_closed(driver: &mut H3Driver<Self>, stream_id: u64) {
+        driver.hooks.pending_requests.remove(&stream_id);
+    }
+
+    /// Client-side datagram receive policy: deliver to the flow if it exists,
+    /// otherwise drop. The client always establishes flows before
+    /// sending CONNECT requests, so receiving a datagram for an unknown flow is
+    /// either a peer misbehaviour or reordered packets after the flow has
+    /// closed.
+    fn handle_incoming_dgram(
+        driver: &mut H3Driver<Self>, flow_id: DgramFlowId, dgram: InboundFrame,
+    ) {
+        if let Some(flow) = driver.get_flow(flow_id) {
+            flow.send_best_effort(dgram);
+        }
     }
 
     fn conn_command(
