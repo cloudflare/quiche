@@ -70,7 +70,7 @@ impl ModeImpl for Drain {
         // gain.
         self.model.set_cwnd_gain(params.drain_cwnd_gain);
 
-        let drain_target = self.drain_target();
+        let drain_target = self.drain_target(congestion_event.min_cwnd);
         if congestion_event.bytes_in_flight <= drain_target {
             return self.into_probe_bw(
                 event_time,
@@ -114,7 +114,57 @@ impl Drain {
         next_mode
     }
 
-    fn drain_target(&self) -> usize {
-        self.model.bdp0()
+    fn drain_target(&self, min_cwnd: usize) -> usize {
+        self.model.bdp0().max(min_cwnd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::gcongestion::bbr2::DEFAULT_PARAMS;
+    use std::time::Duration;
+
+    #[test]
+    fn drain_ends_at_min_cwnd_when_bdp_is_smaller() {
+        let params = &DEFAULT_PARAMS;
+        let now = Instant::now();
+        let min_cwnd = 4 * 1200;
+        // Without bandwidth samples the BDP is zero.
+        let model = BBRv2NetworkModel::new(params, Duration::from_millis(333));
+        let drain = Drain {
+            model,
+            cycle: Cycle::default(),
+        };
+
+        let on_bytes_in_flight = |mode: Drain, bytes_in_flight| {
+            let mut event = BBRv2CongestionEvent::new(
+                now,
+                min_cwnd,
+                min_cwnd,
+                bytes_in_flight,
+                false,
+            );
+            event.bytes_in_flight = bytes_in_flight;
+            mode.on_congestion_event(
+                bytes_in_flight,
+                now,
+                &[],
+                &[],
+                &mut event,
+                0,
+                params,
+                &mut RecoveryStats::default(),
+                min_cwnd,
+            )
+        };
+
+        let Mode::Drain(drain) = on_bytes_in_flight(drain, min_cwnd + 1) else {
+            panic!("left drain above the minimum congestion window");
+        };
+        assert!(matches!(
+            on_bytes_in_flight(drain, min_cwnd),
+            Mode::ProbeBW(_)
+        ));
     }
 }

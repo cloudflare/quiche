@@ -658,6 +658,7 @@ mod tests {
                 BBRv2CongestionEvent {
                     event_time: probe_bw.cycle.start_time,
                     prior_cwnd: probe_bw.model.inflight_hi(),
+                    min_cwnd: 0,
                     prior_bytes_in_flight: probe_bw.model.inflight_hi(),
                     bytes_in_flight: 0,
                     bytes_acked,
