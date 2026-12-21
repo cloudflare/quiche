@@ -3263,9 +3263,12 @@ impl<F: BufFactory> Connection<F> {
             drop_pkt_on_err(e, self.recv_count, self.is_server, &self.trace_id)
         })?;
 
-        // RFC 9000 requires the reserved bits to be zero after header
-        // protection is removed. Keep the value until packet protection has
-        // been authenticated; only then can a peer be penalized for it.
+        // Retry and Version Negotiation packets return before decrypt_hdr,
+        // so this applies only to protected packet types. RFC 9000 requires
+        // the reserved bits in those packets to be zero; the unused bits in
+        // Retry and Version Negotiation packets must instead be ignored.
+        // Keep the value until packet protection has been authenticated;
+        // only then can a peer be penalized for it.
         let reserved_bits = reserved_bits(b.buf()[0], hdr.ty);
 
         let pn = packet::decode_pkt_num(
