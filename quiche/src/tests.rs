@@ -7402,13 +7402,7 @@ fn client_rst_stream_while_bytes_in_flight_with_packet_loss(
     assert_eq!(pipe.server.streams.tx_buffered(), 0);
 
     let send_result = pipe.server.stream_send(8, &send_buf, false).unwrap();
-    if cc_algorithm_name != "cubic" {
-        assert_eq!(send_result, expected_cwnd);
-    } else {
-        // cubic adjusts the congestion window downwards due to the
-        // lost packet.  The exact send size varies.
-        assert!((15000..17000).contains(&send_result));
-    }
+    assert_eq!(send_result, expected_cwnd);
     assert_eq!(pipe.server.streams.tx_buffered(), send_result);
     assert_eq!(
         pipe.server
