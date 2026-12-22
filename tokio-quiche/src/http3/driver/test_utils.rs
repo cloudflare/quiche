@@ -207,13 +207,6 @@ impl<H: DriverHooks + GetConnectionForHook> DriverTestHelper<H> {
         Ok(())
     }
 
-    /// call `forward_settings()` on the driver. This will enqueue an
-    /// IncomingSettings event for the controller
-    /// deal with IncomingSettings events
-    pub fn forward_settings(&mut self) -> anyhow::Result<()> {
-        Ok(self.driver.forward_settings()?)
-    }
-
     /// Run one iteration of the work loop *without* advancing the pipe
     pub fn work_loop_iter(&mut self) -> anyhow::Result<()> {
         let qconn = H::qconn(&mut self.pipe);
@@ -230,7 +223,6 @@ impl<H: DriverHooks + GetConnectionForHook> DriverTestHelper<H> {
             .unwrap_or(Ok(()))
             .map_err(anyhow::Error::from_boxed)
             .context("wait_for_data")?;
-        self.forward_settings()?;
 
         Ok(())
     }

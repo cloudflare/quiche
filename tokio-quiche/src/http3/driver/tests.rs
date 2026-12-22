@@ -285,6 +285,24 @@ mod client_side_driver {
         Reset,
     }
 
+    /// A client has to know the server's SETTINGS before it may send an
+    /// extended CONNECT, so they can't depend on a response arriving first.
+    #[test]
+    fn client_forwards_settings_before_any_request() {
+        let mut helper = DriverTestHelper::<ClientHooks>::new().unwrap();
+        helper.complete_handshake().unwrap();
+        // `complete_handshake()` marks SETTINGS as already forwarded.
+        helper.driver.settings_received_and_forwarded = false;
+        helper.advance_and_run_loop().unwrap();
+
+        assert_matches!(
+            helper.driver_recv_core_event(),
+            Ok(H3Event::IncomingSettings { .. })
+        );
+        // SETTINGS are only forwarded once.
+        assert!(helper.driver_recv_core_event().is_err());
+    }
+
     #[rstest]
     #[case::fin(PeerTermination::Fin)]
     #[case::reset(PeerTermination::Reset)]
@@ -1188,6 +1206,22 @@ mod server_side_driver {
     use crate::ApplicationOverQuic as _;
 
     use super::*;
+
+    #[test]
+    fn server_forwards_settings_before_any_request() {
+        let mut helper = DriverTestHelper::<ServerHooks>::new().unwrap();
+        helper.complete_handshake().unwrap();
+        // `complete_handshake()` marks SETTINGS as already forwarded.
+        helper.driver.settings_received_and_forwarded = false;
+        helper.advance_and_run_loop().unwrap();
+
+        assert_matches!(
+            helper.driver_recv_core_event(),
+            Ok(H3Event::IncomingSettings { .. })
+        );
+        // SETTINGS are only forwarded once.
+        assert!(helper.driver_recv_core_event().is_err());
+    }
 
     /// Server-side equivalent of
     /// [`client_side_driver::client_body_recv_buf_not_allocated_when_idle`]:
@@ -3369,6 +3403,31 @@ mod server_side_driver {
             h3::WireErrorCode::NoError as u64,
             "should close with H3 NoError"
         );
+    }
+
+    // SETTINGS have a stream of their own, so packet loss can deliver them
+    // after a request whose handler has already dropped the H3Controller.
+    #[test]
+    fn late_settings_keep_connection_alive_after_controller_drop() {
+        let mut helper = DriverTestHelper::<ServerHooks>::new().unwrap();
+        helper.complete_handshake().unwrap();
+        helper
+            .peer_client_send_request(make_request_headers("GET"), false)
+            .unwrap();
+        helper.advance_and_run_loop().unwrap();
+        let _request = assert_matches!(
+            helper.driver_recv_server_event().unwrap(),
+            ServerH3Event::Headers { incoming_headers, .. } => incoming_headers
+        );
+
+        drop(helper.controller);
+        // `complete_handshake()` marks SETTINGS as already forwarded. Act as if
+        // they have only just been received.
+        helper.driver.settings_received_and_forwarded = false;
+
+        assert!(helper.driver.process_reads(&mut helper.pipe.server).is_ok());
+        assert!(helper.pipe.server.local_error().is_none());
+        assert_eq!(helper.driver.stream_map.len(), 1);
     }
 
     // Test that dropping the H3Controller when there are active streams/flows
