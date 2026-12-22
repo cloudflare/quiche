@@ -153,6 +153,11 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
     /// created streams, to prevent peers from re-creating them.
     collected: CollectedStreams,
 
+    /// IDs of streams collected since they were last drained, so that a layer
+    /// on top of the transport can release its own state for them. `None`
+    /// unless tracking was requested.
+    newly_collected: Option<Vec<u64>>,
+
     /// Peer's maximum bidirectional stream count limit.
     peer_max_streams_bidi: u64,
 
@@ -677,6 +682,10 @@ impl<F: BufFactory> StreamMap<F> {
         self.remove_flushable(&s.priority_key);
 
         self.collected.insert(stream_id);
+
+        if let Some(newly_collected) = &mut self.newly_collected {
+            newly_collected.push(stream_id);
+        }
     }
 
     /// Collects a completed stream when no application notification remains.
@@ -764,6 +773,20 @@ impl<F: BufFactory> StreamMap<F> {
     /// Returns true if the stream has been collected.
     pub fn is_collected(&self, stream_id: u64) -> bool {
         self.collected.contains(stream_id)
+    }
+
+    /// Starts recording the IDs of collected streams.
+    ///
+    /// Once called, the IDs have to be drained regularly.
+    pub(crate) fn track_collected(&mut self) {
+        self.newly_collected.get_or_insert_with(Vec::new);
+    }
+
+    /// Returns the IDs of the streams collected since the last call.
+    pub(crate) fn drain_collected(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.newly_collected
+            .iter_mut()
+            .flat_map(|ids| ids.drain(..))
     }
 
     /// Returns true if there are any streams that have data to write.

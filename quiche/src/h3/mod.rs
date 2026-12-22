@@ -2133,6 +2133,14 @@ impl Connection {
             return Err(Error::Done);
         }
 
+        // Release the state of streams that the transport has collected. Some
+        // of them might never be finished at the HTTP/3 layer, for example when
+        // reset with stream_shutdown(). Nothing is left to read or write on a
+        // collected stream, and queued Finished events only need its ID.
+        for stream_id in conn.streams.drain_collected() {
+            self.streams.remove(&stream_id);
+        }
+
         // Process control streams first.
         if let Some(stream_id) = self.peer_control_stream_id {
             match self.process_control_stream(conn, stream_id) {
@@ -2502,6 +2510,10 @@ impl Connection {
     fn send_settings<F: BufFactory>(
         &mut self, conn: &mut super::Connection<F>,
     ) -> Result<()> {
+        // poll() releases the state of the streams collected by the transport,
+        // so start recording them before HTTP/3 opens any stream.
+        conn.streams.track_collected();
+
         let stream_id = match self
             .open_uni_stream(conn, stream::HTTP3_CONTROL_STREAM_TYPE_ID)
         {
@@ -5476,6 +5488,9 @@ mod tests {
         let mut s = Session::new().unwrap();
         s.handshake().unwrap();
 
+        let init_streams_client = s.client.streams.len();
+        let init_streams_server = s.server.streams.len();
+
         s.client
             .send_priority_update_for_request(&mut s.pipe.client, 0, &Priority {
                 urgency: 3,
@@ -5532,6 +5547,12 @@ mod tests {
         );
         assert!(s.pipe.server.streams.is_collected(0));
         assert!(s.pipe.client.streams.is_collected(0));
+
+        // The HTTP/3 state of the collected stream is released.
+        assert_eq!(s.poll_server(), Err(Error::Done));
+        assert_eq!(s.poll_client(), Err(Error::Done));
+        assert_eq!(s.client.streams.len(), init_streams_client);
+        assert_eq!(s.server.streams.len(), init_streams_server);
     }
 
     #[test]
@@ -8754,6 +8775,87 @@ mod tests {
         // The server stream should be gone now
         assert_eq!(s.client.streams.len(), init_streams_client);
         assert_eq!(s.server.streams.len(), init_streams_server);
+    }
+
+    #[test]
+    /// Stream state is released when recv_body() consumes the reset.
+    fn reset_consumed_by_recv_body_releases_stream_state() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let init_streams_server = s.server.streams.len();
+
+        let (stream, req) = s.send_request(false).unwrap();
+        s.send_body_client(stream, false).unwrap();
+
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+        assert_eq!(s.poll_server(), Ok((stream, Event::Data)));
+
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Write, 0x10c)
+            .unwrap();
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Read, 0x10c)
+            .unwrap();
+        s.advance().unwrap();
+
+        assert_eq!(
+            s.recv_body_server(stream, &mut [0; 100]),
+            Err(Error::TransportError(crate::Error::StreamReset(0x10c)))
+        );
+        assert_eq!(
+            s.pipe.server.stream_capacity(stream),
+            Err(crate::Error::StreamStopped(0x10c))
+        );
+        s.advance().unwrap();
+        assert!(s.pipe.server.streams.is_collected(stream));
+
+        assert_eq!(s.poll_server(), Err(Error::Done));
+        assert_eq!(s.server.streams.len(), init_streams_server);
+    }
+
+    #[test]
+    /// A queued Finished event is still returned when the transport stream was
+    /// collected before the application polled for it.
+    fn finished_event_after_stream_collection() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let init_streams_client = s.client.streams.len();
+
+        let (stream, req) = s.send_request(false).unwrap();
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+
+        // The request is ended by a reset, so HTTP/3 never sees the local side
+        // as finished.
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Write, 0x10c)
+            .unwrap();
+        s.advance().unwrap();
+        assert_eq!(s.poll_server(), Ok((stream, Event::Reset(0x10c))));
+
+        let resp = s.send_response(stream, true).unwrap();
+        let ev_headers = Event::Headers {
+            list: resp,
+            more_frames: false,
+        };
+        assert_eq!(s.poll_client(), Ok((stream, ev_headers)));
+        assert!(s.pipe.client.streams.is_collected(stream));
+
+        assert_eq!(s.poll_client(), Ok((stream, Event::Finished)));
+        assert_eq!(s.poll_client(), Err(Error::Done));
+        assert_eq!(s.client.streams.len(), init_streams_client);
     }
 }
 
