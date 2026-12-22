@@ -89,6 +89,10 @@ pub struct State {
 
     alpha_aimd: f64,
 
+    // CUBIC growth epoch start time, shifted forward across idle gaps without
+    // modifying `Congestion::congestion_recovery_start_time`.
+    epoch_start: Option<Instant>,
+
     // Used in CUBIC fix (see on_packet_sent())
     last_sent_time: Option<Instant>,
 
@@ -119,6 +123,8 @@ struct PriorState {
     k: f64,
 
     epoch_start: Option<Instant>,
+
+    recovery_start_time: Option<Instant>,
 
     lost_count: usize,
 }
@@ -173,7 +179,7 @@ fn on_packet_sent(
     let cubic = &mut r.cubic_state;
 
     if bytes_in_flight == 0 {
-        if let Some(recovery_start_time) = r.congestion_recovery_start_time {
+        if let Some(epoch_start) = cubic.epoch_start {
             // Measure idle from the most recent activity: either the
             // last ACK (approximating when bif hit 0) or the last data
             // send, whichever is later. Using last_sent_time alone
@@ -188,8 +194,7 @@ fn on_packet_sent(
             if let Some(idle_start) = idle_start {
                 if idle_start < now {
                     let delta = now - idle_start;
-                    r.congestion_recovery_start_time =
-                        Some(recovery_start_time + delta);
+                    cubic.epoch_start = Some(epoch_start + delta);
                 }
             }
         }
@@ -225,6 +230,9 @@ fn on_packet_acked(
 
         return;
     }
+
+    // Clear any leftover PRR credit once recovery has ended.
+    r.prr.snd_cnt = 0;
 
     if r.app_limited {
         return;
@@ -277,7 +285,7 @@ fn on_packet_acked(
         // Congestion avoidance.
         let ca_start_time;
 
-        // In CSS, use css_start_time instead of congestion_recovery_start_time.
+        // In CSS, use css_start_time instead of CUBIC's epoch_start.
         if r.hystart.in_css() {
             ca_start_time = r.hystart.css_start_time().unwrap();
 
@@ -290,13 +298,13 @@ fn on_packet_acked(
                 r.cubic_state.alpha_aimd = ALPHA_AIMD;
             }
         } else {
-            match r.congestion_recovery_start_time {
+            match r.cubic_state.epoch_start {
                 Some(t) => ca_start_time = t,
                 None => {
                     // When we come here without congestion_event() triggered,
-                    // initialize congestion_recovery_start_time, w_max and k.
+                    // initialize epoch_start, w_max and k.
                     ca_start_time = now;
-                    r.congestion_recovery_start_time = Some(now);
+                    r.cubic_state.epoch_start = Some(now);
 
                     r.cubic_state.w_max = r.congestion_window as f64;
                     r.cubic_state.k = 0.0;
@@ -364,6 +372,7 @@ fn congestion_event(
     // start of the previous congestion recovery period.
     if !in_congestion_recovery {
         r.congestion_recovery_start_time = Some(now);
+        r.cubic_state.epoch_start = Some(now);
 
         // Fast convergence
         if (r.congestion_window as f64) < r.cubic_state.w_max {
@@ -405,7 +414,8 @@ fn checkpoint(r: &mut Congestion) {
     r.cubic_state.prior.ssthresh = r.ssthresh.get();
     r.cubic_state.prior.w_max = r.cubic_state.w_max;
     r.cubic_state.prior.k = r.cubic_state.k;
-    r.cubic_state.prior.epoch_start = r.congestion_recovery_start_time;
+    r.cubic_state.prior.epoch_start = r.cubic_state.epoch_start;
+    r.cubic_state.prior.recovery_start_time = r.congestion_recovery_start_time;
     r.cubic_state.prior.lost_count = r.lost_count;
 }
 
@@ -423,7 +433,8 @@ fn rollback(r: &mut Congestion) -> bool {
     r.ssthresh.update(r.cubic_state.prior.ssthresh, false);
     r.cubic_state.w_max = r.cubic_state.prior.w_max;
     r.cubic_state.k = r.cubic_state.prior.k;
-    r.congestion_recovery_start_time = r.cubic_state.prior.epoch_start;
+    r.cubic_state.epoch_start = r.cubic_state.prior.epoch_start;
+    r.congestion_recovery_start_time = r.cubic_state.prior.recovery_start_time;
 
     true
 }
@@ -918,10 +929,15 @@ mod tests {
             sender.congestion_window,
             post_loss_cwnd,
         );
-        // Recovery start hasn't changed.
+        // Neither recovery start nor CUBIC epoch shifted without an idle gap.
         assert_eq!(
             sender.congestion_recovery_start_time.unwrap() -
                 initial_recovery_start_time,
+            Duration::ZERO,
+            "recovery start should not have shifted without idle gap",
+        );
+        assert_eq!(
+            sender.cubic_state.epoch_start.unwrap() - initial_recovery_start_time,
             Duration::ZERO,
             "epoch should not have shifted without idle gap",
         );
@@ -972,34 +988,47 @@ mod tests {
         sender.advance_time(rtt);
         sender.ack_n_packets(packets_per_burst, size);
 
-        // After one RTT of sending post-idle, cwnd should not have
-        // shrunk.
-        assert_eq!(sender.congestion_window, post_loss_cwnd);
-
-        // Verify recovery_start_time was shifted forward (i.e., the
-        // idle shift logic ran).
-        let recovery_start = sender.congestion_recovery_start_time.unwrap();
+        // After one RTT of sending post-idle, cwnd exits recovery and resumes
+        // gradual growth from the shifted epoch rather than jumping as if 5s
+        // of active congestion avoidance had elapsed (which would add multiple
+        // MSS in a single RTT).
         assert!(
-            recovery_start >
+            sender.congestion_window >= post_loss_cwnd &&
+                sender.congestion_window <= post_loss_cwnd + size,
+            "cwnd should resume smoothly after idle shift (got {}, post-loss {})",
+            sender.congestion_window,
+            post_loss_cwnd,
+        );
+
+        // Verify CUBIC epoch_start shifted forward by the idle duration while
+        // congestion_recovery_start_time remained anchored at the loss time.
+        let epoch_start = sender.cubic_state.epoch_start.unwrap();
+        assert!(
+            epoch_start >
                 sender.cubic_state.last_sent_time.unwrap() - idle_duration,
             "epoch should have been shifted forward by idle period",
         );
         assert_eq!(
-            recovery_start - sender.cubic_state.last_sent_time.unwrap(),
+            epoch_start - sender.cubic_state.last_sent_time.unwrap(),
             Duration::ZERO,
             "epoch should have been shifted forward by idle period",
         );
         assert_eq!(
-            recovery_start - initial_recovery_start,
+            epoch_start - initial_recovery_start,
             idle_duration,
-            "Recovery start should have moved forward by the idle duration",
+            "CUBIC epoch start should have moved forward by the idle duration",
+        );
+        assert_eq!(
+            sender.congestion_recovery_start_time,
+            Some(initial_recovery_start),
+            "Recovery start must not shift on idle",
         );
     }
 
     #[test]
     fn cubic_zero_bytes_sent_no_epoch_shift() {
         // A zero-byte packet (e.g. PADDING-only) must NOT shift
-        // congestion_recovery_start_time or update last_sent_time.
+        // epoch_start, congestion_recovery_start_time, or last_sent_time.
         let mut sender = test_sender();
         let size = sender.max_datagram_size;
         let rtt = Duration::from_millis(100);
@@ -1018,6 +1047,7 @@ mod tests {
 
         // Record state before zero-byte send.
         let recovery_start_before = sender.congestion_recovery_start_time;
+        let epoch_start_before = sender.cubic_state.epoch_start;
         let last_sent_before = sender.cubic_state.last_sent_time;
 
         // Advance time so any shift would be visible.
@@ -1026,14 +1056,142 @@ mod tests {
         // Send a zero-byte packet (simulates PADDING-only).
         sender.send_packet(0);
 
-        // Neither recovery_start_time nor last_sent_time should change.
+        // None of recovery_start_time, epoch_start, or last_sent_time should
+        // change.
         assert_eq!(
             sender.congestion_recovery_start_time, recovery_start_before,
             "recovery_start_time must not shift on zero-byte send",
         );
         assert_eq!(
+            sender.cubic_state.epoch_start, epoch_start_before,
+            "epoch_start must not shift on zero-byte send",
+        );
+        assert_eq!(
             sender.cubic_state.last_sent_time, last_sent_before,
             "last_sent_time must not update on zero-byte send",
+        );
+    }
+
+    #[test]
+    fn cubic_idle_after_loss_does_not_keep_packet_in_recovery() {
+        use crate::packet::Epoch;
+        use crate::ranges::RangeSet;
+        use crate::recovery::HandshakeStatus;
+        use crate::recovery::RecoveryConfig;
+        use crate::recovery::Sent;
+        use smallvec::smallvec;
+
+        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm(CongestionControlAlgorithm::CUBIC);
+        cfg.set_max_send_udp_payload_size(1350);
+        cfg.set_initial_congestion_window_packets(2);
+        cfg.enable_pacing(false);
+        let recovery_config = RecoveryConfig::from_config(&cfg);
+        let mut r = LegacyRecovery::new_with_config(&recovery_config);
+
+        let hs = HandshakeStatus {
+            has_handshake_keys: true,
+            peer_verified_address: true,
+            completed: true,
+        };
+
+        let send =
+            |r: &mut LegacyRecovery, pn: u64, size: usize, now: Instant| {
+                let pkt = Sent {
+                    pkt_num: pn,
+                    frames: smallvec![],
+                    time_sent: now,
+                    time_acked: None,
+                    time_lost: None,
+                    size,
+                    ack_eliciting: true,
+                    in_flight: true,
+                    delivered: 0,
+                    delivered_time: now,
+                    first_sent_time: now,
+                    is_app_limited: false,
+                    tx_in_flight: 0,
+                    lost: 0,
+                    has_data: true,
+                    is_pmtud_probe: false,
+                };
+                r.on_packet_sent(pkt, Epoch::Application, hs, now, "");
+            };
+
+        let ack = |r: &mut LegacyRecovery, pn: u64, now: Instant| {
+            let mut ranges = RangeSet::default();
+            ranges.insert(pn..pn + 1);
+            r.on_ack_received(&ranges, 0, Epoch::Application, hs, now, None, "")
+                .unwrap()
+        };
+
+        let start = Instant::now();
+        let rtt = Duration::from_millis(40);
+
+        // Send two packets together and ACK only the second one.
+        send(&mut r, 0, 143, start);
+        send(&mut r, 1, 143, start);
+        let _ = ack(&mut r, 1, start + rtt);
+        assert_eq!(r.cwnd(), 2700);
+
+        // Trigger loss timeout for packet 0 so recovery starts after last ACK.
+        let loss_time = r.loss_detection_timer().unwrap();
+        assert!(loss_time > start + rtt);
+        r.on_loss_detection_timeout(hs, loss_time, "");
+        assert_eq!(r.bytes_in_flight(), 0);
+        assert_eq!(r.cwnd(), 2700);
+        assert_eq!(r.congestion.congestion_recovery_start_time, Some(loss_time));
+
+        // After an idle gap, send a new packet. The recovery cutoff must remain
+        // at loss_time so the post-loss packet is not trapped in recovery.
+        let sent_time = loss_time + Duration::from_secs(1);
+        send(&mut r, 2, 1350, sent_time);
+        assert_eq!(r.congestion.congestion_recovery_start_time, Some(loss_time));
+        assert!(!r.congestion.in_congestion_recovery(sent_time));
+
+        // ACKing the post-loss packet must not award PRR credit or inflate
+        // cwnd_available() beyond cwnd.
+        let outcome = ack(&mut r, 2, sent_time + rtt);
+        assert_eq!(outcome.acked_bytes, 1350);
+        assert_eq!(r.congestion.prr.snd_cnt, 0);
+        assert_eq!(r.cwnd(), 2700);
+        assert_eq!(r.cwnd_available(), 2700);
+    }
+
+    #[test]
+    fn cubic_recovery_exit_clears_unused_prr_credit() {
+        let mut sender = test_sender();
+        let size = sender.max_datagram_size;
+        let rtt = Duration::from_millis(100);
+
+        for _ in 0..sender.initial_congestion_window_packets {
+            sender.send_packet(size);
+        }
+
+        sender.update_rtt(rtt);
+        sender.advance_time(rtt);
+        sender.lose_n_packets(1, size, None);
+
+        // ACK an in-recovery packet to accumulate unused PRR credit.
+        sender.ack_n_packets(1, size);
+        assert!(sender.prr.snd_cnt > 0);
+
+        // ACK a packet sent after recovery started to exit recovery.
+        let post_recovery_ack = Acked {
+            pkt_num: 99,
+            time_sent: sender.time + rtt,
+            size,
+            delivered: 0,
+            delivered_time: sender.time,
+            first_sent_time: sender.time,
+            is_app_limited: false,
+            rtt,
+        };
+        sender.inject_ack(post_recovery_ack, sender.time + rtt);
+
+        assert_eq!(
+            sender.prr.snd_cnt, 0,
+            "unused PRR credit must be cleared when exiting recovery",
         );
     }
 }
