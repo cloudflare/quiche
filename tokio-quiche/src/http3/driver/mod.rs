@@ -1451,6 +1451,10 @@ impl<H: DriverHooks> ApplicationOverQuic for H3Driver<H> {
                 },
             };
         }
+        // SETTINGS don't produce an event of their own, so forward them even if
+        // polling returned nothing. This only fails if the application dropped
+        // its event receiver, which is allowed while streams are active.
+        let _ = self.forward_settings();
         // opportunistically expire pending datagrams based on their timeout
         self.hooks.expire_pending_dgrams();
         self.process_available_dgrams(qconn)?;
