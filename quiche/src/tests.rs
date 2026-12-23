@@ -11575,6 +11575,42 @@ fn avoid_scids_left_underflow_during_rotation(
 }
 
 #[rstest]
+/// Tests that a NEW_CONNECTION_ID frame sent again after a later rotation
+/// retired its connection ID does not make the peer close the connection.
+fn connection_id_rotation_resends_lost_new_connection_id(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    // Default active_conn_id_limit is 2, sufficient to trigger the rotation.
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // Advertise sequence number 1, but lose the packet carrying it.
+    let (scid_1, token_1) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&scid_1, token_1, false), Ok(1));
+    assert!(test_utils::emit_flight(&mut pipe.client).is_ok());
+
+    // Rotating retires sequence number 0.
+    let (scid_2, token_2) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&scid_2, token_2, true), Ok(2));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Rotating again retires sequence number 1, which the server has not
+    // received yet.
+    let (scid_3, token_3) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&scid_3, token_3, true), Ok(3));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Once the lost packet is detected, its NEW_CONNECTION_ID frame is sent
+    // again. The server accepts it and retires sequence number 1.
+    test_utils::trigger_ack_based_loss(&mut pipe.client, &mut pipe.server);
+    assert_eq!(pipe.advance(), Ok(()));
+
+    assert_eq!(pipe.server.local_error(), None);
+    assert!(!pipe.server.is_closed());
+    assert_eq!(pipe.client.active_scids(), 2);
+}
+
+#[rstest]
 fn connection_id_retire_exotic_sequence(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
     #[values(true, false)] discard: bool,
