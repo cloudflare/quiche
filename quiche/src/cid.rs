@@ -818,13 +818,21 @@ impl ConnectionIdentifiers {
 
     /// Gets the NEW_CONNECTION_ID frame related to the source connection ID
     /// with sequence `seq_num`.
+    ///
+    /// The frame can be sent again after `retire_prior_to` has moved past
+    /// `seq_num`, for example when the packet that first carried it is lost.
+    /// The peer must treat a Retire Prior To value greater than the sequence
+    /// number as a FRAME_ENCODING_ERROR (RFC 9000, Section 19.15), so the
+    /// value is capped at `seq_num`. The peer still retires the connection ID,
+    /// as its sequence number is below the Retire Prior To value it received
+    /// before.
     pub fn get_new_connection_id_frame_for(
         &self, seq_num: u64,
     ) -> Result<frame::Frame> {
         let e = self.scids.get(seq_num).ok_or(Error::InvalidState)?;
         Ok(frame::Frame::NewConnectionId {
             seq_num,
-            retire_prior_to: self.retire_prior_to,
+            retire_prior_to: self.retire_prior_to.min(seq_num),
             conn_id: e.cid.to_vec(),
             reset_token: e.reset_token.ok_or(Error::InvalidState)?.to_be_bytes(),
         })
@@ -1026,6 +1034,51 @@ mod tests {
         assert!(ids.new_dcid(dcid, 1, rt, 0, &mut retired_path_ids).is_ok());
         assert_eq!(ids.dcids.len(), 2);
         assert!(ids.get_dcid(1).is_err());
+    }
+
+    #[test]
+    fn new_connection_id_frame_retire_prior_to_not_above_seq() {
+        let (scid, _) = create_cid_and_reset_token(16);
+        let (dcid, _) = create_cid_and_reset_token(16);
+
+        let mut ids = ConnectionIdentifiers::new(2, &scid, 0, None);
+        ids.set_source_conn_id_limit(2);
+        ids.set_initial_dcid(dcid, None, Some(0));
+
+        let (scid1, rt1) = create_cid_and_reset_token(16);
+        assert_eq!(ids.new_scid(scid1, Some(rt1), true, None, true), Ok(1));
+
+        // Rotating retires sequence number 0, which the peer then retires.
+        let (scid2, rt2) = create_cid_and_reset_token(16);
+        assert_eq!(
+            ids.new_scid(scid2.clone(), Some(rt2), true, None, true),
+            Ok(2)
+        );
+        assert_eq!(ids.retire_scid(0, &scid2), Ok(Some(0)));
+
+        // Rotating again retires sequence number 1, whose NEW_CONNECTION_ID
+        // frame might still have to be sent again.
+        let (scid3, rt3) = create_cid_and_reset_token(16);
+        assert_eq!(ids.new_scid(scid3, Some(rt3), true, None, true), Ok(3));
+
+        assert!(matches!(
+            ids.get_new_connection_id_frame_for(3),
+            Ok(frame::Frame::NewConnectionId {
+                seq_num: 3,
+                retire_prior_to: 2,
+                ..
+            })
+        ));
+
+        // The Retire Prior To value must not exceed the sequence number.
+        assert!(matches!(
+            ids.get_new_connection_id_frame_for(1),
+            Ok(frame::Frame::NewConnectionId {
+                seq_num: 1,
+                retire_prior_to: 1,
+                ..
+            })
+        ));
     }
 
     #[test]
