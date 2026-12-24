@@ -245,9 +245,9 @@ pub trait RecoveryOps {
         &mut self, epoch: packet::Epoch, now: Instant, _trace_id: &str,
     ) -> (usize, usize);
 
-    /// Stops tracking the packets sent on a path that is no longer used, and
-    /// schedules their frames for retransmission without declaring the
-    /// packets lost.
+    /// Stops tracking the packets sent on a path that is no longer used, or
+    /// before a Retry, and schedules their frames for retransmission without
+    /// declaring the packets lost.
     fn on_path_abandoned(
         &mut self, epoch: packet::Epoch, handshake_status: HandshakeStatus,
         now: Instant,

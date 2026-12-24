@@ -6550,6 +6550,99 @@ fn retry_with_pto(
 }
 
 #[rstest]
+/// Tests that 0-RTT data sent before a Retry is sent again after it, as the
+/// server drops the original packets.
+fn retry_with_zero_rtt(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    // Test assumes the client sends its first flight in a single packet, which
+    // requires a single-Initial ClientHello.
+    let mut config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(30);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_streams_bidi(3);
+    config.enable_early_data();
+    config.verify_peer(false);
+
+    // Perform initial handshake.
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    // Extract session,
+    let session = pipe.client.session().unwrap();
+
+    // Configure session on new connection.
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.client.set_session(session), Ok(()));
+
+    // Client sends initial flight.
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+    let hdr = Header::from_slice(&mut buf[..len], MAX_CONN_ID_LEN).unwrap();
+    let odcid = hdr.dcid.to_vec();
+
+    // Client sends 0-RTT data, which the server drops.
+    assert_eq!(pipe.client.stream_send(4, b"hello, world", true), Ok(12));
+
+    let mut zrtt = [0; 65535];
+    let (len, _) = pipe.client.send(&mut zrtt).unwrap();
+    let zrtt_hdr = Header::from_slice(&mut zrtt[..len], MAX_CONN_ID_LEN).unwrap();
+    assert_eq!(zrtt_hdr.ty, Type::ZeroRTT);
+
+    // Server sends Retry packet.
+    let mut scid = [0; MAX_CONN_ID_LEN];
+    rand::rand_bytes(&mut scid[..]);
+    let scid = ConnectionId::from_ref(&scid);
+
+    let token = b"quiche test retry token";
+
+    let len =
+        packet::retry(&hdr.scid, &hdr.dcid, &scid, token, hdr.version, &mut buf)
+            .unwrap();
+
+    // Client receives Retry and sends a new Initial, followed by the 0-RTT
+    // data in the same datagram.
+    assert_eq!(pipe.client_recv(&mut buf[..len]), Ok(len));
+
+    let (len, _) = pipe.client.send(&mut buf).unwrap();
+
+    let hdr = Header::from_slice(&mut buf[..len], MAX_CONN_ID_LEN).unwrap();
+    assert_eq!(&hdr.token.unwrap(), token);
+
+    // Server accepts connection and receives the 0-RTT data.
+    pipe.server = accept(
+        &scid,
+        Some(&ConnectionId::from_ref(&odcid)),
+        test_utils::Pipe::server_addr(),
+        test_utils::Pipe::client_addr(),
+        &mut config,
+    )
+    .unwrap();
+    assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+    assert!(pipe.server.is_in_early_data());
+
+    let mut b = [0; 15];
+    assert_eq!(pipe.server.stream_recv(4, &mut b), Ok((12, true)));
+    assert_eq!(&b[..12], b"hello, world");
+
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.is_established());
+    assert!(pipe.server.is_established());
+}
+
+#[rstest]
 fn retry_missing_original_destination_connection_id(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
