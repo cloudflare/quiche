@@ -6559,23 +6559,9 @@ fn retry_with_zero_rtt(
 
     // Test assumes the client sends its first flight in a single packet, which
     // requires a single-Initial ClientHello.
-    let mut config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
-    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
-    config
-        .load_cert_chain_from_pem_file("examples/cert.crt")
-        .unwrap();
-    config
-        .load_priv_key_from_pem_file("examples/cert.key")
-        .unwrap();
-    config
-        .set_application_protos(&[b"proto1", b"proto2"])
-        .unwrap();
-    config.set_initial_max_data(30);
-    config.set_initial_max_stream_data_bidi_local(15);
-    config.set_initial_max_stream_data_bidi_remote(15);
-    config.set_initial_max_streams_bidi(3);
+    let mut config =
+        test_utils::Pipe::default_config_no_pq(cc_algorithm_name).unwrap();
     config.enable_early_data();
-    config.verify_peer(false);
 
     // Perform initial handshake.
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
