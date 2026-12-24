@@ -26,6 +26,10 @@
 
 pub(crate) mod acceptor;
 pub(crate) mod connector;
+#[cfg(apple_fast)]
+mod macos;
+#[cfg(windows)]
+mod windows;
 
 use super::connection::ConnectionMap;
 use super::connection::HandshakeInfo;
@@ -37,12 +41,15 @@ use super::QuicheConnection;
 use crate::metrics::labels;
 use crate::metrics::quic_expensive_metrics_ip_reduce;
 use crate::metrics::Metrics;
+use crate::quic::connection::CidOwned;
+use crate::quic::connection::IncomingPacketReceiver;
 use crate::quic::connection::SharedConnectionIdGenerator;
 use crate::quic::DscpHandle;
 use crate::settings::Config;
 use datagram_socket::DatagramSocketRecv;
 use datagram_socket::DatagramSocketSend;
 use foundations::telemetry::log;
+use futures::future::BoxFuture;
 use quiche::ConnectionId;
 use quiche::Header;
 use quiche::MAX_CONN_ID_LEN;
@@ -122,10 +129,17 @@ struct PollRecvData {
 /// removed.
 pub enum ConnectionMapCommand {
     MapCid {
-        existing_cid: ConnectionId<'static>,
-        new_cid: ConnectionId<'static>,
+        existing_cid: CidOwned,
+        new_cid: CidOwned,
     },
-    UnmapCid(ConnectionId<'static>),
+
+    UnmapCid(CidOwned),
+
+    #[cfg(all(test, unix))]
+    TestFetchSender {
+        cid: ConnectionId<'static>,
+        resp_tx: tokio::sync::oneshot::Sender<mpsc::Sender<Incoming>>,
+    },
 }
 
 /// An `InboundPacketRouter` maintains a map of quic connections and routes
@@ -163,6 +177,8 @@ where
     /// should be 0 outside of `poll_conn_map_commands`.
     conn_map_cmd_buf: Vec<ConnectionMapCommand>,
     accept_sink: mpsc::Sender<io::Result<InitialQuicConnection<Tx, M>>>,
+    /// Resolves once the app drops the accepting end of `accept_sink`.
+    accept_closed: BoxFuture<'static, ()>,
     metrics: M,
     #[cfg(target_os = "linux")]
     udp_drop_count: u32,
@@ -170,8 +186,14 @@ where
     #[cfg(target_os = "linux")]
     reusable_cmsg_space: Vec<u8>,
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buf: Vec<u8>,
+
+    #[cfg(apple_fast)]
+    batch_receiver: Option<macos::BatchReceiver>,
+
+    #[cfg(windows)]
+    uro_receiver: Option<windows::Receiver>,
 
     // We keep the metrics in here, to avoid cloning them each packet
     #[cfg(target_os = "linux")]
@@ -193,7 +215,21 @@ where
     ) -> (Self, ConnStream<Tx, M>) {
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let (accept_sink, accept_stream) = mpsc::channel(config.listen_backlog);
+        let accept_closed = {
+            let accept_sink = accept_sink.clone();
+            Box::pin(async move { accept_sink.closed().await })
+        };
         let (conn_map_cmd_tx, conn_map_cmd_rx) = mpsc::unbounded_channel();
+
+        #[cfg(apple_fast)]
+        let batch_receiver = socket_rx
+            .as_udp_socket()
+            .filter(|_| config.has_gro)
+            .and_then(macos::BatchReceiver::new);
+
+        #[cfg(windows)]
+        let uro_receiver =
+            socket_rx.as_udp_socket().and_then(windows::Receiver::new);
 
         (
             InboundPacketRouter {
@@ -208,6 +244,7 @@ where
                 conn_map_cmd_rx,
                 conn_map_cmd_buf: Vec::with_capacity(4),
                 accept_sink,
+                accept_closed,
                 #[cfg(target_os = "linux")]
                 udp_drop_count: 0,
                 #[cfg(target_os = "linux")]
@@ -218,16 +255,22 @@ where
                 reusable_cmsg_space: nix::cmsg_space!(
                     u32, // GRO
                     nix::sys::time::TimeSpec, // timestamp
-                    u16, // drop count
+                    u32, // SO_RXQ_OVFL
                     sockaddr_in, // IP_RECVORIGDSTADDR
                     sockaddr_in6, // IPV6_RECVORIGDSTADDR
+                    libc::in_pktinfo, // IP_PKTINFO
+                    libc::in6_pktinfo, // IPV6_PKTINFO
                     u32 // SO_MARK
                 ),
 
                 config,
 
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 buf: Vec::new(),
+                #[cfg(apple_fast)]
+                batch_receiver,
+                #[cfg(windows)]
+                uro_receiver,
                 #[cfg(target_os = "linux")]
                 metrics_handshake_time_seconds: metrics.handshake_time_seconds(labels::QuicHandshakeStage::QueueWaiting),
                 #[cfg(target_os = "linux")]
@@ -311,6 +354,7 @@ where
         let NewConnection {
             conn,
             pending_cid,
+            original_dcid,
             cid_generator,
             handshake_start_time,
             initial_pkt,
@@ -328,11 +372,22 @@ where
             );
         };
 
-        let scid = conn.source_id().into_owned();
+        let scid = conn.source_id();
+        let (incoming_tx, mut incoming_pkt_receiver) =
+            IncomingPacketReceiver::new(&scid, self.conn_map_cmd_tx.clone());
+        self.conns.insert((&scid).into(), incoming_tx.clone());
+
+        // Add the client-generated "pending" connection ID to the map as well.
+        // This is only required for QUIC servers, because clients can send
+        // Initial packets with arbitrary DCIDs to servers.
+        if let Some(pending_cid) = &pending_cid {
+            incoming_pkt_receiver.prior_knowledge(pending_cid);
+            self.conns.insert(pending_cid.into(), incoming_tx);
+        }
+
         let writer_cfg = WriterConfig {
             peer_addr,
             local_addr,
-            pending_cid: pending_cid.clone(),
             with_gso: self.config.has_gso,
             pacing_offload: self.config.pacing_offload,
             with_pktinfo: if self.local_addr.is_ipv4() {
@@ -350,11 +405,12 @@ where
 
         let conn = InitialQuicConnection::new(QuicConnectionParams {
             writer_cfg,
+            pending_cid,
+            original_dcid,
             initial_pkt,
             dscp_handle: enable_per_connection_dscp.then(DscpHandle::new),
             shutdown_tx: shutdown_tx.clone(),
-            conn_map_cmd_tx: self.conn_map_cmd_tx.clone(),
-            scid: scid.clone(),
+            incoming_pkt_receiver,
             cid_generator,
             metrics: self.metrics.clone(),
             connection_hook: self.config.connection_hook.clone(),
@@ -363,23 +419,12 @@ where
             handshake_info,
             quiche_conn: conn,
             socket: Arc::clone(&self.socket_tx),
-            local_addr,
-            peer_addr,
         });
 
         conn.audit_log_stats
             .set_transport_handshake_start(instant_to_system(
                 handshake_start_time,
             ));
-
-        self.conns.insert(&scid, &conn);
-
-        // Add the client-generated "pending" connection ID to the map as well.
-        // This is only required for QUIC servers, because clients can send
-        // Initial packets with arbitrary DCIDs to servers.
-        if let Some(pending_cid) = pending_cid {
-            self.conns.map_cid(&scid, &pending_cid);
-        }
 
         self.metrics.accepted_initial_packet_count().inc();
         if self.config.enable_expensive_packet_count_metrics {
@@ -435,8 +480,51 @@ where
     fn poll_recv_and_rx_time(
         &mut self, cx: &mut Context<'_>,
     ) -> Poll<io::Result<PollRecvData>> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", apple_fast, windows)))]
         {
+            self.poll_recv_from(cx)
+        }
+
+        #[cfg(windows)]
+        {
+            use tokio::io::Interest;
+
+            use crate::buf_factory::BufFactory;
+
+            let (Some(udp_socket), Some(receiver)) =
+                (self.socket_rx.as_udp_socket(), self.uro_receiver.as_mut())
+            else {
+                return self.poll_recv_from(cx);
+            };
+
+            self.buf.resize(BufFactory::MAX_BUF_SIZE, 0u8);
+            loop {
+                match udp_socket.try_io(Interest::READABLE, || {
+                    receiver.recv(udp_socket, &mut self.buf)
+                }) {
+                    Ok(received) =>
+                        return Poll::Ready(Ok(PollRecvData {
+                            buf: self.buf[..received.len].to_vec(),
+                            src_addr: received.peer,
+                            dst_addr_override: None,
+                            rx_time: None,
+                            gro: received.segment_size.map(|size| size as i32),
+                        })),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock =>
+                        ready!(udp_socket.poll_recv_ready(cx))?,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        }
+
+        #[cfg(apple_fast)]
+        {
+            if let (Some(udp_socket), Some(receiver)) =
+                (self.socket_rx.as_udp_socket(), self.batch_receiver.as_mut())
+            {
+                return receiver.poll_next(udp_socket, cx);
+            }
+
             self.poll_recv_from(cx)
         }
 
@@ -721,9 +809,16 @@ where
                     ConnectionMapCommand::MapCid {
                         existing_cid,
                         new_cid,
-                    } => self.conns.map_cid(&existing_cid, &new_cid),
+                    } => self.conns.map_cid(&existing_cid, new_cid),
+
                     ConnectionMapCommand::UnmapCid(cid) =>
                         self.conns.unmap_cid(&cid),
+
+                    #[cfg(all(test, unix))]
+                    ConnectionMapCommand::TestFetchSender { cid, resp_tx } =>
+                        if let Some(incoming_tx) = self.conns.get(&cid) {
+                            let _ = resp_tx.send(incoming_tx.clone());
+                        },
                 }
             }
         }
@@ -788,7 +883,9 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         loop {
             // First, check whether the app stopped accepting connections.
-            if self.shutdown_tx.is_some() && self.accept_sink.is_closed() {
+            if self.shutdown_tx.is_some() &&
+                self.accept_closed.as_mut().poll(cx).is_ready()
+            {
                 self.shutdown_tx = None;
             }
 
@@ -865,6 +962,8 @@ pub struct NewConnection {
     /// See [`QuicConnectionParams::quiche_conn`].
     conn: Box<QuicheConnection>,
     pending_cid: Option<ConnectionId<'static>>,
+    /// See [`InitialQuicConnection::original_dcid`].
+    original_dcid: Option<ConnectionId<'static>>,
     initial_pkt: Option<Incoming>,
     enable_per_connection_dscp: bool,
     cid_generator: Option<SharedConnectionIdGenerator>,
@@ -940,6 +1039,21 @@ mod tests {
         let _ = h3i::client::sync_client::connect(h3i_config, actions, None);
     }
 
+    /// If `cid` is not present in the ConnectionMap, the `oneshot::Sender` is
+    /// dropped without a result and we return `None` here.
+    async fn fetch_sender_for_cid(
+        conn_map_cmd_tx: &mpsc::UnboundedSender<ConnectionMapCommand>,
+        cid: ConnectionId<'static>,
+    ) -> Option<mpsc::Sender<Incoming>> {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+
+        conn_map_cmd_tx
+            .send(ConnectionMapCommand::TestFetchSender { cid, resp_tx })
+            .expect("InboundPacketRouter should be alive");
+
+        resp_rx.await.ok()
+    }
+
     #[tokio::test]
     async fn test_timeout() {
         // Configure a short idle timeout to speed up connection reclamation as
@@ -998,6 +1112,7 @@ mod tests {
             acceptor,
             DefaultMetrics,
         );
+        let conn_map_cmd_tx = socket_driver.conn_map_cmd_tx.clone();
         tokio::spawn(socket_driver);
 
         // Start a request and drop it after connection establishment
@@ -1007,21 +1122,28 @@ mod tests {
         time::pause();
 
         let (h3_driver, _) = ServerH3Driver::new(Http3Settings::default());
-        let conn = incoming.recv().await.unwrap().unwrap();
-        let dscp_handle = conn.dscp_handle().unwrap().clone();
+        let iqc = incoming.recv().await.unwrap().unwrap();
+        let dscp_handle = iqc.dscp_handle().unwrap().clone();
         assert_eq!(dscp_handle.get(), None);
         dscp_handle.set(Dscp::new(0));
-        assert_eq!(conn.dscp_handle().unwrap().get(), Dscp::new(0));
-        let drop_check = conn.incoming_ev_sender.clone();
-        let _conn = conn.start(h3_driver);
+        assert_eq!(iqc.dscp_handle().unwrap().get(), Dscp::new(0));
 
-        // Poll incoming events until the connection is dropped.
+        let scid = iqc.scid().into_owned();
+        let incoming_tx = fetch_sender_for_cid(&conn_map_cmd_tx, scid)
+            .await
+            .expect(
+            "InitialQuicConnection should be registered in IPR's ConnectionMap",
+        );
+
+        let _conn = iqc.start(h3_driver);
+
+        // Advance time til well after the handshake deadline
         time::advance(Duration::new(30, 0)).await;
         time::resume();
 
-        // This is a smoke test. A failure leaves `notified()` unresolved and
-        // hangs the test.
-        drop_check.closed().await;
+        // NOTE: this is a smoke test - in case of issues `closed()` future will
+        // never resolve hanging the test.
+        incoming_tx.closed().await;
     }
 
     #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
@@ -1215,6 +1337,7 @@ mod tests {
         // Fill the `conn_map_cmd` channel with some messages to process
         for _ in 0..20 {
             let random_cid = SimpleConnectionIdGenerator.new_connection_id();
+            let random_cid = CidOwned::from(&random_cid);
             conn_map_cmd_tx
                 .send(ConnectionMapCommand::UnmapCid(random_cid))
                 .unwrap();
@@ -1236,5 +1359,218 @@ mod tests {
         // processed
         let ipr = ipr.join().unwrap();
         assert!(ipr.conn_map_cmd_rx.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+    #[rstest::rstest]
+    #[case::ipv4("0.0.0.0:0", "127.0.0.1:0")]
+    #[case::ipv6("[::]:0", "[::1]:0")]
+    #[case::ipv4_mapped("[::]:0", "127.0.0.1:0")]
+    #[tokio::test]
+    async fn test_gro_survives_full_cmsg_set_after_drops(
+        #[case] bind_addr: &str, #[case] sender_addr: &str,
+    ) {
+        use crate::socket::SocketCapabilitiesBuilder;
+        use nix::sys::socket::bind;
+        use nix::sys::socket::setsockopt;
+        use nix::sys::socket::socket;
+        use nix::sys::socket::sockopt;
+        use nix::sys::socket::AddressFamily;
+        use nix::sys::socket::SockFlag;
+        use nix::sys::socket::SockType;
+        use nix::sys::socket::SockaddrStorage;
+        use std::os::fd::AsRawFd;
+
+        const SEGMENT_SIZE: u16 = 1200;
+
+        let bind_addr: SocketAddr = bind_addr.parse().unwrap();
+        let family = if bind_addr.is_ipv6() {
+            AddressFamily::Inet6
+        } else {
+            AddressFamily::Inet
+        };
+        let receiver = socket(
+            family,
+            SockType::Datagram,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .unwrap();
+        if bind_addr.is_ipv6() {
+            setsockopt(&receiver, sockopt::Ipv6V6Only, &false).unwrap();
+        }
+        bind(receiver.as_raw_fd(), &SockaddrStorage::from(bind_addr)).unwrap();
+        let receiver =
+            UdpSocket::from_std(std::net::UdpSocket::from(receiver)).unwrap();
+        setsockopt(&receiver, sockopt::RcvBuf, &8192).unwrap();
+        setsockopt(&receiver, sockopt::ReceiveTimestampns, &true).unwrap();
+        let mut capabilities = SocketCapabilitiesBuilder::new(&receiver);
+        match capabilities.gro().and_then(|_| capabilities.rcvmark()) {
+            Ok(()) => (),
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                eprintln!(
+                    "skipping GRO test: UDP_GRO or SO_RCVMARK unsupported: {error}"
+                );
+                return;
+            },
+            Err(error) => panic!("failed to configure GRO test: {error}"),
+        }
+        capabilities.check_udp_drop().unwrap();
+        capabilities.ipv4_pktinfo().unwrap();
+        capabilities.ipv4_recvorigdstaddr().unwrap();
+        if bind_addr.is_ipv6() {
+            capabilities.ipv6_pktinfo().unwrap();
+            capabilities.ipv6_recvorigdstaddr().unwrap();
+        }
+        let local_addr = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind(sender_addr).await.unwrap();
+        let sender_addr = sender.local_addr().unwrap();
+        let destination = SocketAddr::new(sender_addr.ip(), local_addr.port());
+
+        // Overflow and drain the queue so the GRO datagram has SO_RXQ_OVFL.
+        let mut scratch = [0x41; SEGMENT_SIZE as usize];
+        for _ in 0..128 {
+            sender.send_to(&scratch, destination).await.unwrap();
+        }
+        receiver.readable().await.unwrap();
+        loop {
+            match receiver.try_recv_from(&mut scratch) {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("failed to drain receive queue: {error}"),
+            }
+        }
+
+        let config = Config::new(
+            &ConnectionParams::default(),
+            SocketCapabilities::default(),
+        )
+        .unwrap();
+        let (mut router, _accept_stream) = InboundPacketRouter::new(
+            config,
+            Arc::new(NoopDatagramSender),
+            receiver,
+            local_addr,
+            NoopInitialHandler,
+            DefaultMetrics,
+        );
+
+        setsockopt(&sender, sockopt::UdpGsoSegment, &i32::from(SEGMENT_SIZE))
+            .unwrap();
+        let payload = [0x42; 3 * SEGMENT_SIZE as usize];
+        sender.send_to(&payload, destination).await.unwrap();
+
+        let packet = time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| router.poll_recv_and_rx_time(cx)),
+        )
+        .await
+        .expect("timed out receiving the GRO datagram")
+        .unwrap();
+
+        assert_eq!(packet.buf, payload);
+        assert_eq!(packet.gro, Some(i32::from(SEGMENT_SIZE)));
+        assert!(router.udp_drop_count > 0, "receive queue did not overflow");
+        assert!(packet.rx_time.is_some());
+        assert_eq!(packet.so_mark_data, Some(0u32.to_ne_bytes()));
+        let dst_addr = packet.dst_addr_override.unwrap();
+        assert_eq!(dst_addr.ip().to_canonical(), destination.ip());
+        assert_eq!(dst_addr.port(), destination.port());
+    }
+
+    /// A connected router receives a batch with `recvmsg_x` and hands out
+    /// each datagram on its own, and an unconnected one doesn't batch.
+    #[cfg(apple_fast)]
+    #[tokio::test]
+    async fn router_receives_datagrams_with_recvmsg_x() {
+        use std::os::fd::AsRawFd;
+
+        /// `SO_NUMRCVPKT` from the SDK's `sys/socket.h`, missing from `libc`.
+        const SO_NUMRCVPKT: libc::c_int = 0x1112;
+
+        fn router(
+            socket: UdpSocket,
+        ) -> InboundPacketRouter<
+            UdpSocket,
+            Arc<UdpSocket>,
+            DefaultMetrics,
+            NoopInitialHandler,
+        > {
+            let capabilities =
+                SocketCapabilities::apply_all_and_get_compatibility(&socket);
+            let socket = Arc::new(socket);
+            let local_addr = socket.local_addr().expect("local addr");
+            let config = Config::new(&ConnectionParams::default(), capabilities)
+                .expect("config");
+
+            InboundPacketRouter::new(
+                config,
+                Arc::clone(&socket),
+                socket,
+                local_addr,
+                NoopInitialHandler,
+                DefaultMetrics,
+            )
+            .0
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let peer_addr = peer.local_addr().expect("local addr");
+        let connected = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        connected.connect(peer_addr).await.expect("connect");
+        let fd = connected.as_raw_fd();
+        let mut connected = router(connected);
+        let unconnected = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        assert!(connected.batch_receiver.is_some());
+        assert!(router(unconnected).batch_receiver.is_none());
+
+        let dgrams: Vec<Vec<u8>> = [1200, 1200, 1200, 800, 1200, 1200, 1300]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| vec![i as u8; len])
+            .collect();
+        for dgram in &dgrams {
+            peer.send_to(dgram, connected.local_addr)
+                .await
+                .expect("send");
+        }
+
+        // Queue every datagram so one `recvmsg_x` call receives them all.
+        let queued = || {
+            let mut count: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&count) as libc::socklen_t;
+            // SAFETY: `count` and `len` describe a live `c_int`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    SO_NUMRCVPKT,
+                    std::ptr::from_mut(&mut count).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "SO_NUMRCVPKT: {}", io::Error::last_os_error());
+            count as usize
+        };
+        time::timeout(Duration::from_secs(5), async {
+            while queued() < dgrams.len() {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for datagrams to queue");
+
+        for expected in &dgrams {
+            let packet = time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| connected.poll_recv_and_rx_time(cx)),
+            )
+            .await
+            .expect("timed out receiving")
+            .expect("recv");
+            assert_eq!(&packet.buf, expected);
+            assert_eq!(packet.src_addr, peer_addr);
+            assert_eq!(packet.gro, None);
+        }
     }
 }
