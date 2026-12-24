@@ -3232,6 +3232,15 @@ impl<F: BufFactory> Connection<F> {
             self.got_peer_conn_id = false;
             self.handshake.clear()?;
 
+            // The server dropped any 0-RTT packets sent so far. Send their
+            // frames again after the new Initial (RFC 9000, Section 17.2.5.3).
+            let handshake_status = self.handshake_status();
+            self.paths.get_active_mut()?.recovery.on_path_abandoned(
+                packet::Epoch::Application,
+                handshake_status,
+                now,
+            );
+
             self.crypto_ctx[packet::Epoch::Initial].crypto_open = Some(aead_open);
             self.crypto_ctx[packet::Epoch::Initial].crypto_seal = Some(aead_seal);
 
@@ -8448,20 +8457,30 @@ impl<F: BufFactory> Connection<F> {
                 continue;
             }
 
+            // Only clients can send 0-RTT packets.
+            let pkt_type = if epoch == packet::Epoch::Application &&
+                !self.is_server &&
+                self.is_in_early_data()
+            {
+                Type::ZeroRTT
+            } else {
+                Type::from_epoch(epoch)
+            };
+
             // We are ready to send data for this packet number space.
             if crypto_ctx.data_available() || pkt_space.ready() {
-                return Ok(Type::from_epoch(epoch));
+                return Ok(pkt_type);
             }
 
             // There are lost frames in this packet number space.
             for (_, p) in self.paths.iter() {
                 if p.recovery.has_lost_frames(epoch) {
-                    return Ok(Type::from_epoch(epoch));
+                    return Ok(pkt_type);
                 }
 
                 // We need to send PTO probe packets.
                 if p.recovery.loss_probes(epoch) > 0 {
-                    return Ok(Type::from_epoch(epoch));
+                    return Ok(pkt_type);
                 }
             }
         }
