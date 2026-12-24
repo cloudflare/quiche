@@ -108,8 +108,6 @@ pub(super) trait CongestionControl: Debug {
     /// Adjust the current cwnd to a new maximal size
     fn limit_cwnd(&mut self, _max_cwnd: usize) {}
 
-    fn is_in_recovery(&self) -> bool;
-
     #[allow(dead_code)]
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool;
 

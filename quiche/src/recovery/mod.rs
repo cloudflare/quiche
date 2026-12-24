@@ -244,6 +244,15 @@ pub trait RecoveryOps {
     fn on_path_change(
         &mut self, epoch: packet::Epoch, now: Instant, _trace_id: &str,
     ) -> (usize, usize);
+
+    /// Stops tracking the packets sent on a path that is no longer used, and
+    /// schedules their frames for retransmission without declaring the
+    /// packets lost.
+    fn on_path_abandoned(
+        &mut self, epoch: packet::Epoch, handshake_status: HandshakeStatus,
+        now: Instant,
+    );
+
     fn loss_detection_timer(&self) -> Option<Instant>;
     fn cwnd(&self) -> usize;
     fn cwnd_available(&self) -> usize;
@@ -457,7 +466,7 @@ pub struct Sent {
 
     pub in_flight: bool,
 
-    pub delivered: usize,
+    pub delivered: u64,
 
     pub delivered_time: Instant,
 
@@ -2257,13 +2266,7 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 6000);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt);
 
-        if !pacing_enabled {
-            // Pacing is disabled.
-            assert_eq!(r.get_packet_send_time(now), now);
-        } else {
-            // Pacing is done from the beginning.
-            assert_ne!(r.get_packet_send_time(now), now);
-        }
+        assert_eq!(r.get_packet_send_time(now), now);
 
         // Send the third and fourth packet bursts together.
         let p = Sent {
@@ -2329,36 +2332,19 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 13000);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt);
 
-        // We pace this outgoing packet. as all conditions for pacing
-        // are passed.
         let pacing_rate = if pacing_enabled {
             let cwnd_gain: f64 = 2.0;
+            let startup_pacing_gain: f64 = 2.773;
             // Adjust for cwnd_gain.  BW estimate was made before the CWND
             // increase.
             let bw = r.cwnd() as f64 / cwnd_gain / initial_rtt.as_secs_f64();
-            bw as u64
+            (bw * startup_pacing_gain).round() as u64
         } else {
             0
         };
         assert_eq!(r.pacing_rate(), pacing_rate);
 
-        let scale_factor = if pacing_enabled {
-            // For bbr2_gcongestion, send time is almost 13000 / pacing_rate.
-            // Don't know where 13000 comes from.
-            1.08333332
-        } else {
-            1.0
-        };
-        assert_eq!(
-            r.get_packet_send_time(now) - now,
-            if pacing_enabled {
-                Duration::from_secs_f64(
-                    scale_factor * 12000.0 / pacing_rate as f64,
-                )
-            } else {
-                Duration::ZERO
-            }
-        );
+        assert_eq!(r.get_packet_send_time(now) - now, Duration::ZERO);
         assert_eq!(r.startup_exit(), None);
 
         let reduced_rtt = Duration::from_millis(40);
@@ -2415,17 +2401,7 @@ mod tests {
             }
         );
 
-        // When enabled, the pacer adds a 25msec delay to the packet
-        // sends which will be applied to the sent times tracked by
-        // the recovery module, bringing down RTT to 15msec.
-        let expected_min_rtt = if pacing_enabled &&
-            !time_sent_set_to_now &&
-            cfg!(feature = "internal")
-        {
-            reduced_rtt - Duration::from_millis(25)
-        } else {
-            reduced_rtt
-        };
+        let expected_min_rtt = reduced_rtt;
 
         assert_eq!(r.sent_packets_len(packet::Epoch::Application), 1);
         assert_eq!(r.bytes_in_flight(), 1000);
@@ -2457,16 +2433,7 @@ mod tests {
             }
         );
 
-        // Pacer adds 50msec delay to the second packet, resulting in
-        // an effective RTT of 0.
-        let expected_min_rtt = if pacing_enabled &&
-            !time_sent_set_to_now &&
-            cfg!(feature = "internal")
-        {
-            Duration::from_millis(0)
-        } else {
-            reduced_rtt
-        };
+        let expected_min_rtt = reduced_rtt;
         assert_eq!(r.sent_packets_len(packet::Epoch::Application), 0);
         assert_eq!(r.bytes_in_flight(), 0);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt + reduced_rtt);
@@ -2474,21 +2441,67 @@ mod tests {
 
         let expected_srtt = (7 * expected_srtt + expected_min_rtt) / 8;
         assert_eq!(r.rtt(), expected_srtt);
+
+        if pacing_enabled {
+            for pkt_num in 13..=23 {
+                r.on_packet_sent(
+                    test_utils::helper_packet_sent(pkt_num, now, 1200),
+                    packet::Epoch::Application,
+                    HandshakeStatus::default(),
+                    now,
+                    "",
+                );
+                assert_eq!(r.get_packet_send_time(now) > now, pkt_num >= 23);
+            }
+
+            let pacing_delay = r.get_packet_send_time(now) - now;
+            r.on_packet_sent(
+                test_utils::helper_packet_sent(24, now, 1200),
+                packet::Epoch::Application,
+                HandshakeStatus::default(),
+                now,
+                "",
+            );
+
+            now += reduced_rtt;
+
+            let mut acked = RangeSet::default();
+            acked.insert(13..25);
+            r.on_ack_received(
+                &acked,
+                0,
+                packet::Epoch::Application,
+                HandshakeStatus::default(),
+                now,
+                None,
+                "",
+            )
+            .unwrap();
+
+            let expected_min_rtt =
+                if !time_sent_set_to_now && cfg!(feature = "internal") {
+                    reduced_rtt - pacing_delay
+                } else {
+                    reduced_rtt
+                };
+            assert_eq!(r.min_rtt(), Some(expected_min_rtt));
+        }
     }
 
     #[rstest]
-    // initial_cwnd / first_rtt == initial_pacing_rate.  Pacing is 1.0 * bw before
-    // and after.
-    #[case::bw_estimate_equal_after_first_rtt(1.0, 1.0)]
-    // initial_cwnd / first_rtt < initial_pacing_rate.  Pacing decreases from 2 *
-    // bw to 1.0 * bw.
-    #[case::bw_estimate_decrease_after_first_rtt(2.0, 1.0)]
-    // initial_cwnd / first_rtt > initial_pacing_rate from 0.5 * bw to 1.0 * bw.
-    // Initial pacing remains 0.5 * bw because the initial_pacing_rate parameter
-    // is used an upper bound for the pacing rate after the first RTT.
-    // Pacing rate after the first ACK should be:
-    // min(initial_pacing_rate_bytes_per_second, init_cwnd / first_rtt)
-    #[case::bw_estimate_increase_after_first_rtt(0.5, 0.5)]
+    // With bw = initial_cwnd / first_rtt, the pacing rate after the first ACK
+    // should be:
+    // min(initial_pacing_rate_bytes_per_second, startup_pacing_gain * bw)
+    //
+    // initial_pacing_rate == bw.  Pacing is 1.0 * bw before and after.
+    #[case::initial_rate_equal_to_bw(1.0, 1.0)]
+    // initial_pacing_rate > startup_pacing_gain * bw.  Pacing decreases from
+    // 4 * bw to startup_pacing_gain * bw.
+    #[case::initial_rate_above_startup_gain(4.0, 2.773)]
+    // initial_pacing_rate < bw.  Pacing remains 0.5 * bw because the
+    // initial_pacing_rate parameter is used as an upper bound for the pacing
+    // rate after the first RTT.
+    #[case::initial_rate_below_bw(0.5, 0.5)]
     #[cfg(feature = "internal")]
     fn initial_pacing_rate_override(
         #[case] initial_multipler: f64, #[case] expected_multiplier: f64,
@@ -2986,7 +2999,7 @@ mod tests {
         assert_eq!(
             r.pacing_rate(),
             if cc_algorithm_name == "bbr2_gcongestion" {
-                120000
+                332760
             } else {
                 0
             },
@@ -3047,7 +3060,7 @@ mod tests {
                 if cc_algorithm_name == "bbr2_gcongestion" ||
                     cc_algorithm_name == "bbr2"
                 {
-                    120000
+                    332760
                 } else {
                     0
                 },

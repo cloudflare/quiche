@@ -133,9 +133,10 @@ struct LossDetectionResult {
 }
 
 impl RecoveryEpoch {
-    /// Discard the Epoch state and return the total size of unacked packets
-    /// that were discarded
-    fn discard(&mut self, cc: &mut Pacer) -> usize {
+    /// Stops tracking sent packets, schedules the frames of unacknowledged
+    /// ones for retransmission and returns the number of bytes they had in
+    /// flight.
+    fn abandon(&mut self, cc: &mut Pacer) -> usize {
         let unacked_bytes = self
             .sent_packets
             .drain(..)
@@ -145,12 +146,22 @@ impl RecoveryEpoch {
                         SentStatus::Sent {
                             in_flight,
                             sent_bytes,
+                            frames,
                             ..
                         },
                     pkt_num,
                 } = p
                 {
                     cc.on_packet_neutered(pkt_num);
+
+                    // Datagrams are never retransmitted, so requeueing them
+                    // would only count them as lost. MTU probes are still
+                    // requeued, as PMTUD does not probe again until the
+                    // previous probe is acked or lost.
+                    self.lost_frames_ack.extend(frames.into_iter().filter(|f| {
+                        !matches!(f, frame::Frame::DatagramHeader { .. })
+                    }));
+
                     if in_flight {
                         return sent_bytes;
                     }
@@ -159,13 +170,22 @@ impl RecoveryEpoch {
             })
             .sum();
 
-        std::mem::take(&mut self.sent_packets);
-        self.clear_lost_frames();
-        std::mem::take(&mut self.acked_frames);
         self.time_of_last_ack_eliciting_packet = None;
         self.loss_time = None;
         self.loss_probes = 0;
         self.pkts_in_flight = 0;
+
+        unacked_bytes
+    }
+
+    /// Discard the Epoch state and return the total size of unacked packets
+    /// that were discarded
+    fn discard(&mut self, cc: &mut Pacer) -> usize {
+        let unacked_bytes = self.abandon(cc);
+
+        std::mem::take(&mut self.sent_packets);
+        self.clear_lost_frames();
+        std::mem::take(&mut self.acked_frames);
 
         unacked_bytes
     }
@@ -474,8 +494,6 @@ pub struct GRecovery {
 
     bytes_in_flight: BytesInFlight,
 
-    bytes_sent: usize,
-
     pub bytes_lost: u64,
 
     max_datagram_size: usize,
@@ -538,7 +556,6 @@ impl GRecovery {
 
             loss_thresh: LossThreshold::new(recovery_config),
             bytes_in_flight: Default::default(),
-            bytes_sent: 0,
             bytes_lost: 0,
 
             max_datagram_size: recovery_config.max_send_udp_payload_size,
@@ -798,8 +815,6 @@ impl RecoveryOps for GRecovery {
             self.set_loss_detection_timer(handshake_status, time_sent);
         }
 
-        self.bytes_sent += sent_bytes;
-
         trace!("{trace_id} {self:?}");
     }
 
@@ -1012,6 +1027,11 @@ impl RecoveryOps for GRecovery {
         let epoch = &mut self.epochs[epoch];
         self.bytes_in_flight
             .saturating_subtract(epoch.discard(&mut self.pacer), now);
+
+        // Discarding a packet number space is forward progress, so the PTO
+        // backoff starts over (RFC 9002, Appendix A.11).
+        self.pto_count = 0;
+
         self.set_loss_detection_timer(handshake_status, now);
     }
 
@@ -1022,6 +1042,16 @@ impl RecoveryOps for GRecovery {
             self.detect_and_remove_lost_packets(epoch, now);
 
         (lost_packets, lost_bytes)
+    }
+
+    fn on_path_abandoned(
+        &mut self, epoch: packet::Epoch, handshake_status: HandshakeStatus,
+        now: Instant,
+    ) {
+        let epoch = &mut self.epochs[epoch];
+        self.bytes_in_flight
+            .saturating_subtract(epoch.abandon(&mut self.pacer), now);
+        self.set_loss_detection_timer(handshake_status, now);
     }
 
     fn loss_detection_timer(&self) -> Option<Instant> {

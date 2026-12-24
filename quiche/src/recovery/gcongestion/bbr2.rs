@@ -587,12 +587,12 @@ impl BBRv2 {
             e => e,
         };
 
-        if network_model.total_bytes_acked() == bytes_acked {
+        if network_model.total_bytes_acked() == bytes_acked as u64 {
             // After the first ACK, cwnd is still the initial congestion window.
             self.pacing_rate = Bandwidth::from_bytes_and_time_delta(
                 self.cwnd,
                 network_model.min_rtt(),
-            );
+            ) * self.params.startup_pacing_gain;
 
             if let Some(pacing_rate) =
                 self.params.initial_pacing_rate_bytes_per_second
@@ -779,11 +779,6 @@ impl CongestionControl for BBRv2 {
     fn on_retransmission_timeout(&mut self, _packets_retransmitted: bool) {}
 
     fn on_connection_migration(&mut self) {}
-
-    fn is_in_recovery(&self) -> bool {
-        // TODO(vlad): is this true?
-        self.last_quiescence_start.is_none()
-    }
 
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         bytes_in_flight >= self.get_congestion_window()
