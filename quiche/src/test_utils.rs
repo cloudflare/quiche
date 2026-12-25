@@ -510,6 +510,18 @@ pub fn encode_pkt<F: BufFactory>(
     conn: &mut Connection<F>, pkt_type: Type, frames: &[frame::Frame],
     buf: &mut [u8],
 ) -> Result<usize> {
+    encode_pkt_with_reserved_bits(conn, pkt_type, frames, buf, 0)
+}
+
+/// Encode a protected packet with additional reserved bits set in its header.
+///
+/// This is useful for receive-path tests: the bits are set before packet
+/// protection is applied, so the packet authenticates and reaches the
+/// receiver's reserved-bits check.
+pub fn encode_pkt_with_reserved_bits<F: BufFactory>(
+    conn: &mut Connection<F>, pkt_type: Type, frames: &[frame::Frame],
+    buf: &mut [u8], reserved_bits: u8,
+) -> Result<usize> {
     let mut b = octets::OctetsMut::with_slice(buf);
 
     let epoch = pkt_type.to_epoch()?;
@@ -546,6 +558,17 @@ pub fn encode_pkt<F: BufFactory>(
     };
 
     hdr.to_bytes(&mut b)?;
+
+    if reserved_bits != 0 {
+        // `buf()` refers to the full packet buffer, even though `b` has
+        // advanced past the header. Rewind briefly to update byte zero, then
+        // restore the cursor so the remaining fields are encoded normally.
+        let header_len = b.off();
+        let first_byte = b.buf()[0] | reserved_bits;
+        b.rewind(header_len)?;
+        b.put_u8(first_byte)?;
+        b.skip(header_len - 1)?;
+    }
 
     let payload_len = frames.iter().fold(0, |acc, x| acc + x.wire_len());
 
