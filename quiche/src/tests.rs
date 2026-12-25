@@ -14998,3 +14998,30 @@ fn reserved_bits_short_header_mask() {
     assert_eq!(reserved_bits(0b0001_1000, Type::Short), 0x18);
     assert_eq!(reserved_bits(0b1110_0111, Type::Short), 0x00);
 }
+
+#[test]
+fn reserved_bits_set_on_short_header_closes_connection() {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let frames = [frame::Frame::Ping { mtu_probe: None }];
+    let written = test_utils::encode_pkt_with_reserved_bits(
+        &mut pipe.client,
+        Type::Short,
+        &frames,
+        &mut buf,
+        0x08,
+    )
+    .unwrap();
+
+    assert_eq!(
+        pipe.server_recv(&mut buf[..written]),
+        Err(Error::InvalidPacket)
+    );
+
+    let err = pipe.server.local_error().unwrap();
+    assert!(!err.is_app);
+    assert_eq!(err.error_code, WireErrorCode::ProtocolViolation as u64);
+}
