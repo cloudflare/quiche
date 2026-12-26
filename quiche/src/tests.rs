@@ -9158,6 +9158,23 @@ fn max_data_frames_retransmit(
 }
 
 #[rstest]
+#[case::capped("bbr2_gcongestion", true, Some(125_000))]
+#[case::disabled("bbr2_gcongestion", false, None)]
+#[case::unpaced("cubic", true, None)]
+fn path_pacing_rate(
+    #[case] cc: &str, #[case] enabled: bool, #[case] expected: Option<u64>,
+) {
+    let mut config = test_utils::Pipe::default_config(cc).unwrap();
+    config.enable_pacing(enabled);
+    config.set_initial_rtt(Duration::from_millis(50));
+    config.set_max_pacing_rate(1); // 1 Mbit/s = 125,000 bytes/s.
+
+    let pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    let stats = pipe.client.path_stats().next().unwrap();
+    assert_eq!(stats.pacing_rate, expected);
+}
+
+#[rstest]
 /// Tests that PTO probe packets are not coalesced together.
 fn dont_coalesce_probes(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

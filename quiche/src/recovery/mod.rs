@@ -269,6 +269,9 @@ pub trait RecoveryOps {
     /// The most recent data delivery rate estimate.
     fn delivery_rate(&self) -> Bandwidth;
 
+    /// Current pacing rate in bytes/s, if pacing is active.
+    fn pacing_rate(&self) -> Option<u64>;
+
     /// Maximum bandwidth estimate, if one is available.
     fn max_bandwidth(&self) -> Option<Bandwidth>;
 
@@ -302,9 +305,6 @@ pub trait RecoveryOps {
 
     #[cfg(test)]
     fn in_flight_count(&self, epoch: packet::Epoch) -> usize;
-
-    #[cfg(test)]
-    fn pacing_rate(&self) -> u64;
 
     #[cfg(test)]
     fn pto_count(&self) -> u32;
@@ -2189,11 +2189,7 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 12000);
         assert_eq!(r.bytes_in_flight_duration(), Duration::ZERO);
 
-        if !pacing_enabled {
-            assert_eq!(r.pacing_rate(), 0);
-        } else {
-            assert_eq!(r.pacing_rate(), 103963);
-        }
+        assert_eq!(r.pacing_rate(), pacing_enabled.then_some(103963));
         assert_eq!(r.get_packet_send_time(now), now);
 
         assert_eq!(r.cwnd(), 12000);
@@ -2332,16 +2328,14 @@ mod tests {
         assert_eq!(r.bytes_in_flight(), 13000);
         assert_eq!(r.bytes_in_flight_duration(), initial_rtt);
 
-        let pacing_rate = if pacing_enabled {
+        let pacing_rate = pacing_enabled.then(|| {
             let cwnd_gain: f64 = 2.0;
             let startup_pacing_gain: f64 = 2.773;
             // Adjust for cwnd_gain.  BW estimate was made before the CWND
             // increase.
             let bw = r.cwnd() as f64 / cwnd_gain / initial_rtt.as_secs_f64();
             (bw * startup_pacing_gain).round() as u64
-        } else {
-            0
-        };
+        });
         assert_eq!(r.pacing_rate(), pacing_rate);
 
         assert_eq!(r.get_packet_send_time(now) - now, Duration::ZERO);
@@ -2546,7 +2540,7 @@ mod tests {
         // Initial pacing rate matches the override value.
         assert_eq!(
             r.pacing_rate(),
-            initial_pacing_rate_hint.to_bytes_per_second()
+            Some(initial_pacing_rate_hint.to_bytes_per_second())
         );
         assert_eq!(r.get_packet_send_time(now), now);
 
@@ -2587,7 +2581,7 @@ mod tests {
         // first RTT estimate is available.
         assert_eq!(
             r.pacing_rate(),
-            expected_pacing_with_rtt_measurement.to_bytes_per_second()
+            Some(expected_pacing_with_rtt_measurement.to_bytes_per_second())
         );
     }
 
@@ -2945,11 +2939,7 @@ mod tests {
 
         assert_eq!(
             r.pacing_rate(),
-            if cc_algorithm_name == "bbr2_gcongestion" {
-                103963
-            } else {
-                0
-            },
+            (cc_algorithm_name == "bbr2_gcongestion").then_some(103963),
         );
         assert_eq!(r.get_packet_send_time(now), now);
         let initial_cwnd = if cc_algorithm_name == "congestion_window_unchecked" {
@@ -2998,11 +2988,7 @@ mod tests {
         // first RTT estimate is available.
         assert_eq!(
             r.pacing_rate(),
-            if cc_algorithm_name == "bbr2_gcongestion" {
-                332760
-            } else {
-                0
-            },
+            (cc_algorithm_name == "bbr2_gcongestion").then_some(332760),
         );
 
         // Send some no "in_flight" packets
@@ -3057,13 +3043,8 @@ mod tests {
             assert_eq!(r.bytes_in_flight_duration(), rtt, "{iter}");
             assert_eq!(
                 r.pacing_rate(),
-                if cc_algorithm_name == "bbr2_gcongestion" ||
-                    cc_algorithm_name == "bbr2"
-                {
-                    332760
-                } else {
-                    0
-                },
+                matches!(cc_algorithm_name, "bbr2_gcongestion" | "bbr2")
+                    .then_some(332760),
                 "{iter}"
             );
         }

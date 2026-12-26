@@ -98,6 +98,10 @@ impl Pacer {
         }
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn get_next_release_time(&self) -> ReleaseDecision {
         if !self.enabled {
             return ReleaseDecision {

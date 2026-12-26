@@ -639,6 +639,7 @@ impl Path {
             stream_retrans_bytes: self.stream_retrans_bytes,
             pmtu,
             delivery_rate: self.recovery.delivery_rate().to_bytes_per_second(),
+            pacing_rate: self.recovery.pacing_rate(),
             max_bandwidth: self
                 .recovery
                 .max_bandwidth()
@@ -1117,6 +1118,12 @@ pub struct PathStats {
     /// [`SendInfo.at`]: struct.SendInfo.html#structfield.at
     /// [Pacing]: index.html#pacing
     pub delivery_rate: u64,
+
+    /// The current pacing rate in bytes/s, including any configured cap.
+    ///
+    /// This is `None` when pacing is disabled or the congestion controller
+    /// does not pace packets.
+    pub pacing_rate: Option<u64>,
 
     /// The maximum bandwidth estimate for the connection in bytes/s.
     ///
