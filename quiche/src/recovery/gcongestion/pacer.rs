@@ -278,6 +278,10 @@ impl Pacer {
         self.sender.update_mss(new_mss)
     }
 
+    pub fn update_mss_and_reset_cwnd(&mut self, new_mss: usize) {
+        self.sender.update_mss_and_reset_cwnd(new_mss)
+    }
+
     #[cfg(feature = "qlog")]
     pub fn ssthresh(&self) -> Option<u64> {
         self.sender.ssthresh()

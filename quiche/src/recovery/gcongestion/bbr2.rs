@@ -42,6 +42,7 @@ use std::time::Instant;
 use network_model::BBRv2NetworkModel;
 
 use crate::recovery::gcongestion::Bandwidth;
+use crate::recovery::initial_congestion_window;
 use crate::recovery::RecoveryStats;
 
 use self::mode::Mode;
@@ -453,6 +454,7 @@ pub(crate) struct BBRv2 {
 
     cwnd_limits: Limits<usize>,
 
+    initial_cwnd_packets: usize,
     initial_cwnd: usize,
 
     last_sample_is_app_limited: bool,
@@ -519,11 +521,14 @@ impl BBRv2CongestionEvent {
 
 impl BBRv2 {
     pub fn new(
-        initial_congestion_window: usize, max_congestion_window: usize,
+        initial_congestion_window_packets: usize, max_congestion_window: usize,
         max_segment_size: usize, smoothed_rtt: Duration,
         custom_bbr_params: Option<&BbrParams>,
     ) -> Self {
-        let cwnd = initial_congestion_window * max_segment_size;
+        let cwnd = initial_congestion_window(
+            initial_congestion_window_packets,
+            max_segment_size,
+        );
 
         let params = if let Some(custom_bbr_settings) = custom_bbr_params {
             DEFAULT_PARAMS.with_overrides(custom_bbr_settings)
@@ -531,9 +536,10 @@ impl BBRv2 {
             DEFAULT_PARAMS
         };
 
-        let min_cwnd =
-            params.min_cwnd_packets.unwrap_or(initial_congestion_window) *
-                max_segment_size;
+        let min_cwnd = match params.min_cwnd_packets {
+            Some(packets) => packets.saturating_mul(max_segment_size),
+            None => cwnd,
+        };
 
         BBRv2 {
             mode: Mode::startup(BBRv2NetworkModel::new(&params, smoothed_rtt)),
@@ -543,7 +549,8 @@ impl BBRv2 {
                 lo: min_cwnd,
                 hi: max_congestion_window * max_segment_size,
             },
-            initial_cwnd: initial_congestion_window * max_segment_size,
+            initial_cwnd_packets: initial_congestion_window_packets,
+            initial_cwnd: cwnd,
             last_sample_is_app_limited: false,
             has_non_app_limited_sample: false,
             last_quiescence_start: None,
@@ -667,6 +674,41 @@ impl BBRv2 {
 
     pub(crate) fn rtt_persistent_jump_count(&self) -> u64 {
         self.mode.network_model().rtt_persistent_jump_count()
+    }
+
+    fn apply_mss_update(&mut self, new_mss: usize, reset_cwnd: bool) {
+        if new_mss == self.mss {
+            if reset_cwnd {
+                self.cwnd = self.initial_cwnd;
+            }
+            return;
+        }
+
+        let new_initial_cwnd =
+            initial_congestion_window(self.initial_cwnd_packets, new_mss);
+        let new_min_cwnd = match self.params.min_cwnd_packets {
+            Some(packets) => packets.saturating_mul(new_mss),
+            None => new_initial_cwnd,
+        };
+
+        self.cwnd_limits.hi = (self.cwnd_limits.hi as u64 * new_mss as u64 /
+            self.mss as u64) as usize;
+        self.cwnd_limits.lo = new_min_cwnd;
+
+        if reset_cwnd || self.cwnd == self.initial_cwnd {
+            self.cwnd = new_initial_cwnd;
+        } else {
+            self.cwnd =
+                (self.cwnd as u64 * new_mss as u64 / self.mss as u64) as usize;
+            self.cwnd = self.cwnd_limits.apply_limits(self.cwnd);
+        }
+
+        self.initial_cwnd = new_initial_cwnd;
+        if self.params.scale_pacing_rate_by_mss {
+            self.pacing_rate =
+                self.pacing_rate * (new_mss as f64 / self.mss as f64);
+        }
+        self.mss = new_mss;
     }
 }
 
@@ -793,19 +835,11 @@ impl CongestionControl for BBRv2 {
     }
 
     fn update_mss(&mut self, new_mss: usize) {
-        self.cwnd_limits.hi = (self.cwnd_limits.hi as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
-        self.cwnd_limits.lo = (self.cwnd_limits.lo as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
-        self.cwnd =
-            (self.cwnd as u64 * new_mss as u64 / self.mss as u64) as usize;
-        self.initial_cwnd = (self.initial_cwnd as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
-        if self.params.scale_pacing_rate_by_mss {
-            self.pacing_rate =
-                self.pacing_rate * (new_mss as f64 / self.mss as f64);
-        }
-        self.mss = new_mss;
+        self.apply_mss_update(new_mss, false);
+    }
+
+    fn update_mss_and_reset_cwnd(&mut self, new_mss: usize) {
+        self.apply_mss_update(new_mss, true);
     }
 
     fn on_app_limited(&mut self, bytes_in_flight: usize) {
@@ -875,13 +909,28 @@ mod tests {
             bbr2.pacing_rate.to_bytes_per_period(initial_rtt),
             (2.88499 * pacing_cwnd as f64) as u64
         );
+
+        // Unchanged cwnd tracks the RFC 9002 cap; grown cwnd scales on PMTUD
+        // update and resets on handshake MDS decrease.
+        bbr2.update_mss(1600);
+        assert_eq!((bbr2.cwnd, bbr2.cwnd_limits.lo), (14_720, 14_720));
+        bbr2.cwnd = 20_000;
+        bbr2.update_mss(1500);
+        assert_eq!((bbr2.mss, bbr2.cwnd), (1500, 20_000 * 1500 / 1600));
+        assert_eq!((bbr2.initial_cwnd, bbr2.cwnd_limits.lo), (14_720, 14_720));
+        bbr2.update_mss_and_reset_cwnd(1200);
+        assert_eq!((bbr2.mss, bbr2.cwnd), (1200, 12_000));
+        assert_eq!((bbr2.initial_cwnd, bbr2.cwnd_limits.lo), (12_000, 12_000));
     }
 
     #[rstest]
+    #[case::default_mds(1200, 12_000)]
+    #[case::capped_14720(1500, 14_720)]
+    #[case::capped_two_mds(9000, 18_000)]
     fn min_cwnd_packets_override(
         #[values(None, Some(4), Some(40))] min_cwnd_packets: Option<usize>,
+        #[case] init_packet_size: usize, #[case] expected_cwnd: usize,
     ) {
-        const INIT_PACKET_SIZE: usize = 1200;
         const INIT_WINDOW_PACKETS: usize = 10;
         const MAX_WINDOW_PACKETS: usize = 10000;
         let initial_rtt = Duration::from_millis(333);
@@ -893,17 +942,18 @@ mod tests {
         let bbr2 = BBRv2::new(
             INIT_WINDOW_PACKETS,
             MAX_WINDOW_PACKETS,
-            INIT_PACKET_SIZE,
+            init_packet_size,
             initial_rtt,
             Some(bbr_params),
         );
 
         // If not set, the initial congestion window is the lower bound.
         let expected_lo =
-            min_cwnd_packets.unwrap_or(INIT_WINDOW_PACKETS) * INIT_PACKET_SIZE;
+            min_cwnd_packets.map_or(expected_cwnd, |p| p * init_packet_size);
         assert_eq!(bbr2.cwnd_limits.lo, expected_lo);
-        assert_eq!(bbr2.cwnd_limits.hi, MAX_WINDOW_PACKETS * INIT_PACKET_SIZE);
+        assert_eq!(bbr2.cwnd_limits.hi, MAX_WINDOW_PACKETS * init_packet_size);
         // The initial cwnd itself is not affected.
-        assert_eq!(bbr2.cwnd, INIT_WINDOW_PACKETS * INIT_PACKET_SIZE);
+        assert_eq!(bbr2.initial_cwnd, expected_cwnd);
+        assert_eq!(bbr2.cwnd, expected_cwnd);
     }
 }

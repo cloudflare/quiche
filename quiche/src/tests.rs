@@ -10340,8 +10340,12 @@ fn skip_ping_ack_while_closing_in_early_data(
 }
 
 #[rstest]
+#[case::client_1500_to_1200(1500, 1200, 12_000)]
+#[case::client_1600_to_1500(1600, 1500, 14_720)]
 fn update_max_datagram_size(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[case] client_send_mds: usize, #[case] server_recv_mds: usize,
+    #[case] expected_client_cwnd: usize,
 ) {
     let mut client_scid = [0; 16];
     rand::rand_bytes(&mut client_scid[..]);
@@ -10361,6 +10365,7 @@ fn update_max_datagram_size(
     client_config
         .set_application_protos(&[b"proto1", b"proto2"])
         .unwrap();
+    client_config.set_max_send_udp_payload_size(client_send_mds);
     client_config.set_max_recv_udp_payload_size(1200);
 
     let mut server_config = Config::new(PROTOCOL_VERSION).unwrap();
@@ -10383,6 +10388,7 @@ fn update_max_datagram_size(
         .unwrap();
     // Larger than the client
     server_config.set_max_send_udp_payload_size(1500);
+    server_config.set_max_recv_udp_payload_size(server_recv_mds);
 
     let mut pipe = test_utils::Pipe {
         client: connect(
@@ -10406,7 +10412,7 @@ fn update_max_datagram_size(
     // Before handshake
     let recovery = &pipe.server.paths.get_active().unwrap().recovery;
     assert_eq!(recovery.max_datagram_size(), 1500);
-    assert_eq!(recovery.cwnd(), 10 * 1500);
+    assert_eq!(recovery.cwnd(), 14_720);
 
     // Deliver the client's first flight, carrying its transport parameters.
     let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
@@ -10418,6 +10424,16 @@ fn update_max_datagram_size(
     let recovery = &pipe.server.paths.get_active().unwrap().recovery;
     assert_eq!(recovery.max_datagram_size(), 1200);
     assert_eq!(recovery.cwnd(), 10 * 1200);
+
+    // Deliver the server's first flight, which ACKs the client's Initial
+    // before delivering server transport parameters that lower client MDS.
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    assert!(pipe.client.stats().acked_bytes > 0);
+    let recovery = &pipe.client.paths.get_active().unwrap().recovery;
+    assert_eq!(recovery.max_datagram_size(), server_recv_mds);
+    assert_eq!(recovery.cwnd(), expected_client_cwnd);
 
     assert_eq!(pipe.advance(), Ok(()));
     assert!(pipe.server.is_established());
