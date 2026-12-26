@@ -7813,6 +7813,80 @@ fn validate_peer_sent_ack_range_for_multi_path(
     );
 }
 
+#[rstest]
+#[case::accepted(true, 0xa, 2, None)]
+#[case::rejected(false, 0xa, 4, None)]
+#[case::rejected_after_1rtt_contiguous(false, 0xa, 4, Some(true))]
+#[case::rejected_after_1rtt_disjoint(false, 0xa, 4, Some(false))]
+#[case::session_not_resumed(true, 0xb, 6, None)]
+fn validate_peer_ack_for_0rtt(
+    #[values("cubic", "bbr2_gcongestion")] cc: &str, #[case] early_data: bool,
+    #[case] key: u8, #[case] reason: u32, #[case] ack_1rtt: Option<bool>,
+) -> Result<()> {
+    use test_utils::*;
+    let epoch = packet::Epoch::Application;
+    let mut cfg = Pipe::default_config(cc)?;
+    cfg.enable_early_data();
+    cfg.set_ticket_key(&[0xa; 48])?;
+    let mut init = Pipe::with_config(&mut cfg)?;
+    init.handshake()?;
+    let mut srv_cfg = Pipe::default_config(cc)?;
+    srv_cfg.set_ticket_key(&[key; 48])?;
+    if early_data {
+        srv_cfg.enable_early_data();
+    }
+    let mut pipe = Pipe::with_client_and_server_config(&mut cfg, &mut srv_cfg)?;
+    pipe.client.set_session(init.client.session().unwrap())?;
+    let send_app = |p: &mut Pipe, id| -> Result<u64> {
+        p.client.stream_send(id, b"a", false)?;
+        emit_flight(&mut p.client)?;
+        Ok(p.client.pkt_num_spaces[epoch].largest_tx_pkt_num.unwrap())
+    };
+    let send_ack = |p: &mut Pipe, rs: &[(u64, u64)]| {
+        let (mut buf, mut ranges) = ([0; 2000], ranges::RangeSet::default());
+        rs.iter().for_each(|&(s, e)| ranges.insert(s..e + 1));
+        let ack = frame::Frame::ACK {
+            ack_delay: 0,
+            ranges,
+            ecn_counts: None,
+        };
+        let n = encode_pkt(&mut p.server, Type::Short, &[ack], &mut buf)?;
+        p.client_recv(&mut buf[..n])
+    };
+
+    // Send Initial + two withheld 0-RTT packets so pn0 < largest_0rtt.
+    let initial = emit_flight(&mut pipe.client)?;
+    assert!(pipe.client.is_in_early_data());
+    let (pn0, pn1) = (send_app(&mut pipe, 4)?, send_app(&mut pipe, 4)?);
+    assert!(pn1 > pn0);
+    process_flight(&mut pipe.server, initial)?;
+    process_flight(&mut pipe.client, emit_flight(&mut pipe.server)?)?;
+    if !pipe.client.is_established() {
+        emit_flight(&mut pipe.client)?;
+    }
+    assert!(pipe.client.is_established() && !pipe.client.is_in_early_data());
+    assert_eq!(pipe.client.early_data_reason(), reason);
+    assert!(pipe.client.pkt_num_spaces[epoch].largest_tx_pkt_num == Some(pn1));
+
+    let res = if let Some(contiguous) = ack_1rtt {
+        let pn2 = send_app(&mut pipe, 8)?;
+        assert!(pn2 > pn1 && send_ack(&mut pipe, &[(pn2, pn2)]).is_ok());
+        match contiguous {
+            true => send_ack(&mut pipe, &[(pn0, pn2)]),
+            false => send_ack(&mut pipe, &[(pn0, pn0), (pn2, pn2)]),
+        }
+    } else {
+        let pn = if reason == 4 { pn1 } else { pn0 };
+        send_ack(&mut pipe, &[(pn, pn)])
+    };
+    assert_eq!(res.err(), (reason != 2).then_some(Error::InvalidAckRange));
+    assert_eq!(
+        pipe.client.local_error.map(|e| e.error_code),
+        (reason != 2).then_some(WireErrorCode::ProtocolViolation as u64),
+    );
+    Ok(())
+}
+
 // Both Client and Server should skip pn to prevent an optimistic ack attack
 #[rstest]
 fn optimistic_ack_mitigation_via_skip_pn(

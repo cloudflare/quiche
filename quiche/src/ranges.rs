@@ -161,7 +161,6 @@ impl RangeSet {
     }
 
     /// The smallest value covered by ranges in this collection.
-    #[cfg(test)]
     pub fn first(&self) -> Option<u64> {
         match self {
             RangeSet::Inline(set) => set.inner.first().map(|(s, _)| *s),
