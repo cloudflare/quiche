@@ -1400,6 +1400,9 @@ where
     /// Next packet number.
     next_pkt_num: u64,
 
+    /// Largest packet number sent in a 0-RTT packet.
+    largest_tx_0rtt_pkt_num: Option<u64>,
+
     // TODO
     // combine with `next_pkt_num`
     /// Track the packet skip context
@@ -2141,6 +2144,8 @@ impl<F: BufFactory> Connection<F> {
             ],
 
             next_pkt_num: 0,
+
+            largest_tx_0rtt_pkt_num: None,
 
             pkt_num_manager: packet::PktNumManager::new(),
 
@@ -5634,6 +5639,11 @@ impl<F: BufFactory> Connection<F> {
 
         self.on_packet_sent(send_pid, sent_pkt, epoch, handshake_status, now)?;
 
+        if pkt_type == Type::ZeroRTT {
+            self.largest_tx_0rtt_pkt_num =
+                self.largest_tx_0rtt_pkt_num.max(Some(pn));
+        }
+
         let path = self.paths.get_mut(send_pid)?;
         qlog_with_type!(QLOG_METRICS, self.qlog, q, {
             path.recovery.maybe_qlog(q, now);
@@ -8572,22 +8582,40 @@ impl<F: BufFactory> Connection<F> {
 
                 let is_app_limited = self.delivery_rate_check_if_app_limited();
 
+                let smallest_acked = ranges.first().expect(
+                    "ACK frames should always have at least one ack range",
+                );
                 let largest_acked = ranges.last().expect(
                     "ACK frames should always have at least one ack range",
                 );
 
-                for (_, p) in self.paths.iter_mut() {
-                    if self.pkt_num_spaces[epoch]
-                        .largest_tx_pkt_num
-                        .is_some_and(|largest_sent| largest_sent < largest_acked)
-                    {
-                        // https://www.rfc-editor.org/rfc/rfc9000#section-13.1
-                        // An endpoint SHOULD treat receipt of an acknowledgment
-                        // for a packet it did not send as
-                        // a connection error of type PROTOCOL_VIOLATION
-                        return Err(Error::InvalidAckRange);
-                    }
+                if self.pkt_num_spaces[epoch]
+                    .largest_tx_pkt_num
+                    .is_some_and(|largest_sent| largest_sent < largest_acked)
+                {
+                    // https://www.rfc-editor.org/rfc/rfc9000#section-13.1
+                    // An endpoint SHOULD treat receipt of an acknowledgment
+                    // for a packet it did not send as
+                    // a connection error of type PROTOCOL_VIOLATION
+                    return Err(Error::InvalidAckRange);
+                }
 
+                if epoch == packet::Epoch::Application &&
+                    !self.is_in_early_data() &&
+                    !self.handshake.is_early_data_accepted() &&
+                    self.largest_tx_0rtt_pkt_num.is_some_and(|largest_0rtt| {
+                        smallest_acked <= largest_0rtt
+                    })
+                {
+                    // https://www.rfc-editor.org/rfc/rfc9001#section-4.6.2
+                    // When 0-RTT was rejected, a client SHOULD treat receipt of
+                    // an acknowledgment for a 0-RTT packet as a connection
+                    // error of type PROTOCOL_VIOLATION, if it is able to detect
+                    // the condition.
+                    return Err(Error::InvalidAckRange);
+                }
+
+                for (_, p) in self.paths.iter_mut() {
                     if is_app_limited {
                         p.recovery.delivery_rate_update_app_limited(true);
                     }
