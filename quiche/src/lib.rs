@@ -4170,13 +4170,42 @@ impl<F: BufFactory> Connection<F> {
         }
 
         if self.local_error.is_none() {
+            let recovery = &self.paths.get(send_pid)?.recovery;
+
+            // The latest packet number space that has a PTO probe to send.
+            let last_probe_epoch = packet::Epoch::epochs(
+                packet::Epoch::Initial..=packet::Epoch::Application,
+            )
+            .iter()
+            .copied()
+            .rfind(|&epoch| {
+                self.crypto_ctx[epoch].crypto_seal.is_some() &&
+                    recovery.loss_probes(epoch) > 0
+            });
+
             for &epoch in packet::Epoch::epochs(
                 packet::Epoch::Initial..=packet::Epoch::Application,
             ) {
-                let has_probe = self.crypto_ctx[epoch].crypto_seal.is_some() &&
-                    self.paths.get(send_pid)?.recovery.loss_probes(epoch) > 0;
+                let crypto_ctx = &self.crypto_ctx[epoch];
 
-                if !has_probe {
+                if crypto_ctx.crypto_seal.is_none() {
+                    continue;
+                }
+
+                let recovery = &self.paths.get(send_pid)?.recovery;
+
+                let has_probe = recovery.loss_probes(epoch) > 0;
+
+                // The peer might need CRYPTO data from an earlier packet number
+                // space before it can acknowledge a probe, so that data is sent
+                // ahead of the probe and, like the probe, is not limited by the
+                // congestion window.
+                let has_crypto_for_probe = last_probe_epoch
+                    .is_some_and(|probe_epoch| epoch < probe_epoch) &&
+                    (crypto_ctx.data_available() ||
+                        recovery.has_lost_frames(epoch));
+
+                if !has_probe && !has_crypto_for_probe {
                     continue;
                 }
 
