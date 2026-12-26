@@ -352,6 +352,41 @@ impl RecoveryEpoch {
         self.lost_frames_pto.clear();
     }
 
+    /// Schedules PTO probes and queues frames from the oldest unacknowledged
+    /// packets containing data for retransmission.
+    fn schedule_pto_probes(&mut self, loss_probes: usize) {
+        self.loss_probes = loss_probes;
+
+        if !self.lost_frames_pto.is_empty() {
+            // Skip the search for frames to add to PTO probes if frames
+            // added in a prior PTO haven't been processed yet.
+            return;
+        }
+
+        let unacked_iter = self
+            .sent_packets
+            .iter()
+            // Skip packets that have already been acked or lost, and packets
+            // that don't contain either CRYPTO or STREAM frames.
+            .filter(|p| {
+                p.has_data && p.time_acked.is_none() && p.time_lost.is_none()
+            })
+            // Only return as many packets as the number of probe packets that
+            // will be sent.
+            .take(self.loss_probes);
+
+        // Retransmit the frames from the oldest sent packets on PTO. However
+        // the packets are not actually declared lost (so there is no effect to
+        // congestion control), we just reschedule the data they carried.
+        //
+        // This will also trigger sending an ACK and retransmitting frames like
+        // HANDSHAKE_DONE and MAX_DATA / MAX_STREAM_DATA as well, in addition
+        // to CRYPTO and STREAM, if the original packet carried them.
+        for unacked in unacked_iter {
+            self.lost_frames_pto.extend_from_slice(&unacked.frames);
+        }
+    }
+
     /// Stops tracking sent packets, schedules the frames of unacknowledged
     /// ones for retransmission and returns the number of bytes they had in
     /// flight.
@@ -805,7 +840,8 @@ impl RecoveryOps for LegacyRecovery {
             };
         }
 
-        let epoch = if self.bytes_in_flight.get() > 0 {
+        let has_in_flight = self.bytes_in_flight.get() > 0;
+        let epoch = if has_in_flight {
             // Send new data if available, else retransmit old data. If neither
             // is available, send a single PING frame.
             let (_, e) = self.pto_time_and_space(handshake_status, now);
@@ -824,41 +860,25 @@ impl RecoveryOps for LegacyRecovery {
 
         self.pto_count += 1;
 
-        let epoch = &mut self.epochs[epoch];
+        let probes = cmp::min(self.pto_count as usize, MAX_PTO_PROBES_COUNT);
 
-        epoch.loss_probes =
-            cmp::min(self.pto_count as usize, MAX_PTO_PROBES_COUNT);
+        // RFC 9002 Section 6.2.4: in addition to the space for which the PTO
+        // timer expired, send ack-eliciting packets from other packet number
+        // spaces with in-flight data.
+        for e in [Epoch::Initial, Epoch::Handshake, Epoch::Application] {
+            let loss_probes = if e == epoch {
+                probes
+            } else if has_in_flight &&
+                (e != Epoch::Application || handshake_status.completed) &&
+                self.epochs[e].in_flight_count > 0 &&
+                self.epochs[e].time_of_last_ack_eliciting_packet.is_some()
+            {
+                cmp::max(self.epochs[e].loss_probes, 1)
+            } else {
+                continue;
+            };
 
-        let sent_packets_iter_limit = if !epoch.lost_frames_pto.is_empty() {
-            // Skip the search for frames to add to PTO probes if frames
-            // added in a prior PTO haven't been processed yet.
-            0
-        } else {
-            usize::MAX
-        };
-
-        let unacked_iter = epoch
-            .sent_packets
-            .iter()
-            .take(sent_packets_iter_limit)
-            // Skip packets that have already been acked or lost, and packets
-            // that don't contain either CRYPTO or STREAM frames.
-            .filter(|p| {
-                p.has_data && p.time_acked.is_none() && p.time_lost.is_none()
-            })
-            // Only return as many packets as the number of probe packets that
-            // will be sent.
-            .take(epoch.loss_probes);
-
-        // Retransmit the frames from the oldest sent packets on PTO. However
-        // the packets are not actually declared lost (so there is no effect to
-        // congestion control), we just reschedule the data they carried.
-        //
-        // This will also trigger sending an ACK and retransmitting frames like
-        // HANDSHAKE_DONE and MAX_DATA / MAX_STREAM_DATA as well, in addition
-        // to CRYPTO and STREAM, if the original packet carried them.
-        for unacked in unacked_iter {
-            epoch.lost_frames_pto.extend_from_slice(&unacked.frames);
+            self.epochs[e].schedule_pto_probes(loss_probes);
         }
 
         self.set_loss_detection_timer(handshake_status, now);
