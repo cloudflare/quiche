@@ -26,6 +26,7 @@
 
 use std::cmp;
 
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use crate::buffers::BufSplit;
@@ -52,6 +53,7 @@ struct SendReserve<'a, F: BufFactory> {
 impl<F: BufFactory> SendReserve<'_, F> {
     fn append_buf(&mut self, buf: F::Buf) -> Result<()> {
         let len = buf.as_ref().len();
+        debug_assert!(len > 0);
         let inner = &mut self.inner;
 
         if len > self.reserved {
@@ -166,25 +168,165 @@ impl FinState {
     }
 }
 
+/// Disjoint, non-empty, non-adjacent `[start, end)` offset ranges queued for
+/// retransmission. Inline `Empty`/`Single` variants avoid allocation on the
+/// common no-loss and single-range paths.
+#[derive(Debug, Default)]
+enum RetransRanges {
+    #[default]
+    Empty,
+    Single(u64, u64),
+    Many(BTreeMap<u64, u64>),
+}
+
+impl RetransRanges {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn first(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Empty => None,
+            Self::Single(s, e) => Some((*s, *e)),
+            Self::Many(map) => map.first_key_value().map(|(&s, &e)| (s, e)),
+        }
+    }
+
+    /// Inserts `[start, end)` (`start < end`), merging overlapping or adjacent
+    /// ranges, and returns the number of newly added bytes.
+    fn insert(&mut self, start: u64, end: u64) -> u64 {
+        debug_assert!(start < end);
+
+        match self {
+            Self::Empty => {
+                *self = Self::Single(start, end);
+                end - start
+            },
+
+            Self::Single(s, e) if start <= *e && end >= *s => {
+                let old_len = *e - *s;
+                *s = cmp::min(*s, start);
+                *e = cmp::max(*e, end);
+                (*e - *s) - old_len
+            },
+
+            Self::Single(s, e) => {
+                *self = Self::Many(BTreeMap::from([(*s, *e), (start, end)]));
+                end - start
+            },
+
+            Self::Many(map) => {
+                let (mut ns, mut ne, mut existing) = (start, end, 0u64);
+
+                if let Some((&k, &v)) = map.range(..=start).next_back() {
+                    if v >= start {
+                        if v >= end {
+                            return 0;
+                        }
+                        ns = k;
+                        existing += v - k;
+                        map.remove(&k);
+                    }
+                }
+
+                while let Some((&k, &v)) = map.range(start..=end).next() {
+                    existing += v - k;
+                    ne = cmp::max(ne, v);
+                    map.remove(&k);
+                }
+
+                let added = (ne - ns) - existing;
+                if map.is_empty() {
+                    *self = Self::Single(ns, ne);
+                } else {
+                    map.insert(ns, ne);
+                }
+                added
+            },
+        }
+    }
+
+    /// Drops all bytes strictly below `off` and returns the count dropped.
+    #[inline]
+    fn drop_until(&mut self, off: u64) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.drop_until_non_empty(off)
+    }
+
+    #[cold]
+    fn drop_until_non_empty(&mut self, off: u64) -> u64 {
+        match self {
+            Self::Empty => 0,
+
+            Self::Single(s, _) if off <= *s => 0,
+
+            Self::Single(s, e) => {
+                let dropped = cmp::min(off, *e) - *s;
+                if off >= *e {
+                    *self = Self::Empty;
+                } else {
+                    *s = off;
+                }
+                dropped
+            },
+
+            Self::Many(map) => {
+                let mut dropped = 0u64;
+
+                while let Some((&s, &e)) = map.first_key_value() {
+                    if off <= s {
+                        break;
+                    }
+                    map.pop_first();
+                    if off < e {
+                        dropped += off - s;
+                        map.insert(off, e);
+                        break;
+                    }
+                    dropped += e - s;
+                }
+
+                if map.is_empty() {
+                    *self = Self::Empty;
+                } else if map.len() == 1 {
+                    let (s, e) = map.pop_first().unwrap();
+                    *self = Self::Single(s, e);
+                }
+
+                dropped
+            },
+        }
+    }
+}
+
 /// Send-side stream buffer.
 ///
 /// Stream data scheduled to be sent to the peer is buffered in a list of data
 /// chunks ordered by offset in ascending order. Contiguous data can then be
 /// read into a slice.
 ///
-/// By default, new data is appended at the end of the stream, but data can be
-/// inserted at the start of the buffer (this is to allow data that needs to be
-/// retransmitted to be re-buffered).
+/// New data is appended at the end of `data` and emitted sequentially from
+/// `pos`. Lost ranges below the unsent cursor are tracked separately in
+/// `retrans` so retransmission neither splits queued chunks nor scans already
+/// emitted buffers.
 #[derive(Debug, Default)]
 pub struct SendBuf<F = DefaultBufFactory>
 where
     F: BufFactory,
 {
-    /// Chunks of data to be sent, ordered by offset.
+    /// Chunks of unacked data, contiguous and ordered by ascending offset.
     data: VecDeque<RangeBuf<F>>,
 
-    /// The index of the buffer that needs to be sent next.
+    /// The index of the next chunk containing unsent (never-emitted) data, or
+    /// `data.len()` if all buffered chunks have been emitted at least once.
     pos: usize,
+
+    /// Offset ranges of previously emitted data queued for retransmission.
+    retrans: RetransRanges,
 
     /// The maximum offset of data buffered in the stream.
     off: u64,
@@ -331,56 +473,91 @@ impl<F: BufFactory> SendBuf<F> {
         Ok((ret, remainder))
     }
 
+    /// Emits bytes from the lowest-offset retransmission range into `out`.
+    /// Returns `(out_off, next_off, continue_fresh)`.
+    #[cold]
+    fn emit_retrans(&mut self, out: &mut [u8]) -> (u64, u64, bool) {
+        let (r_start, r_end) = self.retrans.first().unwrap();
+        let mut next_off = r_start;
+
+        let avail =
+            cmp::min(out.len() as u64, self.max_data.saturating_sub(next_off));
+        let max_retrans = cmp::min(avail, r_end - r_start) as usize;
+
+        if max_retrans > 0 {
+            let mut idx = self
+                .data
+                .partition_point(|b| b.off + b.len as u64 <= next_off);
+            debug_assert!(self.data[idx].off <= next_off);
+
+            let mut remaining = max_retrans;
+            let mut out_pos = 0;
+            while remaining > 0 {
+                let buf = &self.data[idx];
+                let chunk_off = (next_off - buf.off) as usize;
+                let copy_len = cmp::min(buf.len - chunk_off, remaining);
+                let src = buf.start + chunk_off;
+
+                out[out_pos..out_pos + copy_len]
+                    .copy_from_slice(&buf.data.as_ref()[src..src + copy_len]);
+
+                next_off += copy_len as u64;
+                out_pos += copy_len;
+                remaining -= copy_len;
+                idx += 1;
+            }
+
+            self.buffered_bytes -= max_retrans as u64;
+            let dropped = self.retrans.drop_until_non_empty(next_off);
+            debug_assert_eq!(dropped, max_retrans as u64);
+        }
+
+        let continue_fresh =
+            self.retrans.is_empty() && next_off == self.fresh_off();
+        (r_start, next_off, continue_fresh)
+    }
+
     /// Writes data from the send buffer into the given output buffer.
     pub fn emit(&mut self, out: &mut [u8]) -> Result<(usize, bool)> {
-        let mut out_len = out.len();
-        let out_off = self.off_front();
+        let (out_off, mut next_off, emit_fresh) = if self.retrans.is_empty() {
+            let off = self.fresh_off();
+            (off, off, true)
+        } else {
+            self.emit_retrans(out)
+        };
 
-        let mut next_off = out_off;
+        if emit_fresh {
+            let mut out_pos = (next_off - out_off) as usize;
+            let mut out_len = cmp::min(
+                (out.len() - out_pos) as u64,
+                self.max_data.saturating_sub(next_off),
+            ) as usize;
 
-        while out_len > 0 {
-            let off_front = self.off_front();
+            while out_len > 0 {
+                let Some(buf) = self.data.get_mut(self.pos) else {
+                    break;
+                };
+                debug_assert!(!buf.is_empty());
+                debug_assert_eq!(buf.off(), next_off);
 
-            if self.is_empty() ||
-                off_front >= self.off ||
-                off_front != next_off ||
-                off_front >= self.max_data
-            {
-                break;
-            }
+                let buf_len = cmp::min(buf.len(), out_len);
+                let partial = buf_len < buf.len();
 
-            let buf = match self.data.get_mut(self.pos) {
-                Some(v) => v,
+                // Copy data to the output buffer.
+                out[out_pos..out_pos + buf_len].copy_from_slice(&buf[..buf_len]);
 
-                None => break,
-            };
+                self.buffered_bytes -= buf_len as u64;
+                out_len -= buf_len;
+                out_pos += buf_len;
+                next_off += buf_len as u64;
+                buf.consume(buf_len);
 
-            if buf.is_empty() {
+                if partial {
+                    // We reached the maximum capacity, so end here.
+                    break;
+                }
                 self.pos += 1;
-                continue;
             }
-
-            let buf_len = cmp::min(buf.len(), out_len);
-            let partial = buf_len < buf.len();
-
-            // Copy data to the output buffer.
-            let out_pos = (next_off - out_off) as usize;
-            out[out_pos..out_pos + buf_len].copy_from_slice(&buf[..buf_len]);
-
-            self.buffered_bytes -= buf_len as u64;
-
-            out_len -= buf_len;
-
-            next_off = buf.off() + buf_len as u64;
-
-            buf.consume(buf_len);
-
-            if partial {
-                // We reached the maximum capacity, so end here.
-                break;
-            }
-
-            self.pos += 1;
         }
 
         // Override the `fin` flag set for the output buffer by matching the
@@ -399,7 +576,7 @@ impl<F: BufFactory> SendBuf<F> {
         // report final_size
         self.emit_off = cmp::max(self.emit_off, next_off);
 
-        Ok((out.len() - out_len, fin))
+        Ok(((next_off - out_off) as usize, fin))
     }
 
     /// Updates the max_data limit to the given value.
@@ -445,19 +622,16 @@ impl<F: BufFactory> SendBuf<F> {
             return 0;
         }
 
+        // Drop any queued retransmission ranges already covered by `ack_off`.
+        let mut dropped_len = self.retrans.drop_until(ack_off);
+
         let mut drop_until = None;
 
         // Drop contiguously acked data from the front of the buffer.
-        for (i, buf) in self.data.iter_mut().enumerate() {
-            // Newly acked range is past highest contiguous acked range, so we
-            // can't drop it.
-            if buf.off >= ack_off {
-                break;
-            }
-
-            // Highest contiguous acked range falls within newly acked range,
-            // so we can't drop it.
-            if buf.off < ack_off && ack_off < buf.max_off() {
+        for (i, buf) in self.data.iter().enumerate() {
+            // Stop at the first buffer that extends past the highest
+            // contiguously acked offset.
+            if buf.off + buf.len as u64 > ack_off {
                 break;
             }
 
@@ -466,27 +640,30 @@ impl<F: BufFactory> SendBuf<F> {
         }
 
         if let Some(drop) = drop_until {
-            // Calculate the total length of buffers being dropped and subtract
-            // from buffered_bytes.
-            let dropped_len: u64 =
-                (0..=drop).map(|i| self.data[i].len() as u64).sum();
-            self.buffered_bytes = self.buffered_bytes.saturating_sub(dropped_len);
+            // Only chunks at or after `self.pos` still hold un-emitted bytes;
+            // retransmission bytes below `ack_off` were already counted.
+            if self.pos <= drop {
+                dropped_len += (self.pos..=drop)
+                    .map(|i| self.data[i].len() as u64)
+                    .sum::<u64>();
+            }
 
-            self.data.drain(..=drop);
+            if drop == 0 {
+                self.data.pop_front();
+            } else {
+                self.data.drain(..=drop);
+            }
 
-            // When a buffer is marked for retransmission, but then acked before
-            // it could be retransmitted, we might end up decreasing the SendBuf
-            // position too much, so make sure that doesn't happen.
             self.pos = self.pos.saturating_sub(drop + 1);
-
-            dropped_len as usize
-        } else {
-            0
         }
+
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(dropped_len);
+
+        dropped_len as usize
     }
 
     pub fn retransmit(&mut self, off: u64, len: usize) -> usize {
-        let max_off = off + len as u64;
+        let max_off = off.saturating_add(len as u64);
         let ack_off = self.ack_off();
 
         if self.data.is_empty() {
@@ -497,49 +674,20 @@ impl<F: BufFactory> SendBuf<F> {
             return 0;
         }
 
-        let mut total_retransmitted = 0;
+        let data_start = self.data.front().unwrap().off;
+        let fresh_off = self.fresh_off();
 
-        for i in 0..self.data.len() {
-            let buf = &mut self.data[i];
+        let start = cmp::max(off, cmp::max(data_start, ack_off));
+        let end = cmp::min(max_off, fresh_off);
 
-            if buf.off >= max_off {
-                break;
-            }
-
-            if off > buf.max_off() {
-                continue;
-            }
-
-            // Split the buffer into 2 if the retransmit range ends before the
-            // buffer's final offset.
-            let new_buf = if buf.off < max_off && max_off < buf.max_off() {
-                Some(buf.split_off((max_off - buf.off) as usize))
-            } else {
-                None
-            };
-
-            let prev_pos = buf.pos;
-
-            // Expand the buffer by moving its position back when the retransmit
-            // range starts after the buffer offset.
-            buf.pos = if off > buf.off && off <= buf.max_off() {
-                cmp::min(buf.pos, buf.start + (off - buf.off) as usize)
-            } else {
-                buf.start
-            };
-
-            self.pos = cmp::min(self.pos, i);
-
-            let retransmitted = (prev_pos - buf.pos) as u64;
-            self.buffered_bytes += retransmitted;
-            total_retransmitted += retransmitted;
-
-            if let Some(b) = new_buf {
-                self.data.insert(i + 1, b);
-            }
+        if start >= end {
+            return 0;
         }
 
-        total_retransmitted as usize
+        let retransmitted = self.retrans.insert(start, end);
+        self.buffered_bytes += retransmitted;
+
+        retransmitted as usize
     }
 
     /// Marks the final size for retransmission after a STREAM frame carrying
@@ -572,6 +720,7 @@ impl<F: BufFactory> SendBuf<F> {
 
         // Drop all buffered data.
         self.data.clear();
+        self.retrans = RetransRanges::Empty;
 
         // Mark relevant data as acked.
         self.off = unsent_off;
@@ -629,20 +778,22 @@ impl<F: BufFactory> SendBuf<F> {
         self.emit_off
     }
 
+    /// Returns the offset of the next un-emitted byte in `self.data`.
+    #[inline]
+    fn fresh_off(&self) -> u64 {
+        match self.data.get(self.pos) {
+            Some(b) => b.off(),
+            None => self.off,
+        }
+    }
+
     /// Returns the lowest offset of data buffered.
     pub fn off_front(&self) -> u64 {
-        let mut pos = self.pos;
-
-        // Skip empty buffers from the start of the queue.
-        while let Some(b) = self.data.get(pos) {
-            if !b.is_empty() {
-                return b.off();
-            }
-
-            pos += 1;
+        if let Some((start, _)) = self.retrans.first() {
+            return start;
         }
 
-        self.off
+        self.fresh_off()
     }
 
     /// Returns true if the next call to [`Self::emit`] will emit an empty FIN.
@@ -1114,5 +1265,94 @@ mod tests {
             send.peer_stop_sending_state(),
             PeerStopSendingState::Reported(0)
         );
+    }
+
+    #[test]
+    fn retrans_ranges_transitions() {
+        let mut r = RetransRanges::default();
+        assert!(r.is_empty());
+        assert_eq!((r.first(), r.drop_until(10)), (None, 0));
+
+        // Empty -> Single: dup, adjacent, and encompassing merges stay Single.
+        assert_eq!(r.insert(10, 20), 10);
+        assert_eq!(r.insert(12, 18), 0);
+        assert_eq!(r.insert(20, 25), 5);
+        assert_eq!(r.insert(5, 10), 5);
+        assert_eq!(r.insert(0, 30), 10);
+        assert!(matches!(r, RetransRanges::Single(0, 30)));
+        assert_eq!((r.drop_until(0), r.drop_until(10)), (0, 10));
+        assert_eq!((r.first(), r.drop_until(30)), (Some((10, 30)), 20));
+        assert!(r.is_empty());
+
+        // Single -> Many -> bridge back to Single.
+        assert_eq!((r.insert(10, 20), r.insert(30, 40)), (10, 10));
+        assert!(matches!(r, RetransRanges::Many(_)));
+        assert_eq!((r.insert(10, 20), r.insert(32, 38)), (0, 0));
+        assert_eq!((r.insert(22, 28), r.insert(15, 35)), (6, 4));
+        assert!(matches!(r, RetransRanges::Single(10, 40)));
+
+        // Many drop_until -> Many -> Single -> Many -> Empty.
+        assert_eq!((r.insert(50, 60), r.insert(70, 80)), (10, 10));
+        assert_eq!((r.drop_until(15), r.drop_until(55)), (5, 30));
+        assert_eq!(r.first(), Some((55, 60)));
+        assert!(matches!(r, RetransRanges::Many(_)));
+        assert_eq!(r.drop_until(60), 5);
+        assert!(matches!(r, RetransRanges::Single(70, 80)));
+        assert_eq!((r.insert(90, 100), r.drop_until(100)), (10, 20));
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn retransmit_coalesce_and_partial_ack_without_split() {
+        let mut out = [0u8; 8];
+
+        // Retransmit overlapping fresh cursor coalesces in one emit, no split.
+        let mut send = <SendBuf>::new(u64::MAX);
+        assert_eq!(send.write(b"01234", true), Ok(5));
+        assert_eq!(send.emit(&mut out[..2]), Ok((2, false)));
+        assert_eq!(send.retransmit(1, 3), 1);
+        assert_eq!(send.bufs_count(), 1);
+        assert_eq!((send.off_front(), send.buffered_bytes()), (1, 4));
+        assert_eq!(send.emit(&mut out), Ok((4, true)));
+        assert_eq!(&out[..4], b"1234");
+        assert_eq!((send.off_front(), send.buffered_bytes()), (5, 0));
+
+        // Partial ACK drops pending retransmit bytes inside an unsplit chunk.
+        let mut send = <SendBuf>::new(u64::MAX);
+        assert_eq!(send.write(b"01234", false), Ok(5));
+        assert_eq!(send.emit(&mut out), Ok((5, false)));
+        assert_eq!((send.retransmit(0, 4), send.ack_and_drop(0, 2)), (4, 2));
+        assert_eq!(send.bufs_count(), 1);
+        assert_eq!((send.off_front(), send.buffered_bytes()), (2, 2));
+        assert_eq!(send.retransmit(0, 3), 0);
+        assert_eq!(send.emit(&mut out), Ok((2, false)));
+        assert_eq!(&out[..2], b"23");
+        assert_eq!(send.ack_and_drop(2, 3), 0);
+        assert!(send.is_empty());
+    }
+
+    #[test]
+    fn retransmit_disjoint_multi_chunk_and_fin() {
+        let mut out = [0u8; 20];
+        let mut send = <SendBuf>::new(u64::MAX);
+        assert_eq!(send.write(b"abcdefghijklmnopqrst", true), Ok(20));
+        assert_eq!(send.emit(&mut out), Ok((20, true)));
+        for (off, len) in [(0, 0), (u64::MAX, 10), (20, 5)] {
+            assert_eq!(send.retransmit(off, len), 0);
+        }
+
+        // Out-of-order disjoint ranges spanning 5-byte chunk boundaries.
+        assert_eq!((send.retransmit(13, 4), send.retransmit(2, 6)), (4, 6));
+        assert_eq!((send.off_front(), send.buffered_bytes()), (2, 10));
+        assert_eq!(send.emit(&mut out), Ok((6, false)));
+        assert_eq!(&out[..6], b"cdefgh");
+        assert_eq!((send.off_front(), send.buffered_bytes()), (13, 4));
+        assert_eq!(send.emit(&mut out), Ok((4, false)));
+        assert_eq!(&out[..4], b"nopq");
+        assert_eq!((send.off_front(), send.buffered_bytes()), (20, 0));
+
+        send.retransmit_fin();
+        assert!(send.empty_fin_next());
+        assert_eq!(send.emit(&mut out), Ok((0, true)));
     }
 }

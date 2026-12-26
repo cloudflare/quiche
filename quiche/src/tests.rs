@@ -14921,6 +14921,42 @@ fn connect_custom_client_dcid_too_short() {
     assert_eq!(client.err().unwrap(), Error::InvalidDcidInitialization);
 }
 
+#[rstest]
+fn send_after_loss(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(1 << 30);
+    config.set_initial_max_stream_data_bidi_local(1 << 30);
+    config.set_initial_max_stream_data_bidi_remote(1 << 30);
+    config.set_initial_congestion_window_packets(100_000);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(0, b"GET", true), Ok(3));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Send 256 KiB, drop the first packet, ACK the rest, then send new + FIN.
+    let mut expected: Vec<u8> = (0..256 * 1024).map(|i| i as u8).collect();
+    assert_eq!(pipe.server.stream_send(0, &expected, false), Ok(256 * 1024));
+
+    let mut flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    flight.remove(0);
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    let acks = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, acks).unwrap();
+
+    assert_eq!(pipe.server.stream_send(0, b"new", true), Ok(3));
+    assert_eq!(pipe.advance(), Ok(()));
+    expected.extend_from_slice(b"new");
+
+    let mut recv = vec![0; expected.len()];
+    let res = pipe.client.stream_recv(0, &mut recv);
+    assert_eq!(res, Ok((recv.len(), true)));
+    assert_eq!(recv, expected);
+    assert_eq!(pipe.server.streams.tx_buffered(), 0);
+}
+
 #[cfg(feature = "qlog")]
 #[test]
 fn server_qlog() {
