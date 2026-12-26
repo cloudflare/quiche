@@ -812,6 +812,11 @@ typedef struct {
 // field of `quiche_stats`).
 int quiche_conn_path_stats(const quiche_conn *conn, size_t idx, quiche_path_stats *out);
 
+// Writes the current pacing rate in bytes/s for path idx and returns 0.
+// Returns QUICHE_ERR_DONE without writing to out if the path does not exist
+// or has no active pacer.
+int quiche_conn_path_pacing_rate(const quiche_conn *conn, size_t idx, uint64_t *out);
+
 // Returns whether or not this is a server-side connection.
 bool quiche_conn_is_server(const quiche_conn *conn);
 

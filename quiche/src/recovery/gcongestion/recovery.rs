@@ -1092,6 +1092,14 @@ impl RecoveryOps for GRecovery {
         self.pacer.bandwidth_estimate(&self.rtt_stats)
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        self.pacer.enabled().then(|| {
+            self.pacer
+                .pacing_rate(self.bytes_in_flight.get(), &self.rtt_stats)
+                .to_bytes_per_second()
+        })
+    }
+
     fn max_bandwidth(&self) -> Option<Bandwidth> {
         Some(self.pacer.max_bandwidth())
     }
@@ -1140,13 +1148,6 @@ impl RecoveryOps for GRecovery {
 
     fn bytes_in_flight_duration(&self) -> Duration {
         self.bytes_in_flight.get_duration()
-    }
-
-    #[cfg(test)]
-    fn pacing_rate(&self) -> u64 {
-        self.pacer
-            .pacing_rate(self.bytes_in_flight.get(), &self.rtt_stats)
-            .to_bytes_per_period(Duration::from_secs(1))
     }
 
     #[cfg(test)]

@@ -1542,6 +1542,19 @@ pub extern "C" fn quiche_conn_path_stats(
 }
 
 #[no_mangle]
+pub extern "C" fn quiche_conn_path_pacing_rate(
+    conn: &Connection, idx: usize, out: &mut u64,
+) -> c_int {
+    let Some(rate) = conn.path_stats().nth(idx).and_then(|p| p.pacing_rate)
+    else {
+        return Error::Done.to_c() as c_int;
+    };
+
+    *out = rate;
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn quiche_conn_is_server(conn: &Connection) -> bool {
     conn.is_server()
 }
@@ -2239,6 +2252,28 @@ mod tests {
     use libc::c_void;
     #[cfg(windows)]
     use windows_sys::Win32::Networking::WinSock::inet_ntop;
+
+    #[test]
+    fn path_pacing_rate() {
+        let pipe = test_utils::Pipe::new("bbr2_gcongestion").unwrap();
+        let mut rate = 0;
+        assert_eq!(quiche_conn_path_pacing_rate(&pipe.client, 0, &mut rate), 0);
+        assert!(rate > 0);
+        assert_eq!(
+            pipe.client.path_stats().next().unwrap().pacing_rate,
+            Some(rate)
+        );
+
+        let mut out = rate;
+        let cubic = test_utils::Pipe::new("cubic").unwrap();
+        for (conn, idx) in [(&pipe.client, 1), (&cubic.client, 0)] {
+            assert_eq!(
+                quiche_conn_path_pacing_rate(conn, idx, &mut out),
+                Error::Done.to_c() as c_int,
+            );
+            assert_eq!(out, rate);
+        }
+    }
 
     #[test]
     fn pmtu_updated_path_event() {

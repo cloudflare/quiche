@@ -946,6 +946,10 @@ impl RecoveryOps for LegacyRecovery {
         self.congestion.delivery_rate()
     }
 
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
     fn max_bandwidth(&self) -> Option<Bandwidth> {
         // TODO implement
         None
@@ -1006,11 +1010,6 @@ impl RecoveryOps for LegacyRecovery {
 
     fn bytes_in_flight_duration(&self) -> Duration {
         self.bytes_in_flight.get_duration()
-    }
-
-    #[cfg(test)]
-    fn pacing_rate(&self) -> u64 {
-        0
     }
 
     #[cfg(test)]
