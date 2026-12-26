@@ -973,12 +973,16 @@ impl RecoveryOps for LegacyRecovery {
     fn pmtud_update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
         // Congestion Window is updated only when it's not updated already.
         // Update cwnd if it hasn't been updated yet.
-        if self.cwnd() ==
-            self.max_datagram_size *
-                self.congestion.initial_congestion_window_packets
-        {
-            self.congestion.congestion_window = new_max_datagram_size *
-                self.congestion.initial_congestion_window_packets;
+        let old_initial_cwnd = crate::recovery::initial_congestion_window(
+            self.congestion.initial_congestion_window_packets,
+            self.max_datagram_size,
+        );
+        if self.cwnd() == old_initial_cwnd {
+            self.congestion.congestion_window =
+                crate::recovery::initial_congestion_window(
+                    self.congestion.initial_congestion_window_packets,
+                    new_max_datagram_size,
+                );
         }
 
         self.max_datagram_size = new_max_datagram_size;
@@ -986,9 +990,17 @@ impl RecoveryOps for LegacyRecovery {
     }
 
     fn update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
-        self.pmtud_update_max_datagram_size(
-            self.max_datagram_size.min(new_max_datagram_size),
-        )
+        let new_max_datagram_size =
+            self.max_datagram_size.min(new_max_datagram_size);
+        if new_max_datagram_size < self.max_datagram_size {
+            self.congestion.congestion_window =
+                crate::recovery::initial_congestion_window(
+                    self.congestion.initial_congestion_window_packets,
+                    new_max_datagram_size,
+                );
+            self.max_datagram_size = new_max_datagram_size;
+            (self.congestion.cc_ops.on_mtu_update)(&mut self.congestion);
+        }
     }
 
     fn sent_packets_len(&self, epoch: Epoch) -> usize {

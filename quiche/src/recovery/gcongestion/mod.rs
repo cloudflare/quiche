@@ -121,6 +121,8 @@ pub(super) trait CongestionControl: Debug {
 
     fn update_mss(&mut self, new_mss: usize);
 
+    fn update_mss_and_reset_cwnd(&mut self, new_mss: usize);
+
     fn on_app_limited(&mut self, _bytes_in_flight: usize) {}
 
     #[cfg(feature = "qlog")]

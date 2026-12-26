@@ -1115,9 +1115,12 @@ impl RecoveryOps for GRecovery {
     }
 
     fn update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
-        self.pmtud_update_max_datagram_size(
-            self.max_datagram_size.min(new_max_datagram_size),
-        )
+        let new_max_datagram_size =
+            self.max_datagram_size.min(new_max_datagram_size);
+        if new_max_datagram_size < self.max_datagram_size {
+            self.max_datagram_size = new_max_datagram_size;
+            self.pacer.update_mss_and_reset_cwnd(self.max_datagram_size);
+        }
     }
 
     // FIXME only used by gcongestion

@@ -90,7 +90,34 @@ const MAX_PTO_PROBES_COUNT: usize = 2;
 
 const MINIMUM_WINDOW_PACKETS: usize = 2;
 
+// Upper bound on the default initial congestion window in bytes.
+//
+// https://www.rfc-editor.org/rfc/rfc9002.html#section-7.2
+const MAX_INITIAL_WINDOW_BYTES: usize = 14_720;
+
 const LOSS_REDUCTION_FACTOR: f64 = 0.5;
+
+/// Computes the initial congestion window in bytes.
+///
+/// For the default 10-packet window, applies the RFC 9002 Section 7.2 limit:
+/// `min(10 * max_datagram_size, max(14720, 2 * max_datagram_size))`.
+pub(crate) fn initial_congestion_window(
+    initial_congestion_window_packets: usize, max_datagram_size: usize,
+) -> usize {
+    let window =
+        initial_congestion_window_packets.saturating_mul(max_datagram_size);
+
+    if initial_congestion_window_packets ==
+        crate::DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS
+    {
+        window.min(
+            MAX_INITIAL_WINDOW_BYTES
+                .max(MINIMUM_WINDOW_PACKETS.saturating_mul(max_datagram_size)),
+        )
+    } else {
+        window
+    }
+}
 
 // How many non ACK eliciting packets we send before including a PING to solicit
 // an ACK.
@@ -3380,6 +3407,66 @@ mod tests {
             final_lost_count, 0,
             "No packets should be marked as lost - PTO only retransmits"
         );
+    }
+
+    #[rstest]
+    fn initial_cwnd_cap_and_mds_updates(
+        #[values("reno", "cubic", "bbr2_gcongestion")] cc: &str,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name(cc).unwrap();
+        cfg.set_max_send_udp_payload_size(1200);
+
+        let mut r = Recovery::new(&cfg);
+        assert_eq!(r.cwnd(), 12_000);
+
+        // PMTUD updates on an unchanged initial cwnd respect the RFC 9002 cap.
+        for (mds, cwnd) in [(1500, 14_720), (9000, 18_000), (1200, 12_000)] {
+            r.pmtud_update_max_datagram_size(mds);
+            assert_eq!((r.max_datagram_size(), r.cwnd()), (mds, cwnd));
+        }
+        r.pmtud_update_max_datagram_size(1600);
+        assert_eq!((r.max_datagram_size(), r.cwnd()), (1600, 14_720));
+
+        // Grow cwnd, then verify peer MDS only resets cwnd on decrease.
+        let now = Instant::now();
+        let hs = HandshakeStatus::default();
+        for pn in 0..10 {
+            let p = test_utils::helper_packet_sent(pn, now, 1600);
+            r.on_packet_sent(p, packet::Epoch::Initial, hs, now, "");
+        }
+        let mut acked = RangeSet::default();
+        acked.insert(0..1);
+        let ack_t = now + Duration::from_millis(50);
+        r.on_ack_received(&acked, 0, packet::Epoch::Initial, hs, ack_t, None, "")
+            .unwrap();
+
+        let grown = r.cwnd();
+        assert!(grown > 14_720);
+        for (peer_mds, mds, cwnd) in [
+            (1600, 1600, grown),
+            (65_527, 1600, grown),
+            (1500, 1500, 14_720),
+            (1200, 1200, 12_000),
+        ] {
+            r.update_max_datagram_size(peer_mds);
+            assert_eq!((r.max_datagram_size(), r.cwnd()), (mds, cwnd));
+        }
+
+        // RFC 9002 cap boundaries and custom initial cwnd packet counts.
+        for (pkts, mds, cwnd) in [
+            (10, 1472, 14_720),
+            (10, 1473, 14_720),
+            (10, 7360, 14_720),
+            (10, 7361, 14_722),
+            (30, 1500, 45_000),
+            (4, 1500, 6_000),
+        ] {
+            cfg.set_initial_congestion_window_packets(pkts);
+            cfg.set_max_send_udp_payload_size(mds);
+            let r = Recovery::new(&cfg);
+            assert_eq!((r.max_datagram_size(), r.cwnd()), (mds, cwnd));
+        }
     }
 }
 

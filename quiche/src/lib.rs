@@ -8183,9 +8183,6 @@ impl<F: BufFactory> Connection<F> {
     ) -> Result<()> {
         self.max_tx_data = peer_params.initial_max_data;
 
-        // Update send capacity.
-        self.update_tx_cap();
-
         self.streams
             .update_peer_max_streams_bidi(peer_params.initial_max_streams_bidi);
         self.streams
@@ -8223,6 +8220,9 @@ impl<F: BufFactory> Connection<F> {
                 .recovery
                 .update_max_datagram_size(max_udp_payload_size);
         }
+
+        // Update send capacity after any congestion window change.
+        self.update_tx_cap();
 
         // Record the max_active_conn_id parameter advertised by the peer.
         self.ids
