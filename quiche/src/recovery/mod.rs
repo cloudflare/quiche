@@ -3381,6 +3381,141 @@ mod tests {
             "No packets should be marked as lost - PTO only retransmits"
         );
     }
+
+    #[rstest]
+    #[case::initial_and_handshake(
+        &[packet::Epoch::Initial, packet::Epoch::Handshake],
+        true, false, [1, 1, 0], [2, 1, 0], [1, 1, 0]
+    )]
+    #[case::handshake_and_application(
+        &[packet::Epoch::Handshake, packet::Epoch::Application],
+        true, true, [0, 1, 1], [0, 2, 1], [0, 1, 1]
+    )]
+    #[case::skip_app_before_completed(
+        &[packet::Epoch::Initial, packet::Epoch::Application],
+        false, false, [1, 0, 0], [2, 0, 0], [1, 0, 0]
+    )]
+    #[case::anti_deadlock_initial(
+        &[], false, false, [1, 0, 0], [2, 0, 0], [0, 0, 0]
+    )]
+    #[case::anti_deadlock_handshake(
+        &[], true, false, [0, 1, 0], [0, 2, 0], [0, 0, 0]
+    )]
+    fn pto_probes_eligible_in_flight_spaces(
+        #[values(
+            CongestionControlAlgorithm::CUBIC,
+            CongestionControlAlgorithm::Bbr2Gcongestion
+        )]
+        algo: CongestionControlAlgorithm,
+        #[case] in_flight: &[packet::Epoch], #[case] has_handshake_keys: bool,
+        #[case] completed: bool, #[case] probes_first: [usize; 3],
+        #[case] probes_second: [usize; 3], #[case] expected_frames: [usize; 3],
+    ) {
+        use packet::Epoch::*;
+
+        let mut r = recovery_for_alg(algo);
+        let mut now = Instant::now();
+        let handshake_status = HandshakeStatus {
+            has_handshake_keys,
+            peer_verified_address: !in_flight.is_empty(),
+            completed,
+        };
+
+        for (pkt_num, &epoch) in in_flight.iter().enumerate() {
+            let mut p = test_utils::helper_packet_sent(pkt_num as u64, now, 1000);
+            p.frames = smallvec![match epoch {
+                Application => frame::Frame::StreamHeader {
+                    stream_id: 0,
+                    offset: 0,
+                    length: 5,
+                    fin: false,
+                },
+                _ => frame::Frame::CryptoHeader {
+                    offset: 0,
+                    length: 10,
+                },
+            }];
+            r.on_packet_sent(p, epoch, handshake_status, now, "");
+        }
+
+        let epochs = [Initial, Handshake, Application];
+
+        // First PTO schedules probes and queues frames for eligible spaces;
+        // a second PTO before draining does not duplicate queued frames.
+        for expected_probes in [probes_first, probes_second] {
+            now = r.loss_detection_timer().unwrap_or(now);
+            r.on_loss_detection_timeout(handshake_status, now, "");
+
+            assert_eq!(epochs.map(|e| r.loss_probes(e)), expected_probes);
+            assert_eq!(epochs.map(|e| r.lost_frames_count(e)), expected_frames);
+            assert_eq!(r.lost_count(), 0);
+        }
+    }
+
+    #[rstest]
+    #[case::server_initial_and_handshake(
+        true,
+        [packet::Epoch::Initial, packet::Epoch::Handshake]
+    )]
+    #[case::client_handshake_and_application(
+        false,
+        [packet::Epoch::Handshake, packet::Epoch::Application]
+    )]
+    fn pto_probes_multiple_in_flight_spaces_on_wire(
+        #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+        #[case] test_server: bool, #[case] epochs: [packet::Epoch; 2],
+    ) {
+        let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let (sender, dcid_len) = if test_server {
+            // Drop server flight so Initial and Handshake stay in flight.
+            let _dropped = test_utils::emit_flight(&mut pipe.server).unwrap();
+            assert!(!pipe.server.is_established());
+            (&mut pipe.server, pipe.client.source_id().len())
+        } else {
+            let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+            test_utils::process_flight(&mut pipe.client, flight).unwrap();
+            assert!(pipe.client.is_established());
+            assert!(!pipe.client.handshake_confirmed);
+
+            // Queue 1-RTT data alongside Handshake Finished, then drop flight.
+            assert_eq!(pipe.client.stream_send(0, b"hello", false), Ok(5));
+            let _dropped = test_utils::emit_flight(&mut pipe.client).unwrap();
+            (&mut pipe.client, pipe.server.source_id().len())
+        };
+
+        let recovery = &sender.paths.get_active().unwrap().recovery;
+        for epoch in epochs {
+            assert!(recovery.in_flight_count(epoch) > 0);
+        }
+
+        let timer = sender.timeout().unwrap();
+        std::thread::sleep(timer + Duration::from_millis(1));
+        sender.on_timeout();
+
+        assert_eq!(sender.paths.get_active().unwrap().recovery.pto_count(), 1);
+
+        let mut probe_types = Vec::new();
+        for (mut dgram, _) in test_utils::emit_flight(sender).unwrap() {
+            let mut b = octets::OctetsMut::with_slice(&mut dgram);
+            while b.cap() > 0 && b.peek_u8() != Ok(0x00) {
+                let hdr = packet::Header::from_bytes(&mut b, dcid_len).unwrap();
+                probe_types.push(hdr.ty);
+                if hdr.ty == packet::Type::Short {
+                    break;
+                }
+                let payload_len = b.get_varint().unwrap() as usize;
+                b.skip(payload_len).unwrap();
+            }
+        }
+
+        for epoch in epochs {
+            assert!(probe_types.contains(&packet::Type::from_epoch(epoch)));
+        }
+    }
 }
 
 mod bandwidth;
