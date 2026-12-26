@@ -8969,8 +8969,14 @@ fn pto_probe_not_stranded_by_earlier_epoch_data(
     assert_eq!(path.recovery.cwnd_available(), remaining_cwnd);
     path.recovery.inc_loss_probes(packet::Epoch::Application);
 
-    // The Application probe bypasses cwnd instead of being stranded behind
-    // the earlier Handshake data.
+    // The earlier Handshake data is sent ahead of the Application probe, and
+    // both bypass cwnd so the probe is not stranded behind that data.
+    let (ty, _) = pipe
+        .client
+        .send_single(&mut buf, active_pid, false, Instant::now())
+        .unwrap();
+    assert_eq!(ty, Type::Handshake);
+
     let (ty, _) = pipe
         .client
         .send_single(&mut buf, active_pid, false, Instant::now())
@@ -8985,6 +8991,103 @@ fn pto_probe_not_stranded_by_earlier_epoch_data(
             .loss_probes(packet::Epoch::Application),
         0,
     );
+}
+
+#[rstest]
+/// Tests that CRYPTO data waiting in an earlier packet number space is sent
+/// with a PTO probe, even when the congestion window is full of packets the
+/// peer cannot acknowledge without that data.
+fn pto_probe_sends_earlier_epoch_crypto_data(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] lost_frames_drained: bool,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    // The server's first flight is lost, so the client has no Handshake keys
+    // and cannot acknowledge the server's Handshake packets.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    assert!(pipe.server.handshake_status().has_handshake_keys);
+    assert!(!pipe.client.handshake_status().has_handshake_keys);
+
+    // The client keeps probing and the server answers each PING with an
+    // Initial packet that only carries an ACK frame. Once the client
+    // acknowledges a recent enough one, the server declares its ServerHello
+    // lost and has nothing left in flight in the Initial space.
+    let epoch = packet::Epoch::Initial;
+    let active_pid = pipe.server.paths.get_active_path_id().expect("no active");
+    let pkt_thresh = pipe
+        .server
+        .paths
+        .get(active_pid)
+        .expect("no active")
+        .recovery
+        .pkt_thresh()
+        .unwrap();
+
+    for _ in 0..=pkt_thresh {
+        let path = pipe.client.paths.get_active_mut().expect("no active");
+        path.recovery.inc_loss_probes(epoch);
+
+        let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+        let path = pipe.server.paths.get(active_pid).expect("no active");
+        if path.recovery.has_lost_frames(epoch) {
+            break;
+        }
+
+        let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    }
+
+    let path = pipe.server.paths.get(active_pid).expect("no active");
+    assert!(path.recovery.has_lost_frames(epoch));
+    assert!(!pipe.client.handshake_status().has_handshake_keys);
+
+    // Handshake packets fill the congestion window.
+    let handshake_status = pipe.server.handshake_status();
+    let pkt_num = pipe.server.next_pkt_num;
+    pipe.server.next_pkt_num += 1;
+    let now = Instant::now();
+    let path = pipe.server.paths.get_mut(active_pid).expect("no active");
+    let cwnd_available = path.recovery.cwnd_available();
+    assert!(cwnd_available > 0);
+
+    path.recovery.on_packet_sent(
+        test_utils::helper_packet_sent(pkt_num, now, cwnd_available),
+        packet::Epoch::Handshake,
+        handshake_status,
+        now,
+        "",
+    );
+    assert_eq!(path.recovery.cwnd_available(), 0);
+
+    // The lost ServerHello is either still tracked by recovery, or already
+    // queued on the CRYPTO stream by a send that could only acknowledge the
+    // client's PING because the window is full.
+    if lost_frames_drained {
+        test_utils::emit_flight(&mut pipe.server).unwrap();
+
+        let path = pipe.server.paths.get(active_pid).expect("no active");
+        assert!(!path.recovery.has_lost_frames(epoch));
+        assert!(pipe.server.crypto_ctx[epoch].data_available());
+    }
+
+    // The ServerHello is sent with the next Handshake PTO probe.
+    let path = pipe.server.paths.get_mut(active_pid).expect("no active");
+    path.recovery.inc_loss_probes(packet::Epoch::Handshake);
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    assert!(pipe.client.handshake_status().has_handshake_keys);
+    assert!(!pipe.server.crypto_ctx[epoch].data_available());
+
+    let path = pipe.server.paths.get(active_pid).expect("no active");
+    assert_eq!(path.recovery.loss_probes(packet::Epoch::Handshake), 0);
 }
 
 #[rstest]
