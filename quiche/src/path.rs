@@ -200,7 +200,8 @@ pub struct Path {
     /// Number of packets received on this path.
     pub recv_count: usize,
 
-    /// Total number of packets sent with data retransmitted from this path.
+    /// Total number of CRYPTO and STREAM frames from this path queued for
+    /// retransmission.
     pub retrans_count: usize,
 
     /// Total number of times PTO (probe timeout) fired.
@@ -1057,7 +1058,10 @@ pub struct PathStats {
     /// The number of QUIC packets that were lost.
     pub lost: usize,
 
-    /// The number of sent QUIC packets with retransmitted data.
+    /// The number of CRYPTO and STREAM frames queued for retransmission.
+    ///
+    /// This counts frames, not packets: one sent packet can carry the data of
+    /// several of them.
     pub retrans: usize,
 
     /// The number of times PTO (probe timeout) fired.

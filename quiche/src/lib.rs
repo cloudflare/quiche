@@ -1451,7 +1451,7 @@ where
     /// Total number of lost packets that were later acked.
     spurious_lost_count: usize,
 
-    /// Total number of packets sent with data retransmitted.
+    /// Total number of CRYPTO and STREAM frames queued for retransmission.
     retrans_count: usize,
 
     /// Total number of sent DATAGRAM frames.
@@ -9752,7 +9752,10 @@ pub struct Stats {
     /// The number of QUIC packets that were marked as lost but later acked.
     pub spurious_lost: usize,
 
-    /// The number of sent QUIC packets with retransmitted data.
+    /// The number of CRYPTO and STREAM frames queued for retransmission.
+    ///
+    /// This counts frames, not packets: one sent packet can carry the data of
+    /// several of them.
     pub retrans: usize,
 
     /// The number of sent bytes.
