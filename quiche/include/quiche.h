@@ -600,7 +600,7 @@ typedef struct {
     // The number of QUIC packets that were marked as lost but later acked.
     size_t spurious_lost;
 
-    // The number of sent QUIC packets with retransmitted data.
+    // The number of CRYPTO and STREAM frames queued for retransmission.
     size_t retrans;
 
     // The number of sent bytes.
@@ -747,7 +747,8 @@ typedef struct {
     // The number of QUIC packets that were lost on this path.
     size_t lost;
 
-    // The number of sent QUIC packets with retransmitted data on this path.
+    // The number of CRYPTO and STREAM frames queued for retransmission on this
+    // path.
     size_t retrans;
 
     // The number of times PTO (probe timeout) fired.
