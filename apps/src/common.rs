@@ -65,6 +65,8 @@ pub mod alpns {
     pub const HTTP_3: [&[u8]; 1] = [b"h3"];
 }
 
+const MAX_HTTP09_REQUEST_LINE_SIZE: usize = 8 * 1024;
+
 pub struct PartialRequest {
     pub req: Vec<u8>,
 }
@@ -570,9 +572,59 @@ impl HttpConn for Http09Conn {
         partial_responses: &mut HashMap<u64, PartialResponse>, root: &str,
         index: &str, buf: &mut [u8],
     ) -> quiche::h3::Result<()> {
+        // Partial requests may outlive their QUIC stream unless the app
+        // removes them when the stream is closed or the peer stops reading.
+        let closed_request_streams = partial_requests
+            .keys()
+            .copied()
+            .filter(|stream_id| conn.stream_closed(*stream_id))
+            .collect::<Vec<_>>();
+
+        for stream_id in closed_request_streams {
+            partial_requests.remove(&stream_id);
+        }
+
+        let partial_request_streams =
+            partial_requests.keys().copied().collect::<Vec<_>>();
+
+        for stream_id in partial_request_streams {
+            match conn.stream_capacity(stream_id) {
+                Err(quiche::Error::StreamStopped(_)) => {
+                    partial_requests.remove(&stream_id);
+
+                    // The peer no longer wants a response, so stop retaining
+                    // or consuming remaining request data on this stream.
+                    if !conn.stream_finished(stream_id) {
+                        let _ = conn.stream_shutdown(
+                            stream_id,
+                            quiche::Shutdown::Read,
+                            0,
+                        );
+                    }
+                },
+
+                Err(quiche::Error::InvalidStreamState(_)) => {
+                    partial_requests.remove(&stream_id);
+                },
+
+                _ => (),
+            }
+        }
+
         // Process all readable streams.
         for s in conn.readable() {
-            while let Ok((read, fin)) = conn.stream_recv(s, buf) {
+            loop {
+                let (read, fin) = match conn.stream_recv(s, buf) {
+                    Ok(v) => v,
+
+                    Err(quiche::Error::Done) => break,
+
+                    Err(_) => {
+                        partial_requests.remove(&s);
+                        break;
+                    },
+                };
+
                 trace!("{} received {} bytes", conn.trace_id(), read);
 
                 let stream_buf = &buf[..read];
@@ -585,27 +637,51 @@ impl HttpConn for Http09Conn {
                     fin
                 );
 
-                let stream_buf =
-                    if let Some(partial) = partial_requests.get_mut(&s) {
-                        partial.req.extend_from_slice(stream_buf);
+                let mut request = partial_requests
+                    .remove(&s)
+                    .map(|partial| partial.req)
+                    .unwrap_or_default();
 
-                        if !partial.req.ends_with(b"\r\n") {
-                            return Ok(());
+                if request.len().saturating_add(stream_buf.len()) >
+                    MAX_HTTP09_REQUEST_LINE_SIZE
+                {
+                    error!(
+                        "{} HTTP/0.9 request line exceeds {} bytes on stream {}",
+                        conn.trace_id(),
+                        MAX_HTTP09_REQUEST_LINE_SIZE,
+                        s
+                    );
+
+                    if !fin {
+                        if let Err(e) =
+                            conn.stream_shutdown(s, quiche::Shutdown::Read, 0)
+                        {
+                            error!(
+                                "{} failed to stop oversized request stream {}: {:?}",
+                                conn.trace_id(),
+                                s,
+                                e
+                            );
+
+                            return Err(From::from(e));
                         }
+                    }
 
-                        &partial.req
-                    } else {
-                        if !stream_buf.ends_with(b"\r\n") {
-                            let request = PartialRequest {
-                                req: stream_buf.to_vec(),
-                            };
+                    break;
+                }
 
-                            partial_requests.insert(s, request);
-                            return Ok(());
-                        }
+                request.extend_from_slice(stream_buf);
 
-                        stream_buf
-                    };
+                if !request.ends_with(b"\r\n") {
+                    if !fin {
+                        partial_requests
+                            .insert(s, PartialRequest { req: request });
+                    }
+
+                    return Ok(());
+                }
+
+                let stream_buf = request.as_slice();
 
                 if stream_buf.starts_with(b"GET ") {
                     let uri = &stream_buf[4..stream_buf.len() - 2];
@@ -613,8 +689,6 @@ impl HttpConn for Http09Conn {
                     let uri = String::from(uri.lines().next().unwrap());
                     let uri = path::Path::new(&uri);
                     let mut path = path::PathBuf::from(root);
-
-                    partial_requests.remove(&s);
 
                     for c in uri.components() {
                         if let path::Component::Normal(v) = c {
@@ -1667,5 +1741,190 @@ impl HttpConn for Http3Conn {
         if resp.written == resp.body.len() {
             partial_responses.remove(&stream_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod http09_server_request_tests {
+    use super::*;
+
+    fn test_connections() -> (quiche::Connection, quiche::Connection) {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config.set_application_protos(&[b"hq-interop"]).unwrap();
+        config
+            .load_cert_chain_from_pem_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/bin/cert.crt"
+            ))
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/bin/cert.key"
+            ))
+            .unwrap();
+        config.set_initial_max_data(1 << 20);
+        config.set_initial_max_stream_data_bidi_local(1 << 20);
+        config.set_initial_max_stream_data_bidi_remote(1 << 20);
+        config.set_initial_max_streams_bidi(4);
+        config.set_max_idle_timeout(30_000);
+        config.verify_peer(false);
+
+        let client_addr = "127.0.0.1:1234".parse().unwrap();
+        let server_addr = "127.0.0.1:4321".parse().unwrap();
+        let client_scid = quiche::ConnectionId::from_ref(&[1; 16]);
+        let server_scid = quiche::ConnectionId::from_ref(&[2; 16]);
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &client_scid,
+            client_addr,
+            server_addr,
+            &mut config,
+        )
+        .unwrap();
+        let mut server = quiche::accept(
+            &server_scid,
+            None,
+            server_addr,
+            client_addr,
+            &mut config,
+        )
+        .unwrap();
+
+        for _ in 0..10 {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+
+            if client.is_established() && server.is_established() {
+                return (client, server);
+            }
+        }
+
+        panic!("test QUIC handshake did not complete");
+    }
+
+    fn transfer(
+        sender: &mut quiche::Connection, receiver: &mut quiche::Connection,
+    ) {
+        let mut buf = [0; 65_535];
+
+        loop {
+            let (len, send_info) = match sender.send(&mut buf) {
+                Ok(v) => v,
+                Err(quiche::Error::Done) => return,
+                Err(e) => panic!("failed to send test packet: {e:?}"),
+            };
+
+            receiver
+                .recv(&mut buf[..len], quiche::RecvInfo {
+                    to: send_info.to,
+                    from: send_info.from,
+                })
+                .unwrap();
+        }
+    }
+
+    fn handle_requests(
+        conn: &mut quiche::Connection, http_conn: &mut Http09Conn,
+        partial_requests: &mut HashMap<u64, PartialRequest>,
+    ) {
+        let mut partial_responses = HashMap::new();
+        let mut buf = [0; 65_535];
+
+        http_conn
+            .handle_requests(
+                conn,
+                partial_requests,
+                &mut partial_responses,
+                ".",
+                "index.html",
+                &mut buf,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn incomplete_request_with_fin_is_removed() {
+        let (mut client, mut server) = test_connections();
+        client.stream_send(0, b"GET /partial", true).unwrap();
+        transfer(&mut client, &mut server);
+
+        let mut http_conn = Http09Conn::default();
+        let mut partial_requests = HashMap::new();
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+
+        assert!(partial_requests.is_empty());
+    }
+
+    #[test]
+    fn oversized_request_line_is_removed() {
+        let (mut client, mut server) = test_connections();
+        let request = vec![b'X'; 8 * 1024 + 1];
+        assert_eq!(client.stream_send(0, &request, false), Ok(request.len()));
+        transfer(&mut client, &mut server);
+
+        let mut http_conn = Http09Conn::default();
+        let mut partial_requests = HashMap::new();
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+
+        assert!(partial_requests.is_empty());
+    }
+
+    #[test]
+    fn reset_partial_request_is_removed() {
+        let (mut client, mut server) = test_connections();
+        client.stream_send(0, b"GET /partial", false).unwrap();
+        transfer(&mut client, &mut server);
+
+        let mut http_conn = Http09Conn::default();
+        let mut partial_requests = HashMap::new();
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+        assert!(partial_requests.contains_key(&0));
+
+        client
+            .stream_shutdown(0, quiche::Shutdown::Write, 0)
+            .unwrap();
+        transfer(&mut client, &mut server);
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+
+        assert!(partial_requests.is_empty());
+    }
+
+    #[test]
+    fn stopped_partial_request_is_removed() {
+        let (mut client, mut server) = test_connections();
+        client.stream_send(0, b"GET /partial", false).unwrap();
+        transfer(&mut client, &mut server);
+
+        let mut http_conn = Http09Conn::default();
+        let mut partial_requests = HashMap::new();
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+        assert!(partial_requests.contains_key(&0));
+
+        client
+            .stream_shutdown(0, quiche::Shutdown::Read, 0)
+            .unwrap();
+        transfer(&mut client, &mut server);
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+
+        assert!(partial_requests.is_empty());
+    }
+
+    #[test]
+    fn split_crlf_request_is_processed() {
+        let (mut client, mut server) = test_connections();
+        client.stream_send(0, b"GET /partial\r", false).unwrap();
+        transfer(&mut client, &mut server);
+
+        let mut http_conn = Http09Conn::default();
+        let mut partial_requests = HashMap::new();
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+        assert!(partial_requests.contains_key(&0));
+
+        client.stream_send(0, b"\n", true).unwrap();
+        transfer(&mut client, &mut server);
+        handle_requests(&mut server, &mut http_conn, &mut partial_requests);
+
+        assert!(partial_requests.is_empty());
     }
 }
