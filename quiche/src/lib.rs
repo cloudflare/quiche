@@ -9471,7 +9471,15 @@ impl<F: BufFactory> Connection<F> {
         // A migration to a path that still needs validation completes when
         // its PATH_RESPONSE is received instead.
         if self.paths.get(new_pid)?.validated() {
-            self.complete_peer_migration(now)?;
+            return self.complete_peer_migration(now);
+        }
+
+        // Validate the previously active path too, as required by RFC 9000,
+        // Section 9.3.3. If an attacker forwarded the packet from another
+        // address, this makes the peer send packets on its actual path.
+        let old_path = self.paths.get_mut(active_path_id)?;
+        if old_path.validated() {
+            old_path.request_validation();
         }
 
         Ok(())

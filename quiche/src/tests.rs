@@ -13108,6 +13108,95 @@ fn resilience_against_migration_attack(
 }
 
 #[rstest]
+fn previously_active_path_challenged_on_migration(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(0, 1)] spare_cids: usize,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, spare_cids);
+
+    let client_addr = test_utils::Pipe::client_addr();
+    let server_addr = test_utils::Pipe::server_addr();
+    let new_client_addr = "127.0.0.1:5678".parse().unwrap();
+
+    // Loses the server's flight, and returns where it sent a PATH_CHALLENGE.
+    fn lost_challenges(pipe: &mut test_utils::Pipe) -> Vec<SocketAddr> {
+        let flight = match test_utils::emit_flight(&mut pipe.server) {
+            Ok(flight) => flight,
+            Err(Error::Done) => return Vec::new(),
+            Err(e) => panic!("failed to emit server flight: {e:?}"),
+        };
+
+        flight
+            .into_iter()
+            .filter_map(|(mut pkt, si)| {
+                test_utils::decode_pkt(&mut pipe.client, &mut pkt)
+                    .unwrap()
+                    .iter()
+                    .any(|f| matches!(f, frame::Frame::PathChallenge { .. }))
+                    .then_some(si.to)
+            })
+            .collect()
+    }
+
+    // The server receives a non-probing packet from a new address.
+    pipe.client.send_ack_eliciting().unwrap();
+    let mut flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    flight
+        .iter_mut()
+        .for_each(|(_, si)| si.from = new_client_addr);
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // It validates both the previously active path and the new one.
+    let mut challenged = lost_challenges(&mut pipe);
+    challenged.sort();
+    assert_eq!(challenged, [client_addr, new_client_addr]);
+
+    // The challenge on the previously active path is sent again when lost, but
+    // not forever.
+    let old_pid = pipe
+        .server
+        .paths
+        .path_id_from_addrs(&(server_addr, client_addr))
+        .unwrap();
+    let mut retries = 0;
+    for _ in 0..MAX_PROBING_TIMEOUTS {
+        let old_path = pipe.server.paths.get(old_pid).unwrap();
+        let timer = old_path.recovery.loss_detection_timer().unwrap();
+        std::thread::sleep(
+            timer.saturating_duration_since(Instant::now()) +
+                Duration::from_millis(1),
+        );
+        pipe.server.on_timeout();
+
+        retries += lost_challenges(&mut pipe)
+            .iter()
+            .filter(|to| **to == client_addr)
+            .count();
+    }
+    assert_eq!(retries, MAX_PROBING_TIMEOUTS - 1);
+
+    // It remains validated, so that the server can fall back to it.
+    assert_eq!(
+        pipe.server.is_path_validated(server_addr, client_addr),
+        Ok(true)
+    );
+    while let Some(event) = pipe.server.path_event_next() {
+        assert_ne!(event, PathEvent::FailedValidation(server_addr, client_addr));
+    }
+
+    // The peer's next packet from its actual address moves the server back.
+    pipe.client.send_ack_eliciting().unwrap();
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(
+        pipe.server.paths.get_active().unwrap().peer_addr(),
+        client_addr
+    );
+}
+
+#[rstest]
 fn path_event_queue_bounded_on_port_rotation(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
