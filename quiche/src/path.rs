@@ -572,10 +572,19 @@ impl Path {
                     Some(lost_probe_time)
                 },
             };
+            // A server challenges a validated path again when the peer seems
+            // to migrate away from it. The path remains a fallback, so losing
+            // those challenges does not make it fail.
+            if is_server && self.validated() {
+                if self.probing_lost >= crate::MAX_PROBING_TIMEOUTS {
+                    self.probing_lost = 0;
+                } else {
+                    self.request_validation();
+                }
             // As a server, if requesting a challenge is not
             // possible due to the amplification attack, declare the
             // validation as failed.
-            if self.probing_lost >= crate::MAX_PROBING_TIMEOUTS ||
+            } else if self.probing_lost >= crate::MAX_PROBING_TIMEOUTS ||
                 (is_server && self.max_send_bytes < crate::MIN_PROBING_SIZE)
             {
                 self.on_failed_validation(is_server);
