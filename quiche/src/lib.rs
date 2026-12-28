@@ -8237,6 +8237,12 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// If the connection is already established, it does nothing.
     fn do_handshake(&mut self, now: Instant) -> Result<()> {
+        // Every `send()` ends up here, so avoid building `ExData`, which copies
+        // the transport parameters, when there is nothing to process.
+        if self.handshake_completed && !self.handshake.has_provided_data() {
+            return Ok(());
+        }
+
         let mut ex_data = tls::ExData {
             application_protos: &self.application_protos,
 
