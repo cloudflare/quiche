@@ -33,6 +33,9 @@ use std::rc::Rc;
 
 use std::cell::RefCell;
 
+use std::time::Duration;
+use std::time::Instant;
+
 use ring::rand::*;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
@@ -42,6 +45,45 @@ pub enum ClientError {
     HandshakeFail,
     HttpFail,
     Other(String),
+}
+
+fn next_poll_timeout(
+    conn_timeout: Option<Duration>, request_deadline: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let remaining = request_deadline.map(|d| d.saturating_duration_since(now));
+
+    match (conn_timeout, remaining) {
+        (Some(c), Some(r)) => Some(c.min(r)),
+        (Some(c), None) => Some(c),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn finish_on_request_timeout(
+    conn: &mut quiche::Connection, socket: &mio::net::UdpSocket, out: &mut [u8],
+    http_conn: Option<Box<dyn HttpConn>>, app_data_start: &Instant,
+) -> ClientError {
+    error!("request timed out after {:?}", app_data_start.elapsed());
+
+    if !conn.is_closed() {
+        conn.close(false, 0x0, b"request timeout").ok();
+
+        if let Ok((write, send_info)) = conn.send(out) {
+            socket.send_to(&out[..write], send_info.to).ok();
+        }
+    }
+
+    if !conn.is_established() {
+        return ClientError::HandshakeFail;
+    }
+
+    if let Some(h_conn) = http_conn {
+        h_conn.report_incomplete(app_data_start);
+    }
+
+    ClientError::HttpFail
 }
 
 pub fn connect(
@@ -246,7 +288,10 @@ pub fn connect(
 
     trace!("written {write}");
 
-    let app_data_start = std::time::Instant::now();
+    let app_data_start = Instant::now();
+    let request_deadline = args
+        .request_timeout
+        .and_then(|d| app_data_start.checked_add(d));
 
     let mut pkt_count = 0;
 
@@ -255,8 +300,33 @@ pub fn connect(
     let mut migrated = false;
 
     loop {
+        if request_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(finish_on_request_timeout(
+                &mut conn,
+                &socket,
+                &mut out,
+                http_conn,
+                &app_data_start,
+            ));
+        }
+
         if !conn.is_in_early_data() || app_proto_selected {
-            poll.poll(&mut events, conn.timeout()).unwrap();
+            let poll_timeout = next_poll_timeout(
+                conn.timeout(),
+                request_deadline,
+                Instant::now(),
+            );
+            poll.poll(&mut events, poll_timeout).unwrap();
+        }
+
+        if request_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(finish_on_request_timeout(
+                &mut conn,
+                &socket,
+                &mut out,
+                http_conn,
+                &app_data_start,
+            ));
         }
 
         // If the event loop reported no events, it means that the timeout
@@ -281,6 +351,10 @@ pub fn connect(
 
             let local_addr = socket.local_addr().unwrap();
             'read: loop {
+                if request_deadline.is_some_and(|d| Instant::now() >= d) {
+                    break 'read;
+                }
+
                 let (len, from) = match socket.recv_from(&mut buf) {
                     Ok(v) => v,
 
@@ -584,4 +658,37 @@ pub fn connect(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_poll_timeout_caps_by_request_deadline() {
+        let now = Instant::now();
+        let long_conn = Some(Duration::from_secs(30));
+        let short_conn = Some(Duration::from_millis(50));
+        let deadline = Some(now + Duration::from_millis(200));
+
+        assert_eq!(next_poll_timeout(None, None, now), None);
+        assert_eq!(next_poll_timeout(long_conn, None, now), long_conn);
+        assert_eq!(
+            next_poll_timeout(None, deadline, now),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(
+            next_poll_timeout(long_conn, deadline, now),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(next_poll_timeout(short_conn, deadline, now), short_conn);
+        assert_eq!(
+            next_poll_timeout(
+                long_conn,
+                Some(now),
+                now + Duration::from_millis(1)
+            ),
+            Some(Duration::ZERO)
+        );
+    }
 }

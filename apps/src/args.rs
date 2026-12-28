@@ -270,6 +270,7 @@ Options:
   --max-streams-bidi STREAMS  Number of allowed concurrent streams [default: 100].
   --max-streams-uni STREAMS   Number of allowed concurrent streams [default: 100].
   --idle-timeout TIMEOUT   Idle timeout in milliseconds [default: 30000].
+  --request-timeout TIMEOUT  Total request timeout in milliseconds. Default is unlimited.
   --wire-version VERSION   The version number to send to the server [default: babababa].
   --http-version VERSION   HTTP version to use [default: all].
   --early-data             Enable sending early data.
@@ -319,6 +320,7 @@ pub struct ClientArgs {
     pub source_port: u16,
     pub perform_migration: bool,
     pub send_priority_update: bool,
+    pub request_timeout: Option<Duration>,
 }
 
 impl Args for ClientArgs {
@@ -396,6 +398,14 @@ impl Args for ClientArgs {
 
         let send_priority_update = args.get_bool("--send-priority-update");
 
+        let request_timeout = if !args.get_str("--request-timeout").is_empty() {
+            let timeout_millis =
+                args.get_str("--request-timeout").parse::<u64>().unwrap();
+            Some(Duration::from_millis(timeout_millis))
+        } else {
+            None
+        };
+
         ClientArgs {
             version,
             dump_response_path,
@@ -412,6 +422,7 @@ impl Args for ClientArgs {
             source_port,
             perform_migration,
             send_priority_update,
+            request_timeout,
         }
     }
 }
@@ -434,6 +445,7 @@ impl Default for ClientArgs {
             source_port: 0,
             perform_migration: false,
             send_priority_update: false,
+            request_timeout: None,
         }
     }
 }
