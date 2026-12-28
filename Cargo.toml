@@ -91,7 +91,7 @@ serde_json = { version = "1" }
 serde_with = { version = "3", default-features = false }
 slog-scope = { version = "4.0" }
 slog-stdlog = { version = "4.1.1" }
-smallvec = { version = "1.10", default-features = false }
+smallvec = { version = "2.0", default-features = false }
 task-killswitch = { version = "0.2.1", path = "./task-killswitch" }
 thiserror = { version = "2" }
 tokio = { version = "1.44", default-features = false }
