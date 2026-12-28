@@ -277,7 +277,13 @@ mod conn_close_metrics {
 /// Note that most of these tests could have just as easily been written for
 /// the server side.
 mod client_side_driver {
+    use std::time::Duration;
+
     use super::*;
+    use crate::http3::driver::client::BLOCKED_RETRY_DELAY;
+
+    /// `blocked_request_timeout` used by the blocked request tests.
+    const TIMEOUT: Duration = Duration::from_millis(50);
 
     #[derive(Clone, Copy)]
     enum PeerTermination {
@@ -1176,6 +1182,111 @@ mod client_side_driver {
             } if request_id == overflow_id
         );
         assert!(helper.driver_recv_client_event().is_err());
+    }
+
+    /// Returns a connected helper with `blocked_request_timeout` set to
+    /// [`TIMEOUT`].
+    fn blocked_request_helper(
+        configure: impl FnOnce(&mut quiche::Config),
+    ) -> DriverTestHelper<ClientHooks> {
+        let mut config = default_quiche_config();
+        configure(&mut config);
+        let mut helper = DriverTestHelper::with_pipe_and_http3_settings(
+            quiche::test_utils::Pipe::with_config_and_buf(&mut config).unwrap(),
+            Http3Settings {
+                blocked_request_timeout: Some(TIMEOUT),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        helper.complete_handshake().unwrap();
+        helper.advance_and_run_loop().unwrap();
+        helper
+    }
+
+    /// A request blocked for `blocked_request_timeout` fails with
+    /// `OutboundRequestFailed`, counting from when it was first blocked even
+    /// if it is retried in between or other input keeps interrupting the wait.
+    #[rstest]
+    #[case::stream_limit(|config: &mut quiche::Config| {
+        config.set_initial_max_streams_bidi(0)
+    })]
+    #[case::stream_flow_control(|config: &mut quiche::Config| {
+        config.set_initial_max_stream_data_bidi_remote(0)
+    })]
+    #[tokio::test(start_paused = true)]
+    async fn client_blocked_request_fails_after_timeout(
+        #[case] withhold_credit: fn(&mut quiche::Config),
+        #[values(TIMEOUT, BLOCKED_RETRY_DELAY / 2)] interrupt_after: Duration,
+    ) {
+        let mut helper = blocked_request_helper(withhold_credit);
+        helper.driver_enqueue_request(0, make_request_headers("GET"), None);
+        assert_eq!(helper.process_commands().unwrap(), 1);
+        let blocked_at = tokio::time::Instant::now();
+
+        while blocked_at.elapsed() < TIMEOUT {
+            assert!(helper.driver_recv_client_event().is_err());
+            let wait = helper.driver.wait_for_data(&mut helper.pipe.client);
+            if let Ok(res) = tokio::time::timeout(interrupt_after, wait).await {
+                res.unwrap();
+            }
+        }
+
+        assert_matches!(
+            helper.driver_recv_client_event().unwrap(),
+            ClientH3Event::OutboundRequestFailed {
+                request_id: 0,
+                error: H3ConnectionError::H3(h3::Error::RequestCancelled),
+            }
+        );
+    }
+
+    /// When `blocked_request_timeout` passes, queued requests that are no
+    /// longer blocked are sent oldest first, and only the rest fail.
+    #[tokio::test(start_paused = true)]
+    async fn client_unblocked_requests_are_sent_at_timeout() {
+        const MAX_DATA: usize = 1500;
+        // The last of the default config's unidirectional streams.
+        const FILLER_STREAM: u64 = 18;
+
+        let mut helper = blocked_request_helper(|config| {
+            config.set_initial_max_data(MAX_DATA as u64);
+            config.set_initial_max_stream_data_uni(MAX_DATA as u64);
+            config.set_initial_max_streams_bidi(2);
+        });
+        let mut buf = [0; MAX_DATA];
+        let pipe = &mut helper.pipe;
+        pipe.client.stream_send(FILLER_STREAM, &buf, false).unwrap();
+        pipe.advance().unwrap();
+
+        // All three are blocked by connection flow control, and stay in order
+        // when only some of them are retried.
+        for id in 0..3 {
+            helper.driver_enqueue_request(id, make_request_headers("GET"), None);
+        }
+        assert_eq!(helper.process_commands().unwrap(), 3);
+        let pipe = &mut helper.pipe;
+        helper.driver.wait_for_data(&mut pipe.client).await.unwrap();
+        assert!(helper.controller.event_receiver_mut().try_recv().is_err());
+
+        // The server reads the data, which grants more flow control but no
+        // more streams.
+        pipe.server.stream_recv(FILLER_STREAM, &mut buf).unwrap();
+        pipe.advance().unwrap();
+        tokio::time::advance(TIMEOUT).await;
+        helper.driver.wait_for_data(&mut pipe.client).await.unwrap();
+
+        for id in 0..2 {
+            assert_matches!(
+                helper.driver_recv_client_event().unwrap(),
+                ClientH3Event::NewOutboundRequest { request_id, .. }
+                    if request_id == id
+            );
+        }
+        assert_matches!(
+            helper.driver_recv_client_event().unwrap(),
+            ClientH3Event::OutboundRequestFailed { request_id: 2, .. }
+        );
     }
 }
 

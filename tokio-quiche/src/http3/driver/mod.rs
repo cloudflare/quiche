@@ -416,10 +416,6 @@ pub struct H3Driver<H: DriverHooks> {
     h3_event_sender: mpsc::UnboundedSender<H::Event>,
     /// Receives [`H3Command`]s from the [H3Controller] paired with this driver.
     cmd_recv: mpsc::UnboundedReceiver<H::Command>,
-    /// A sender that feeds back into `cmd_recv`. Used by hooks that need to
-    /// re-queue commands (e.g. retrying blocked requests) without access to
-    /// the [H3Controller]'s copy of the sender.
-    cmd_sender: mpsc::UnboundedSender<H::Command>,
 
     /// A map of stream IDs to their [StreamCtx]. This is mainly used to
     /// retrieve the internal Tokio channels associated with the stream.
@@ -475,7 +471,6 @@ impl<H: DriverHooks> H3Driver<H> {
                 hooks: H::new(&http3_settings),
                 h3_event_sender,
                 cmd_recv,
-                cmd_sender: cmd_sender.clone(),
 
                 stream_map: BTreeMap::new(),
                 flow_map: BTreeMap::new(),
@@ -501,15 +496,6 @@ impl<H: DriverHooks> H3Driver<H> {
                 h3_event_recv: Some(h3_event_recv),
             },
         )
-    }
-
-    /// Returns a sender that feeds back into this driver's own `cmd_recv`.
-    ///
-    /// Hooks that need to re-queue commands (e.g. retrying a request that
-    /// was temporarily blocked) can use this sender without needing access
-    /// to the paired [H3Controller].
-    pub(crate) fn self_cmd_sender(&self) -> &mpsc::UnboundedSender<H::Command> {
-        &self.cmd_sender
     }
 
     /// Create a new [`FlowCtx`] for `flow_id`, insert it into the flow map, and
@@ -1536,7 +1522,8 @@ impl<H: DriverHooks> ApplicationOverQuic for H3Driver<H> {
             Some(ready) = self.ready_streams.recv() => self.upstream_ready(qconn, ready),
             Some(dgram) = self.dgram_recv.recv() => self.dgram_ready(qconn, dgram),
             Some(cmd) = self.cmd_recv.recv() => H::conn_command(self, qconn, cmd),
-            r = self.hooks.wait_for_action(qconn), if H::has_wait_action(self) => r,
+            r = self.hooks.wait_for_action(qconn), if H::has_wait_action(self) =>
+                r.and_then(|()| H::after_wait_action(self, qconn)),
             _ = self.h3_event_sender.closed(), if !self.h3_event_receiver_dropped => {
                 self.h3_event_receiver_dropped = true;
                 self.close_if_idle(qconn);
