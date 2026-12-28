@@ -123,4 +123,12 @@ pub trait DriverHooks: Sized + Send + 'static {
     ) -> impl Future<Output = H3ConnectionResult<()>> + Send {
         std::future::pending()
     }
+
+    /// Called after the `wait_for_action` future resolves with `Ok`, with
+    /// full access to the [H3Driver]. Defaults to a no-op.
+    fn after_wait_action(
+        driver: &mut H3Driver<Self>, qconn: &mut QuicheConnection,
+    ) -> H3ConnectionResult<()> {
+        Ok(())
+    }
 }

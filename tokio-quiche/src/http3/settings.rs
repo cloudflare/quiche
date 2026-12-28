@@ -74,6 +74,15 @@ pub struct Http3Settings {
     ///
     /// When unset or `Some(0)`, the driver defaults to 16 KiB.
     pub max_recv_body_buf_size: Option<usize>,
+    /// Longest a request may wait to be sent while the peer's stream limit or
+    /// flow control blocks it. A request still blocked after this long fails
+    /// with [`RequestCancelled`](quiche::h3::Error::RequestCancelled) via
+    /// [`ClientH3Event::OutboundRequestFailed`](crate::http3::driver::ClientH3Event::OutboundRequestFailed).
+    ///
+    /// When unset, a blocked request waits until it is sent or the connection
+    /// closes. Only applicable to
+    /// [ClientH3Driver](crate::http3::driver::ClientH3Driver).
+    pub blocked_request_timeout: Option<Duration>,
 }
 
 impl From<&Http3Settings> for quiche::h3::Config {
