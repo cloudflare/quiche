@@ -26,6 +26,10 @@ pub(crate) const MAX_PROBES_DEFAULT: u8 = 3;
 /// For QUIC, this is 1200 bytes per https://datatracker.ietf.org/doc/html/rfc9000#section-14.1
 const MIN_PLPMTU: usize = crate::MIN_CLIENT_INITIAL_LEN;
 
+/// Max PLPMTU, the size of the largest packet quiche sends. Probing beyond it
+/// would find sizes that are never used.
+const MAX_PLPMTU: usize = crate::MAX_SEND_PKT_LEN;
+
 #[derive(Default)]
 pub struct Pmtud {
     /// The PMTU after the completion of PMTUD.
@@ -59,8 +63,11 @@ pub struct Pmtud {
 impl Pmtud {
     /// Creates new PMTUD instance.
     ///
-    /// If `max_probes` is 0, uses the default value of [`MAX_PROBES_DEFAULT`].
+    /// `maximum_supported_mtu` is capped at [`MAX_PLPMTU`]. If `max_probes` is
+    /// 0, uses the default value of [`MAX_PROBES_DEFAULT`].
     pub fn new(maximum_supported_mtu: usize, max_probes: u8) -> Self {
+        let maximum_supported_mtu = maximum_supported_mtu.min(MAX_PLPMTU);
+
         let max_probes = if max_probes == 0 {
             warn!(
                 "max_probes is 0, using default value {}",
@@ -280,6 +287,15 @@ mod tests {
         let pmtud = Pmtud::new(1500, 5);
         assert_eq!(pmtud.max_probes, 5);
         assert_ne!(pmtud.max_probes, MAX_PROBES_DEFAULT);
+    }
+
+    #[test]
+    fn pmtud_maximum_supported_mtu_capped() {
+        let mut pmtud = Pmtud::new(65527, 1);
+        assert_eq!(pmtud.get_probe_size(), MAX_PLPMTU);
+
+        pmtud.successful_probe(65527);
+        assert_eq!(pmtud.get_pmtu(), Some(MAX_PLPMTU));
     }
 
     #[test]
