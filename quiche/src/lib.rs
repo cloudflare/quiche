@@ -8070,6 +8070,10 @@ impl<F: BufFactory> Connection<F> {
             stream_data_blocked_sent_count: self.stream_data_blocked_sent_count,
             data_blocked_recv_count: self.data_blocked_recv_count,
             stream_data_blocked_recv_count: self.stream_data_blocked_recv_count,
+            connection_send_credit: self.max_tx_data.saturating_sub(self.tx_data),
+            connection_recv_credit: self
+                .max_rx_data()
+                .saturating_sub(self.rx_data),
             streams_blocked_bidi_recv_count: self.streams_blocked_bidi_recv_count,
             streams_blocked_uni_recv_count: self.streams_blocked_uni_recv_count,
             path_challenge_rx_count: self.path_challenge_rx_count,
@@ -9808,6 +9812,21 @@ pub struct Stats {
 
     /// The number of STREAM_DATA_BLOCKED frames received from the remote.
     pub stream_data_blocked_recv_count: u64,
+
+    /// The number of bytes of stream data that can still be sent on the
+    /// connection before reaching the connection flow control limit set by the
+    /// remote through its initial_max_data transport parameter and MAX_DATA
+    /// frames (RFC 9000 Section 4.1).
+    ///
+    /// Stream data written by the application but not yet sent counts against
+    /// this credit.
+    pub connection_send_credit: u64,
+
+    /// The number of bytes of stream data the remote can still send on the
+    /// connection before reaching the connection flow control limit set by the
+    /// local endpoint through its initial_max_data transport parameter and
+    /// MAX_DATA frames (RFC 9000 Section 4.1).
+    pub connection_recv_credit: u64,
 
     /// The number of STREAMS_BLOCKED frames for bidirectional streams received
     /// from the remote, indicating the peer is blocked on opening new

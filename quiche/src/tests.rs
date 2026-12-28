@@ -5434,6 +5434,33 @@ fn flow_control_limit_send(
 }
 
 #[rstest]
+/// Tests that stats report the connection flow control credit left in each
+/// direction.
+fn flow_control_credit_stats(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let client_max_data = pipe.client.local_transport_params.initial_max_data;
+    let server_max_data = pipe.server.local_transport_params.initial_max_data;
+
+    let data = b"aaaaaaaaaaaaaaa";
+    assert_eq!(pipe.client.stream_send(0, data, false), Ok(data.len()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let sent = data.len() as u64;
+
+    let client_stats = pipe.client.stats();
+    assert_eq!(client_stats.connection_send_credit, server_max_data - sent);
+    assert_eq!(client_stats.connection_recv_credit, client_max_data);
+
+    let server_stats = pipe.server.stats();
+    assert_eq!(server_stats.connection_send_credit, client_max_data);
+    assert_eq!(server_stats.connection_recv_credit, server_max_data - sent);
+}
+
+#[rstest]
 /// Tests that invalid packets received before any other valid ones cause
 /// the server to close the connection immediately.
 fn invalid_initial_server(
