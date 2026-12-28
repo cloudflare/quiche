@@ -560,6 +560,12 @@ impl Handshake {
         self.map_result_ssl(rc)
     }
 
+    /// Returns true if data was provided to BoringSSL since the last call to
+    /// `process_post_handshake()`.
+    pub fn has_provided_data(&self) -> bool {
+        self.provided_data_outstanding
+    }
+
     pub fn process_post_handshake(&mut self, ex_data: &mut ExData) -> Result<()> {
         // If SSL_provide_quic_data hasn't been called since we last called
         // SSL_process_quic_post_handshake, then there's nothing to do.
