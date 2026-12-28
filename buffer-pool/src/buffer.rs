@@ -99,12 +99,14 @@ impl ConsumeBuffer {
         self.head += count;
     }
 
+    /// Resizes the underlying buffer to `count` bytes, including any bytes
+    /// already consumed from the front. Newly added bytes are set to zero.
     pub fn expand(&mut self, count: usize) {
         let old_capacity = self.inner.capacity();
-        self.inner.reserve_exact(count);
+        self.inner
+            .reserve_exact(count.saturating_sub(self.inner.len()));
+        self.inner.resize(count, 0);
         self.update_metrics_after_resize(old_capacity);
-        // SAFETY: u8 is always initialized and we reserved the capacity.
-        unsafe { self.inner.set_len(count) };
     }
 
     pub fn truncate(&mut self, count: usize) {
