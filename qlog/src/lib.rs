@@ -635,7 +635,7 @@ pub enum TokenType {
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub struct Token {
-    #[serde(rename(serialize = "type"))]
+    #[serde(rename = "type")]
     pub ty: Option<TokenType>,
 
     pub details: Option<String>,
@@ -683,6 +683,23 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::ReferenceTime;
+    use super::Token;
+    use super::TokenType;
+
+    #[test]
+    fn token_type_round_trip() {
+        let token = Token {
+            ty: Some(TokenType::Retry),
+            details: None,
+            raw: None,
+        };
+
+        let json = serde_json::to_value(&token).unwrap();
+        assert_eq!(json["type"], "retry");
+
+        let decoded: Token = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.ty, token.ty);
+    }
 
     #[test]
     fn reference_time_new_monotonic_serialization() {
