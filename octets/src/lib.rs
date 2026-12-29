@@ -286,46 +286,272 @@ impl<'a> Octets<'a> {
     pub fn get_huffman_decoded_with_max_length(
         &mut self, max_len: usize,
     ) -> Result<Vec<u8>> {
-        use self::huffman_table::DECODE_TABLE;
+        use self::huffman_table::FAST_BITS;
+        use self::huffman_table::FAST_FLAG;
+        use self::huffman_table::FAST_TABLE;
+        use self::huffman_table::LONG_MIN_ONES;
+        use self::huffman_table::LONG_TABLE;
 
-        const FLAG_END: u8 = 1;
-        const FLAG_SYM: u8 = 2;
-        const FLAG_ERR: u8 = 4;
+        let mut rem = &self.buf[self.off..];
+        if rem.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        // Max compression ratio is >= 0.5.
-        let initial_cap = std::cmp::min(self.cap() * 2, max_len);
-        let mut out = Vec::with_capacity(initial_cap);
+        // Minimum HPACK Huffman code length is 5 bits, so decoded length is at
+        // most floor(8 * rem.len() / 5) <= rem.len() * 2. Capping at `max_len`
+        // enforces both allocation and `max_len` bounds with a single slice
+        // len.
+        let cap = std::cmp::min(rem.len() * 2, max_len);
 
-        let mut state = 0;
-        let mut eos = false;
+        // `inv` holds the bitwise-inverted input bits MSB-first (`!bits`), with
+        // all `64 - avail` unused lower bits set to `0` (representing real `1`
+        // / EOS-prefix bits). Because no RFC 7541 code starting with `1`s has
+        // length <= 7, trailing `0` bits in `inv` at EOF never synthesize a
+        // spurious second symbol in `FAST_TABLE`.
+        if rem.len() < 8 {
+            let mut raw = 0u64;
+            for &b in rem {
+                raw = (raw << 8) | u64::from(!b);
+            }
+            let mut avail = (rem.len() * 8) as u32;
+            let mut inv = raw << (64 - avail);
+            let mut out = Vec::with_capacity(cap);
 
-        while let Ok(byte) = self.get_u8() {
-            for data in [byte >> 4, byte & 0xf] {
-                let (next, sym, flags) = DECODE_TABLE[state][(data) as usize];
-
-                if flags & FLAG_ERR == FLAG_ERR {
-                    // Data followed the "end" marker.
-                    return Err(BufferTooShortError);
-                } else if flags & FLAG_SYM == FLAG_SYM {
-                    // Error if pushing sym (1 byte) would overflow.
-                    if out.len() + 1 > max_len {
+            while avail > 0 {
+                // `inv == 0` means every remaining bit is `1`. Per RFC 7541
+                // §5.2, trailing `1`s are valid padding iff `avail <= 7`.
+                if inv == 0 {
+                    if avail > 7 {
                         return Err(BufferTooShortError);
                     }
-                    out.push(sym);
+                    break;
                 }
 
-                state = next;
+                let e = FAST_TABLE[(inv >> (64 - FAST_BITS)) as usize];
+                if e & FAST_FLAG != 0 {
+                    let used = e & 0xff;
+                    let count = 1 + (e >> 31) as usize;
+                    if used > avail || out.len() + count > max_len {
+                        return Err(BufferTooShortError);
+                    }
+                    out.push((e >> 8) as u8);
+                    if count == 2 {
+                        out.push((e >> 16) as u8);
+                    }
+                    inv = inv.wrapping_shl(used);
+                    avail -= used;
+                    continue;
+                }
 
-                // `eos` only correct when handling the byte & 0xf case; ignored
-                // and overwritten in the byte >> 4 case.
-                eos = flags & FLAG_END == FLAG_END;
+                let lo = inv.leading_zeros();
+                if lo >= 30 {
+                    return Err(BufferTooShortError);
+                }
+                let tail5 = (inv.wrapping_shl(lo + 1) >> 59) as usize;
+                let le = LONG_TABLE[((lo - LONG_MIN_ONES) as usize) * 32 + tail5];
+                let len = u32::from(le & 0xff);
+                if len > avail || out.len() >= max_len {
+                    return Err(BufferTooShortError);
+                }
+                out.push((le >> 8) as u8);
+                inv = inv.wrapping_shl(len);
+                avail -= len;
+            }
+
+            self.off = self.buf.len();
+            return Ok(out);
+        }
+
+        let mut out = vec![0u8; cap];
+        let dst = out.as_mut_slice();
+        let mut n = 0usize;
+
+        let mut inv = !u64::from_be_bytes([
+            rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+        ]);
+        let mut avail = 64u32;
+        rem = &rem[8..];
+
+        // Main fast loop: each iteration begins with `avail >= 57 >= 4 *
+        // FAST_BITS` valid bits and performs four consecutive `FAST_TABLE`
+        // lookups (emitting 4..=8 symbols with branchless 1- vs 2-symbol
+        // writes), then refills `inv` back to `57..=64` bits in one 64-bit
+        // load.
+        if dst.len() >= 8 {
+            let limit = dst.len() - 8;
+            'outer: while n <= limit && avail >= 4 * FAST_BITS {
+                let e0 = FAST_TABLE[(inv >> (64 - FAST_BITS)) as usize];
+                let i1 = inv.wrapping_shl(e0);
+                let e1 = FAST_TABLE[(i1 >> (64 - FAST_BITS)) as usize];
+                let i2 = i1.wrapping_shl(e1);
+                let e2 = FAST_TABLE[(i2 >> (64 - FAST_BITS)) as usize];
+                let i3 = i2.wrapping_shl(e2);
+                let e3 = FAST_TABLE[(i3 >> (64 - FAST_BITS)) as usize];
+
+                if (e0 & e1 & e2 & e3 & FAST_FLAG) != 0 {
+                    inv = i3.wrapping_shl(e3);
+                    avail -=
+                        e0.wrapping_add(e1).wrapping_add(e2).wrapping_add(e3) &
+                            0xff;
+
+                    let slot = &mut dst[n..n + 8];
+                    slot[0] = (e0 >> 8) as u8;
+                    slot[1] = (e0 >> 16) as u8;
+                    let mut k = 1 + (e0 >> 31) as usize;
+
+                    slot[k] = (e1 >> 8) as u8;
+                    slot[k + 1] = (e1 >> 16) as u8;
+                    k += 1 + (e1 >> 31) as usize;
+
+                    slot[k] = (e2 >> 8) as u8;
+                    slot[k + 1] = (e2 >> 16) as u8;
+                    k += 1 + (e2 >> 31) as usize;
+
+                    slot[k] = (e3 >> 8) as u8;
+                    slot[k + 1] = (e3 >> 16) as u8;
+                    k += 1 + (e3 >> 31) as usize;
+
+                    n += k;
+
+                    // Four lookups consumed 20..=48 bits, so `avail <= 44 <=
+                    // 56` unconditionally. Refill `inv` back to `57..=64` bits
+                    // in one 64-bit load: any extra `(64 - avail) & 7` bits
+                    // placed below `avail + bytes * 8` are the top bits of
+                    // `rem[bytes]`, which stay aligned with the next refill and
+                    // are idempotent under `|=`.
+                    if rem.len() < 8 {
+                        break;
+                    }
+                    let chunk = !u64::from_be_bytes([
+                        rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6],
+                        rem[7],
+                    ]);
+                    let bytes = ((64 - avail) >> 3) as usize;
+                    inv |= chunk >> avail;
+                    avail += (bytes as u32) << 3;
+                    rem = &rem[bytes..];
+                    continue;
+                }
+
+                // At least one of `e0..=e3` is a > FAST_BITS symbol. Commit
+                // any preceding fast entries already looked up, then decode
+                // consecutive long symbols in O(1) via `LONG_TABLE`.
+                for e in [e0, e1, e2, e3] {
+                    if e & FAST_FLAG == 0 {
+                        break;
+                    }
+                    let slot = &mut dst[n..n + 2];
+                    slot[0] = (e >> 8) as u8;
+                    slot[1] = (e >> 16) as u8;
+                    n += 1 + (e >> 31) as usize;
+                    let used = e & 0xff;
+                    inv = inv.wrapping_shl(used);
+                    avail -= used;
+                }
+
+                loop {
+                    if avail < 30 {
+                        if rem.len() < 4 {
+                            break 'outer;
+                        }
+                        let word =
+                            !u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]);
+                        inv |= u64::from(word) << (32 - avail);
+                        avail += 32;
+                        rem = &rem[4..];
+                    }
+
+                    let lo = inv.leading_zeros();
+                    if lo < LONG_MIN_ONES {
+                        break;
+                    }
+                    if lo >= 30 || n >= dst.len() {
+                        return Err(BufferTooShortError);
+                    }
+                    let tail5 = (inv.wrapping_shl(lo + 1) >> 59) as usize;
+                    let le =
+                        LONG_TABLE[((lo - LONG_MIN_ONES) as usize) * 32 + tail5];
+                    let len = u32::from(le & 0xff);
+                    dst[n] = (le >> 8) as u8;
+                    n += 1;
+                    inv = inv.wrapping_shl(len);
+                    avail -= len;
+                }
+
+                // Refill `inv` back to `57..=64` bits before the next 4-lookup
+                // burst (`avail` may already be > 56 if a 32-bit refill
+                // occurred just before breaking out of the long-symbol loop).
+                if avail <= 56 {
+                    if rem.len() < 8 {
+                        break;
+                    }
+                    let chunk = !u64::from_be_bytes([
+                        rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6],
+                        rem[7],
+                    ]);
+                    let bytes = ((64 - avail) >> 3) as usize;
+                    inv |= chunk >> avail;
+                    avail += (bytes as u32) << 3;
+                    rem = &rem[bytes..];
+                }
             }
         }
 
-        if state != 0 && !eos {
-            return Err(BufferTooShortError);
+        // Tail / near-`max_len` loop: drains remaining bytes using the same
+        // inverted `FAST_TABLE` and `LONG_TABLE`.
+        loop {
+            while avail <= 56 && !rem.is_empty() {
+                inv |= u64::from(!rem[0]) << (56 - avail);
+                avail += 8;
+                rem = &rem[1..];
+            }
+
+            if avail == 0 {
+                break;
+            }
+
+            if rem.is_empty() && inv == 0 {
+                if avail > 7 {
+                    return Err(BufferTooShortError);
+                }
+                break;
+            }
+
+            let e = FAST_TABLE[(inv >> (64 - FAST_BITS)) as usize];
+            if e & FAST_FLAG != 0 {
+                let used = e & 0xff;
+                let count = 1 + (e >> 31) as usize;
+                if used > avail || n + count > dst.len() {
+                    return Err(BufferTooShortError);
+                }
+                dst[n] = (e >> 8) as u8;
+                if count == 2 {
+                    dst[n + 1] = (e >> 16) as u8;
+                }
+                n += count;
+                inv = inv.wrapping_shl(used);
+                avail -= used;
+                continue;
+            }
+
+            let lo = inv.leading_zeros();
+            if lo >= 30 {
+                return Err(BufferTooShortError);
+            }
+            let tail5 = (inv.wrapping_shl(lo + 1) >> 59) as usize;
+            let le = LONG_TABLE[((lo - LONG_MIN_ONES) as usize) * 32 + tail5];
+            let len = u32::from(le & 0xff);
+            if len > avail || n >= dst.len() {
+                return Err(BufferTooShortError);
+            }
+            dst[n] = (le >> 8) as u8;
+            n += 1;
+            inv = inv.wrapping_shl(len);
+            avail -= len;
         }
 
+        out.truncate(n);
+        self.off = self.buf.len();
         Ok(out)
     }
 
