@@ -495,11 +495,14 @@ impl HttpConn for Http09Conn {
                     fin
                 );
 
-                let req = self
-                    .reqs
-                    .iter_mut()
-                    .find(|r| r.stream_id == Some(s))
-                    .unwrap();
+                let Some(req) =
+                    self.reqs.iter_mut().find(|r| r.stream_id == Some(s))
+                else {
+                    debug!("ignoring data on unexpected stream {s}");
+
+                    conn.stream_shutdown(s, quiche::Shutdown::Read, 0).ok();
+                    break;
+                };
 
                 match &mut req.response_writer {
                     Some(rw) => {
@@ -1667,5 +1670,69 @@ impl HttpConn for Http3Conn {
         if resp.written == resp.body.len() {
             partial_responses.remove(&stream_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use quiche::test_utils::Pipe;
+
+    #[test]
+    fn http09_client_ignores_server_initiated_streams() {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file("src/bin/cert.crt")
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file("src/bin/cert.key")
+            .unwrap();
+        config.set_application_protos(&alpns::HTTP_09).unwrap();
+        config.set_initial_max_data(1000);
+        config.set_initial_max_stream_data_bidi_local(100);
+        config.set_initial_max_stream_data_bidi_remote(100);
+        config.set_initial_max_stream_data_uni(100);
+        config.set_initial_max_streams_bidi(10);
+        config.set_initial_max_streams_uni(10);
+        config.verify_peer(false);
+
+        let mut pipe = Pipe::with_config(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        // Server-initiated bidirectional and unidirectional streams.
+        assert_eq!(pipe.server.stream_send(1, b"bidi", false), Ok(4));
+        assert_eq!(pipe.server.stream_send(3, b"uni", false), Ok(3));
+        pipe.advance().unwrap();
+
+        let url = url::Url::parse("https://quic.tech/").unwrap();
+        let output = Rc::new(RefCell::new(String::new()));
+        let sink = Rc::clone(&output);
+        let mut h_conn = Http09Conn::with_urls(
+            &[url],
+            1,
+            Rc::new(RefCell::new(move |out: String| {
+                sink.borrow_mut().push_str(&out)
+            })),
+        );
+
+        let mut buf = [0; 65535];
+        h_conn.handle_responses(
+            &mut pipe.client,
+            &mut buf,
+            &std::time::Instant::now(),
+        );
+        pipe.advance().unwrap();
+
+        assert!(output.borrow().is_empty());
+        assert_eq!(pipe.client.readable().len(), 0);
+        assert_eq!(
+            pipe.server.stream_send(1, b"more", false),
+            Err(quiche::Error::StreamStopped(0))
+        );
+        assert_eq!(
+            pipe.server.stream_send(3, b"more", false),
+            Err(quiche::Error::StreamStopped(0))
+        );
     }
 }
