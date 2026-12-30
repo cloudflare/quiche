@@ -574,9 +574,12 @@ impl Path {
             };
             // As a server, if requesting a challenge is not
             // possible due to the amplification attack, declare the
-            // validation as failed.
+            // validation as failed. The limit doesn't apply once the peer's
+            // address is verified.
             if self.probing_lost >= crate::MAX_PROBING_TIMEOUTS ||
-                (is_server && self.max_send_bytes < crate::MIN_PROBING_SIZE)
+                (is_server &&
+                    !self.verified_peer_address &&
+                    self.max_send_bytes < crate::MIN_PROBING_SIZE)
             {
                 self.on_failed_validation(is_server);
             } else {
@@ -1416,6 +1419,75 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    fn new_server_path() -> Path {
+        let client_addr = "127.0.0.1:1234".parse().unwrap();
+        let server_addr = "127.0.0.1:4321".parse().unwrap();
+
+        let config = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        let recovery_config = RecoveryConfig::from_config(&config);
+
+        Path::new(
+            server_addr,
+            client_addr,
+            &recovery_config,
+            config.path_challenge_recv_max_queue_len,
+            false,
+            None,
+        )
+    }
+
+    fn lose_probe(path: &mut Path, sent_time: Instant) {
+        path.add_challenge_sent(
+            rand::rand_u64().to_be_bytes(),
+            MIN_CLIENT_INITIAL_LEN,
+            sent_time,
+        );
+        path.on_loss_detection_timeout(
+            HandshakeStatus::default(),
+            sent_time,
+            true,
+            "",
+        );
+    }
+
+    #[test]
+    fn lost_probe_without_send_budget_unverified_address() {
+        let mut path = new_server_path();
+        assert_eq!(path.max_send_bytes, 0);
+
+        // Another probe can't be sent due to the anti-amplification limit.
+        lose_probe(&mut path, Instant::now());
+        assert!(path.validation_failed());
+    }
+
+    #[test]
+    fn lost_probe_without_send_budget_verified_address() {
+        let mut path = new_server_path();
+        let mut now = Instant::now();
+
+        // The address is verified by a probe that is too small to validate
+        // the MTU, so that the path needs another one.
+        let data = rand::rand_u64().to_be_bytes();
+        path.add_challenge_sent(data, crate::MIN_PROBING_SIZE, now);
+        assert!(!path.on_response_received(data));
+        assert!(path.under_validation());
+
+        // The anti-amplification limit doesn't apply anymore, so losing a probe
+        // leads to a new one.
+        assert_eq!(path.max_send_bytes, 0);
+        for _ in 1..crate::MAX_PROBING_TIMEOUTS {
+            lose_probe(&mut path, now);
+            assert!(!path.validation_failed());
+            assert!(path.validation_requested());
+
+            now += path.recovery.rtt();
+        }
+
+        // Losing too many of them still fails the validation.
+        lose_probe(&mut path, now);
+        assert!(path.validation_failed());
     }
 
     #[test]
