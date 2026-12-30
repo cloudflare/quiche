@@ -481,6 +481,10 @@ const MAX_DGRAM_FRAME_SIZE: u64 = 65536;
 // The length of the payload length field.
 const PAYLOAD_LENGTH_LEN: usize = 2;
 
+// The maximum size of outgoing packets, so that a 2-byte varint can always
+// encode it.
+const MAX_SEND_PKT_LEN: usize = 16383;
+
 // The number of undecryptable that can be buffered.
 const MAX_UNDECRYPTABLE_PACKETS: usize = 10;
 
@@ -595,6 +599,7 @@ pub struct Config {
 
     pmtud: bool,
     pmtud_max_probes: u8,
+    pmtud_raise_timer: Option<Duration>,
 
     hystart: bool,
 
@@ -679,6 +684,7 @@ impl Config {
             enable_send_streams_blocked: false,
             pmtud: false,
             pmtud_max_probes: pmtud::MAX_PROBES_DEFAULT,
+            pmtud_raise_timer: None,
             hystart: true,
             pacing: true,
             max_pacing_rate: None,
@@ -820,6 +826,15 @@ impl Config {
     /// If 0 is passed, the default value is used.
     pub fn set_pmtud_max_probes(&mut self, max_probes: u8) {
         self.pmtud_max_probes = max_probes;
+    }
+
+    /// Configures how long PMTUD stays on a discovered PMTU before re-entering
+    /// the Search Phase to probe for a larger path MTU. A PMTU that already
+    /// equals the maximum supported MTU is not re-probed.
+    ///
+    /// Defaults to disabled. A duration of zero disables periodic re-probing.
+    pub fn set_pmtud_raise_timer(&mut self, raise_timer: Duration) {
+        self.pmtud_raise_timer = (!raise_timer.is_zero()).then_some(raise_timer);
     }
 
     /// Configures whether to send GREASE values.
@@ -1426,6 +1441,11 @@ where
 
     /// The configuration for recovery.
     recovery_config: recovery::RecoveryConfig,
+
+    /// Period on the discovered PMTU before re-entering the Search Phase,
+    /// applied to paths that enable PMTUD during the handshake. [`None`]
+    /// disables periodic re-probing.
+    pmtud_raise_timer: Option<Duration>,
 
     /// The path manager.
     paths: path::PathMap,
@@ -2156,6 +2176,8 @@ impl<F: BufFactory> Connection<F> {
             session: None,
 
             recovery_config,
+
+            pmtud_raise_timer: config.pmtud_raise_timer,
 
             paths,
             path_challenge_recv_max_queue_len: config
@@ -3640,6 +3662,7 @@ impl<F: BufFactory> Connection<F> {
                         if let Some(pmtud) = p.pmtud.as_mut() {
                             let old_pmtu = pmtud.get_current_mtu();
                             let current_mtu = pmtud.successful_probe(mtu_probe);
+                            pmtud.arm_raise_timer(now);
                             let new_pmtu = pmtud.get_current_mtu();
 
                             // Update the datagram size only after validating
@@ -4063,23 +4086,6 @@ impl<F: BufFactory> Connection<F> {
 
         let send_path = self.paths.get_mut(send_pid)?;
 
-        // Increase the maximum datagram size for a PMTUD probe.
-        if let Some(pmtud) = send_path.pmtud.as_mut() {
-            if pmtud.should_probe() {
-                let size = if self.handshake_confirmed || self.handshake_completed
-                {
-                    pmtud.get_probe_size()
-                } else {
-                    pmtud.get_current_mtu()
-                };
-
-                send_path.recovery.pmtud_update_max_datagram_size(size);
-
-                left =
-                    cmp::min(out.len(), send_path.recovery.max_datagram_size());
-            }
-        }
-
         // Limit data sent by the server based on the amount of data received
         // from the client before its address is validated.
         if !send_path.verified_peer_address && self.is_server {
@@ -4408,13 +4414,15 @@ impl<F: BufFactory> Connection<F> {
                             if let Some(pmtud) = p.pmtud.as_mut() {
                                 let old_pmtu = pmtud.get_current_mtu();
                                 pmtud.failed_probe(failed_probe);
+                                pmtud.arm_raise_timer(now);
                                 let new_pmtu = pmtud.get_current_mtu();
+
+                                p.recovery
+                                    .pmtud_update_max_datagram_size(new_pmtu);
 
                                 if let Some(event) = path::pmtu_event(
                                     local, peer, old_pmtu, new_pmtu,
                                 ) {
-                                    p.recovery
-                                        .pmtud_update_max_datagram_size(new_pmtu);
                                     path_events.push_back(event);
                                 }
                             }
@@ -5807,10 +5815,16 @@ impl<F: BufFactory> Connection<F> {
     /// Applications can, for example, use it in conjunction with segmentation
     /// offloading mechanisms as the maximum limit for outgoing aggregates of
     /// multiple packets.
+    ///
+    /// While path MTU discovery is probing, this is at least the probe size,
+    /// so that a [`send()`] buffer of this size can carry the probe.
+    ///
+    /// [`send()`]: struct.Connection.html#method.send
     #[inline]
     pub fn send_quantum(&self) -> usize {
         match self.paths.get_active() {
-            Ok(p) => p.recovery.send_quantum(),
+            Ok(p) =>
+                cmp::max(p.recovery.send_quantum(), self.pmtud_probe_size(p)),
             _ => 0,
         }
     }
@@ -5824,15 +5838,23 @@ impl<F: BufFactory> Connection<F> {
     /// offloading mechanisms as the maximum limit for outgoing aggregates of
     /// multiple packets.
     ///
+    /// While path MTU discovery is probing on the path, this is at least the
+    /// probe size, so that a [`send_on_path()`] buffer of this size can carry
+    /// the probe.
+    ///
     /// If the (`local_addr`, peer_addr`) 4-tuple relates to a non-existing
     /// path, this method returns 0.
+    ///
+    /// [`send_on_path()`]: struct.Connection.html#method.send_on_path
     pub fn send_quantum_on_path(
         &self, local_addr: SocketAddr, peer_addr: SocketAddr,
     ) -> usize {
         self.paths
             .path_id_from_addrs(&(local_addr, peer_addr))
             .and_then(|pid| self.paths.get(pid).ok())
-            .map(|path| path.recovery.send_quantum())
+            .map(|p| {
+                cmp::max(p.recovery.send_quantum(), self.pmtud_probe_size(p))
+            })
             .unwrap_or(0)
     }
 
@@ -6886,6 +6908,9 @@ impl<F: BufFactory> Connection<F> {
     /// (as configured with [`set_max_send_udp_payload_size()`]), as well as
     /// the transport parameter advertised by the remote peer.
     ///
+    /// While path MTU discovery is probing, this is at least the probe size,
+    /// so that a [`send()`] buffer of this size can carry the probe.
+    ///
     /// Note that this value can change during the lifetime of the connection,
     /// but should remain stable across consecutive calls to [`send()`].
     ///
@@ -6893,6 +6918,26 @@ impl<F: BufFactory> Connection<F> {
     ///     struct.Config.html#method.set_max_send_udp_payload_size
     /// [`send()`]: struct.Connection.html#method.send
     pub fn max_send_udp_payload_size(&self) -> usize {
+        let probe_size = self
+            .paths
+            .get_active()
+            .map_or(0, |p| self.pmtud_probe_size(p));
+
+        cmp::max(self.max_datagram_size(), probe_size)
+    }
+
+    /// Returns the size of the PMTUD probe on the given path while PMTUD is
+    /// probing, or 0 otherwise.
+    fn pmtud_probe_size(&self, path: &path::Path) -> usize {
+        path.pmtud
+            .as_ref()
+            .filter(|pmtud| self.is_established() && pmtud.get_pmtu().is_none())
+            .map_or(0, |pmtud| pmtud.get_probe_size())
+    }
+
+    /// Returns the maximum size of egress UDP payloads, excluding PMTUD
+    /// probes.
+    fn max_datagram_size(&self) -> usize {
         let max_datagram_size = self
             .paths
             .get_active()
@@ -6901,9 +6946,7 @@ impl<F: BufFactory> Connection<F> {
 
         if let Some(max_datagram_size) = max_datagram_size {
             if self.is_established() {
-                // Cap the packet size at 16,383 bytes so a two-byte varint can
-                // always encode it.
-                return cmp::min(16383, max_datagram_size);
+                return cmp::min(MAX_SEND_PKT_LEN, max_datagram_size);
             }
         }
 
@@ -7184,7 +7227,7 @@ impl<F: BufFactory> Connection<F> {
             Some(peer_frame_len) => {
                 let dcid = self.destination_id();
                 // Start from the maximum packet size...
-                let mut max_len = self.max_send_udp_payload_size();
+                let mut max_len = self.max_datagram_size();
                 // ...subtract the Short packet header overhead...
                 // (1 byte of pkt_len + len of dcid)
                 max_len = max_len.saturating_sub(1 + dcid.len());
@@ -7238,12 +7281,23 @@ impl<F: BufFactory> Connection<F> {
                 .filter_map(|(_, p)| p.recovery.loss_detection_timer())
                 .min();
 
+            let pmtud_raise_timer = self
+                .paths
+                .iter()
+                .filter_map(|(_, p)| p.pmtud.as_ref()?.raise_timer())
+                .min();
+
             let key_update_timer = self.crypto_ctx[packet::Epoch::Application]
                 .key_update
                 .as_ref()
                 .map(|key_update| key_update.timer);
 
-            let timers = [self.idle_timer, path_timer, key_update_timer];
+            let timers = [
+                self.idle_timer,
+                path_timer,
+                pmtud_raise_timer,
+                key_update_timer,
+            ];
 
             timers.iter().filter_map(|&x| x).min()
         }
@@ -7333,6 +7387,10 @@ impl<F: BufFactory> Connection<F> {
                         p.recovery.maybe_qlog(q, now);
                     });
                 }
+            }
+
+            if let Some(pmtud) = p.pmtud.as_mut() {
+                pmtud.on_raise_timeout(now);
             }
         }
 
@@ -7905,7 +7963,11 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// If revalidation invalidates a previously discovered larger size, a
     /// [`PathEvent::PmtuUpdated`] event is queued with QUIC's minimum packet
-    /// size. Further events report larger sizes as probes validate them.
+    /// size, and [`dgram_max_writable_len()`] is reduced to match. Further
+    /// events report larger sizes as probes validate them.
+    ///
+    /// [`dgram_max_writable_len()`]:
+    ///     struct.Connection.html#method.dgram_max_writable_len
     #[inline]
     pub fn revalidate_pmtu(&mut self) {
         let Ok(active_path) = self.paths.get_active_mut() else {
@@ -7920,12 +7982,16 @@ impl<F: BufFactory> Connection<F> {
 
         let old_pmtu = pmtud.get_current_mtu();
         pmtud.revalidate_pmtu();
+        let new_pmtu = pmtud.get_current_mtu();
 
-        let Some(event) =
-            path::pmtu_event(local, peer, old_pmtu, pmtud.get_current_mtu())
+        let Some(event) = path::pmtu_event(local, peer, old_pmtu, new_pmtu)
         else {
             return;
         };
+
+        active_path
+            .recovery
+            .pmtud_update_max_datagram_size(new_pmtu);
 
         self.paths.notify_event(event);
     }
@@ -8204,6 +8270,12 @@ impl<F: BufFactory> Connection<F> {
 
         active_path.recovery.update_max_ack_delay(max_ack_delay);
 
+        if let Some(pmtud) = active_path.pmtud.as_mut() {
+            pmtud.limit_maximum_supported_mtu(
+                self.recovery_config.max_send_udp_payload_size,
+            );
+        }
+
         if active_path
             .pmtud
             .as_ref()
@@ -8215,7 +8287,7 @@ impl<F: BufFactory> Connection<F> {
                     .pmtud
                     .as_mut()
                     .expect("PMTUD existence verified above")
-                    .get_probe_size()
+                    .get_current_mtu()
                     .min(max_udp_payload_size),
             );
         } else {
@@ -8314,6 +8386,7 @@ impl<F: BufFactory> Connection<F> {
                     discover,
                     self.recovery_config.max_send_udp_payload_size,
                     max_probes,
+                    self.pmtud_raise_timer,
                 );
             }
 
