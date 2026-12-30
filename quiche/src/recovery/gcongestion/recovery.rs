@@ -486,6 +486,9 @@ pub struct GRecovery {
 
     recovery_stats: RecoveryStats,
 
+    /// Set only for the ACK immediately following a blocked DATAGRAM.
+    pub(crate) dgram_limited: bool,
+
     pub lost_count: usize,
 
     pub lost_spurious_count: usize,
@@ -519,6 +522,11 @@ pub struct GRecovery {
 }
 
 impl GRecovery {
+    #[cfg(test)]
+    pub(super) fn bbr_for_test(&mut self) -> &mut BBRv2 {
+        self.pacer.bbr_for_test()
+    }
+
     #[cfg(feature = "qlog")]
     fn send_rate(&self) -> Bandwidth {
         self.pacer.send_rate().unwrap_or(Bandwidth::zero())
@@ -548,6 +556,7 @@ impl GRecovery {
                 recovery_config.max_ack_delay,
             ),
             recovery_stats: RecoveryStats::default(),
+            dgram_limited: false,
             loss_timer: Default::default(),
             pto_count: 0,
 
@@ -828,6 +837,7 @@ impl RecoveryOps for GRecovery {
         epoch: packet::Epoch, handshake_status: HandshakeStatus, now: Instant,
         skip_pn: Option<u64>, trace_id: &str,
     ) -> Result<OnAckReceivedOutcome> {
+        let dgram_limited = std::mem::take(&mut self.dgram_limited);
         let prior_in_flight = self.bytes_in_flight.get();
 
         let AckedDetectionResult {
@@ -893,6 +903,10 @@ impl RecoveryOps for GRecovery {
             self.epochs[epoch].least_unacked(),
             &self.rtt_stats,
             &mut self.recovery_stats,
+            dgram_limited &&
+                update_rtt &&
+                spurious_losses == 0 &&
+                lost_packets == 0,
         );
 
         self.pto_count = 0;
@@ -932,6 +946,7 @@ impl RecoveryOps for GRecovery {
                 self.epochs[epoch].least_unacked(),
                 &self.rtt_stats,
                 &mut self.recovery_stats,
+                false,
             );
 
             self.lost_count += lost_packets;

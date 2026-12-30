@@ -469,6 +469,9 @@ struct BBRv2CongestionEvent {
     /// Total bytes inflight before the processing of the ack/loss events.
     prior_bytes_in_flight: usize,
 
+    /// An indivisible DATAGRAM was blocked by this window.
+    dgram_limited: bool,
+
     /// Total bytes inflight after the processing of the ack/loss events.
     bytes_in_flight: usize,
     /// Total bytes acked from acks in this event.
@@ -506,6 +509,7 @@ impl BBRv2CongestionEvent {
             prior_cwnd,
             prior_bytes_in_flight,
             is_probing_for_bandwidth,
+            dgram_limited: false,
             bytes_in_flight: 0,
             bytes_acked: 0,
             bytes_lost: 0,
@@ -710,7 +714,7 @@ impl CongestionControl for BBRv2 {
         &mut self, _rtt_updated: bool, prior_in_flight: usize,
         _bytes_in_flight: usize, event_time: Instant, acked_packets: &[Acked],
         lost_packets: &[Lost], least_unacked: u64, _rtt_stats: &RttStats,
-        recovery_stats: &mut RecoveryStats,
+        recovery_stats: &mut RecoveryStats, dgram_limited: bool,
     ) {
         let mut congestion_event = BBRv2CongestionEvent::new(
             event_time,
@@ -718,6 +722,7 @@ impl CongestionControl for BBRv2 {
             prior_in_flight,
             self.mode.is_probing_for_bandwidth(),
         );
+        congestion_event.dgram_limited = dgram_limited;
 
         let network_model = self.mode.network_model_mut();
         network_model.on_congestion_event_start(
@@ -827,6 +832,114 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    enum PendingDatagram {
+        Blocked,
+        Purged,
+        Replaced,
+        SmallBuffer,
+    }
+
+    #[rstest]
+    fn probe_up_with_a_partial_datagram_window(
+        #[values(
+            PendingDatagram::Blocked,
+            PendingDatagram::Purged,
+            PendingDatagram::Replaced,
+            PendingDatagram::SmallBuffer
+        )]
+        pending: PendingDatagram,
+    ) {
+        use crate::recovery::Recovery;
+        use crate::recovery::RecoveryOps;
+        use crate::test_utils;
+
+        let mut cfg =
+            test_utils::Pipe::default_config("bbr2_gcongestion").unwrap();
+        cfg.enable_dgram(true, 64, 64);
+        cfg.set_max_recv_udp_payload_size(1200);
+        cfg.set_max_ack_delay(1000);
+        let mut pipe = test_utils::Pipe::with_config(&mut cfg).unwrap();
+        pipe.handshake().unwrap();
+        pipe.advance().unwrap();
+
+        // Use the actual window after the handshake. Leave room for a
+        // smaller packet but not the next complete DATAGRAM.
+        let mut flight = Vec::new();
+        let data = [0; 1000];
+        loop {
+            let path = pipe.client.paths.get_active().unwrap();
+            let left = path.recovery.cwnd_available();
+            if left < data.len() {
+                break;
+            }
+            let len = data.len().min(left - data.len() / 2);
+            pipe.client.dgram_send(&data[..len]).unwrap();
+            flight.extend(test_utils::emit_flight(&mut pipe.client).unwrap());
+        }
+        pipe.client.dgram_send(&data).unwrap();
+        assert!(matches!(
+            pipe.client.send(&mut [0; 1200]),
+            Err(crate::Error::Done)
+        ));
+        assert_eq!(pipe.client.dgram_send_queue_len(), 1);
+
+        fn sender(c: &mut crate::Connection) -> &mut BBRv2 {
+            let path = c.paths.get_active_mut().unwrap();
+            let Recovery::GCongestion(g) = &mut path.recovery else {
+                unreachable!()
+            };
+            g.bbr_for_test()
+        }
+
+        let path = pipe.client.paths.get_active().unwrap();
+        let cwnd = path.recovery.cwnd();
+        let remaining = path.recovery.cwnd_available();
+        assert!((1..data.len()).contains(&remaining));
+
+        // Start the ACK in ProbeBW/Up with an established inflight bound.
+        // Keep the sampler for the packets actually sent by the client.
+        let bbr = sender(&mut pipe.client);
+        let mut model = std::mem::replace(
+            bbr.mode.network_model_mut(),
+            BBRv2NetworkModel::new(&bbr.params, Duration::from_millis(10)),
+        );
+        model.set_inflight_hi(cwnd);
+        bbr.mode = Mode::probe_bw(model, mode::Cycle {
+            phase: mode::CyclePhase::Up,
+            probe_up_bytes: Some(cwnd / 2),
+            ..Default::default()
+        });
+
+        match pending {
+            PendingDatagram::Blocked => (),
+            PendingDatagram::Purged => pipe.client.dgram_purge_outgoing(|_| true),
+            PendingDatagram::Replaced => {
+                pipe.client.dgram_purge_outgoing(|_| true);
+                pipe.client.dgram_send(&data).unwrap();
+            },
+            PendingDatagram::SmallBuffer => {
+                assert!(matches!(
+                    pipe.client.send(&mut [0; 64]),
+                    Err(crate::Error::Done)
+                ));
+            },
+        }
+
+        test_utils::process_flight(&mut pipe.server, flight).unwrap();
+        let acks = test_utils::emit_flight(&mut pipe.server).unwrap();
+        test_utils::process_flight(&mut pipe.client, acks).unwrap();
+
+        let hi = sender(&mut pipe.client).mode.network_model().inflight_hi();
+        if matches!(pending, PendingDatagram::Blocked) {
+            assert!(
+                hi > cwnd,
+                "inflight_hi={hi}, cwnd={cwnd}, remaining={remaining}"
+            );
+        } else {
+            assert_eq!(hi, cwnd);
+        }
+    }
 
     #[rstest]
     fn update_mss(#[values(false, true)] scale_pacing_rate_by_mss: bool) {
