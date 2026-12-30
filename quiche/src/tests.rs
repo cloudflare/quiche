@@ -5468,6 +5468,43 @@ fn invalid_initial_server(
 }
 
 #[rstest]
+/// Tests that the client discards Initial packets with a token.
+fn server_initial_with_token(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    // Client sends initial flight.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    let frames = [frame::Frame::Padding { len: 10 }];
+
+    // An Initial packet with a token is ignored.
+    pipe.server.token = Some(vec![0xba; 16]);
+
+    let written = test_utils::encode_pkt(
+        &mut pipe.server,
+        Type::Initial,
+        &frames,
+        &mut buf,
+    )
+    .unwrap();
+
+    assert_eq!(pipe.client_recv(&mut buf[..written]), Ok(written));
+    assert_eq!(pipe.client.recv_count, 0);
+    assert!(!pipe.client.got_peer_conn_id);
+
+    // The handshake still completes.
+    pipe.server.token = None;
+
+    assert_eq!(pipe.advance(), Ok(()));
+    assert!(pipe.client.is_established());
+    assert!(pipe.server.is_established());
+}
+
+#[rstest]
 /// Tests that invalid Initial packets received to cause
 /// the client to close the connection immediately.
 fn invalid_initial_client(

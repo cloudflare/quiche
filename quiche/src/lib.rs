@@ -3260,6 +3260,15 @@ impl<F: BufFactory> Connection<F> {
             return Err(Error::Done);
         }
 
+        // Initial packets sent by the server must not carry a token (RFC 9000,
+        // Section 17.2.2).
+        if hdr.ty == Type::Initial &&
+            !self.is_server &&
+            hdr.token.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            return Err(Error::Done);
+        }
+
         // Long header packets have an explicit payload length, but short
         // packets don't so just use the remaining capacity in the buffer.
         let payload_len = if hdr.ty == Type::Short {
