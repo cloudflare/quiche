@@ -1470,6 +1470,253 @@ fn update_key_request_twice_error(
 }
 
 #[rstest]
+/// Tests that keys are updated before the AEAD confidentiality limit is
+/// reached, repeatedly and by both endpoints.
+fn key_update_on_confidentiality_limit(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] is_server: bool,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    for round in 1..=3 {
+        let conn = if is_server {
+            &mut pipe.server
+        } else {
+            &mut pipe.client
+        };
+        let key_phase = conn.key_phase;
+
+        let seal = conn.crypto_ctx[packet::Epoch::Application]
+            .crypto_seal
+            .as_mut()
+            .unwrap();
+        let limit = seal.alg().confidentiality_limit().unwrap();
+
+        // The next packet still uses the current key, the one after it doesn't.
+        seal.sealed_count = limit / 2 - 1;
+
+        for expected_key_phase in [key_phase, !key_phase] {
+            assert_eq!(pipe.client.stream_send(0, b"hello", false), Ok(5));
+            assert_eq!(pipe.server.stream_send(1, b"world", false), Ok(5));
+            assert_eq!(pipe.advance(), Ok(()));
+
+            assert_eq!(pipe.server.stream_recv(0, &mut buf), Ok((5, false)));
+            assert_eq!(pipe.client.stream_recv(1, &mut buf), Ok((5, false)));
+
+            if expected_key_phase == key_phase {
+                continue;
+            }
+
+            assert_eq!(pipe.client.key_phase, expected_key_phase);
+            assert_eq!(pipe.server.key_phase, expected_key_phase);
+        }
+
+        // The next update is allowed once the old keys can be discarded, even
+        // if `on_timeout()` isn't called.
+        for conn in [&mut pipe.client, &mut pipe.server] {
+            let crypto_ctx = &mut conn.crypto_ctx[packet::Epoch::Application];
+            let seal = crypto_ctx.crypto_seal.as_ref().unwrap();
+            assert!(seal.sealed_count < 100, "round {round}");
+
+            let key_update = crypto_ctx.key_update.as_mut().unwrap();
+            assert!(key_update.pn_on_update.is_some());
+            assert!(key_update.timer.is_some());
+
+            key_update.timer = Some(Instant::now());
+        }
+    }
+
+    assert_eq!(pipe.client.local_error(), None);
+    assert_eq!(pipe.server.local_error(), None);
+}
+
+#[rstest]
+/// Tests that packets sent by the peer before it responds to a
+/// locally-initiated key update can still be decrypted, also when reordered.
+fn local_key_update_reordered_packets(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Server sends two packets before it knows about the key update.
+    assert_eq!(pipe.server.stream_send(1, b"a", false), Ok(1));
+    let first = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert_eq!(pipe.server.stream_send(1, b"b", false), Ok(1));
+    let second = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    assert_eq!(pipe.client_update_key(), Ok(()));
+
+    // An old packet doesn't complete the update.
+    assert_eq!(test_utils::process_flight(&mut pipe.client, first), Ok(()));
+    let key_update = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .key_update
+        .as_ref()
+        .unwrap();
+    assert_eq!(key_update.pn_on_update, None);
+    assert_eq!(key_update.timer, None);
+
+    // Server responds to the update.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(pipe.server.stream_send(1, b"c", false), Ok(1));
+    let third = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    assert_eq!(test_utils::process_flight(&mut pipe.client, third), Ok(()));
+    assert!(pipe.client.crypto_ctx[packet::Epoch::Application]
+        .key_update
+        .as_ref()
+        .unwrap()
+        .pn_on_update
+        .is_some());
+
+    // The packet delayed until after the update uses the old key.
+    assert_eq!(test_utils::process_flight(&mut pipe.client, second), Ok(()));
+    assert_eq!(pipe.client.stream_recv(1, &mut buf), Ok((3, false)));
+    assert_eq!(&buf[..3], b"abc");
+}
+
+#[rstest]
+/// Tests that the connection is closed when the AEAD confidentiality limit is
+/// reached but the previous key update hasn't completed yet.
+fn close_on_confidentiality_limit(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // The peer never responds to this update.
+    assert_eq!(pipe.client_update_key(), Ok(()));
+
+    let seal = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .crypto_seal
+        .as_mut()
+        .unwrap();
+    let limit = seal.alg().confidentiality_limit().unwrap();
+    seal.sealed_count = limit - 2;
+
+    // The last packet allowed by the limit closes the connection.
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(flight.len(), 2);
+    assert_eq!(
+        pipe.client.local_error().unwrap().error_code,
+        WireErrorCode::AeadLimitReached as u64
+    );
+
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.peer_error().unwrap().error_code,
+        WireErrorCode::AeadLimitReached as u64
+    );
+
+    let seal = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .crypto_seal
+        .as_ref()
+        .unwrap();
+    assert_eq!(seal.sealed_count, limit);
+}
+
+#[rstest]
+/// Tests that the AEAD confidentiality limit is also enforced when keys can't
+/// be updated because the handshake hasn't been confirmed.
+fn close_on_confidentiality_limit_handshake_not_confirmed(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert_eq!(test_utils::process_flight(&mut pipe.client, flight), Ok(()));
+
+    assert!(pipe.client.is_established());
+    assert!(!pipe.client.handshake_confirmed);
+
+    let seal = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .crypto_seal
+        .as_mut()
+        .unwrap();
+    let limit = seal.alg().confidentiality_limit().unwrap();
+    seal.sealed_count = limit - 1;
+
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(!pipe.client.key_phase);
+
+    // The CONNECTION_CLOSE frame is sent in a Handshake packet, so no more
+    // packets are encrypted with the 1-RTT key.
+    let seal = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .crypto_seal
+        .as_ref()
+        .unwrap();
+    assert_eq!(seal.sealed_count, limit - 1);
+
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.peer_error().unwrap().error_code,
+        WireErrorCode::AeadLimitReached as u64
+    );
+}
+
+#[rstest]
+/// Tests that the last packet allowed by the AEAD confidentiality limit is used
+/// for the CONNECTION_CLOSE frame, rather than for probing another path.
+fn close_on_confidentiality_limit_while_probing(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] use_explicit_path: bool,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = pipe_with_exchanged_cids(&mut config, 16, 16, 1);
+
+    // The peer never responds to this update.
+    assert_eq!(pipe.client_update_key(), Ok(()));
+
+    let seal = pipe.client.crypto_ctx[packet::Epoch::Application]
+        .crypto_seal
+        .as_mut()
+        .unwrap();
+    let limit = seal.alg().confidentiality_limit().unwrap();
+    seal.sealed_count = limit - 1;
+
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+    let server_addr = test_utils::Pipe::server_addr();
+    assert_eq!(pipe.client.probe_path(client_addr_2, server_addr), Ok(1));
+
+    if use_explicit_path {
+        assert_eq!(
+            test_utils::emit_flight_on_path(
+                &mut pipe.client,
+                Some(client_addr_2),
+                Some(server_addr),
+            ),
+            Err(Error::Done)
+        );
+    }
+
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(flight.len(), 1);
+    assert_eq!(flight[0].1.from, test_utils::Pipe::client_addr());
+
+    assert_eq!(test_utils::process_flight(&mut pipe.server, flight), Ok(()));
+    assert_eq!(
+        pipe.server.peer_error().unwrap().error_code,
+        WireErrorCode::AeadLimitReached as u64
+    );
+}
+
+#[rstest]
 /// Tests that receiving a MAX_STREAM_DATA frame for a receive-only
 /// unidirectional stream is forbidden.
 fn max_stream_data_receive_uni(

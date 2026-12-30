@@ -394,34 +394,7 @@ impl<F: BufFactory> Pipe<F> {
     }
 
     pub fn client_update_key(&mut self) -> Result<()> {
-        let crypto_ctx = &mut self.client.crypto_ctx[packet::Epoch::Application];
-
-        let open_next = crypto_ctx
-            .crypto_open
-            .as_ref()
-            .unwrap()
-            .derive_next_packet_key()
-            .unwrap();
-
-        let seal_next = crypto_ctx
-            .crypto_seal
-            .as_ref()
-            .unwrap()
-            .derive_next_packet_key()?;
-
-        let open_prev = crypto_ctx.crypto_open.replace(open_next);
-        crypto_ctx.crypto_seal.replace(seal_next);
-
-        crypto_ctx.key_update = Some(packet::KeyUpdate {
-            crypto_open: open_prev.unwrap(),
-            pn_on_update: self.client.next_pkt_num,
-            update_acked: true,
-            timer: Instant::now(),
-        });
-
-        self.client.key_phase = !self.client.key_phase;
-
-        Ok(())
+        self.client.initiate_key_update(Instant::now())
     }
 }
 

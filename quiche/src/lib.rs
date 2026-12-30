@@ -3383,7 +3383,10 @@ impl<F: BufFactory> Connection<F> {
                 .key_update
                 .as_ref()
                 .and_then(|key_update| {
-                    (pn < key_update.pn_on_update).then_some(key_update)
+                    key_update
+                        .pn_on_update
+                        .is_none_or(|pn_on_update| pn < pn_on_update)
+                        .then_some(key_update)
                 })
             {
                 aead = &key_update.crypto_open;
@@ -3465,36 +3468,34 @@ impl<F: BufFactory> Connection<F> {
 
             self.crypto_ctx[epoch].key_update = Some(packet::KeyUpdate {
                 crypto_open: open_prev,
-                pn_on_update: pn,
+                pn_on_update: Some(pn),
                 update_acked: false,
-                timer: now + (recv_path.recovery.pto() * 3),
+                timer: Some(now + (recv_path.recovery.pto() * 3)),
             });
 
             self.key_phase = !self.key_phase;
 
-            qlog_with_type!(QLOG_PACKET_RX, self.qlog, q, {
-                let trigger = Some(
-                    qlog::events::quic::KeyUpdateOrRetiredTrigger::RemoteUpdate,
-                );
+            #[cfg(feature = "qlog")]
+            self.qlog_key_update(
+                qlog::events::quic::KeyUpdateOrRetiredTrigger::RemoteUpdate,
+                now,
+            );
+        } else if hdr.ty == Type::Short && hdr.key_phase == self.key_phase {
+            // The first packet received with the new keys completes a
+            // locally-initiated key update.
+            if let Some(key_update) = self.crypto_ctx[epoch]
+                .key_update
+                .as_mut()
+                .filter(|key_update| key_update.pn_on_update.is_none())
+            {
+                trace!("{} local key update completed", self.trace_id);
 
-                let ev_data_client =
-                    EventData::QuicKeyUpdated(qlog::events::quic::KeyUpdated {
-                        key_type: qlog::events::quic::KeyType::Client1RttSecret,
-                        trigger: trigger.clone(),
-                        ..Default::default()
-                    });
+                let recv_path = self.paths.get_mut(recv_pid)?;
 
-                q.add_event_data_with_instant(ev_data_client, now).ok();
-
-                let ev_data_server =
-                    EventData::QuicKeyUpdated(qlog::events::quic::KeyUpdated {
-                        key_type: qlog::events::quic::KeyType::Server1RttSecret,
-                        trigger,
-                        ..Default::default()
-                    });
-
-                q.add_event_data_with_instant(ev_data_server, now).ok();
-            });
+                key_update.pn_on_update = Some(pn);
+                key_update.update_acked = false;
+                key_update.timer = Some(now + (recv_path.recovery.pto() * 3));
+            }
         }
 
         if !self.is_server && !self.got_peer_conn_id {
@@ -4044,6 +4045,11 @@ impl<F: BufFactory> Connection<F> {
             return Err(Error::Done);
         }
 
+        // This might close the connection, so do it before selecting the path.
+        if self.local_error.is_none() {
+            self.enforce_confidentiality_limit(now)?;
+        }
+
         let mut has_initial = false;
 
         let mut done = 0;
@@ -4062,6 +4068,12 @@ impl<F: BufFactory> Connection<F> {
         };
 
         let send_path = self.paths.get_mut(send_pid)?;
+
+        // A closing connection only sends the CONNECTION_CLOSE frame, on the
+        // active path.
+        if self.local_error.is_some() && !send_path.active() {
+            return Err(Error::Done);
+        }
 
         // Increase the maximum datagram size for a PMTUD probe.
         if let Some(pmtud) = send_path.pmtud.as_mut() {
@@ -7241,7 +7253,7 @@ impl<F: BufFactory> Connection<F> {
             let key_update_timer = self.crypto_ctx[packet::Epoch::Application]
                 .key_update
                 .as_ref()
-                .map(|key_update| key_update.timer);
+                .and_then(|key_update| key_update.timer);
 
             let timers = [self.idle_timer, path_timer, key_update_timer];
 
@@ -7299,7 +7311,7 @@ impl<F: BufFactory> Connection<F> {
         if let Some(timer) = self.crypto_ctx[packet::Epoch::Application]
             .key_update
             .as_ref()
-            .map(|key_update| key_update.timer)
+            .and_then(|key_update| key_update.timer)
         {
             if timer <= now {
                 // Discard previous key once key update timer expired.
@@ -9134,6 +9146,121 @@ impl<F: BufFactory> Connection<F> {
         }
 
         Ok(())
+    }
+
+    /// Updates the 1-RTT keys, or closes the connection, before the number of
+    /// packets encrypted with the same key exceeds the AEAD's limit.
+    ///
+    /// See <https://www.rfc-editor.org/rfc/rfc9001#section-6.6>.
+    fn enforce_confidentiality_limit(&mut self, now: Instant) -> Result<()> {
+        let crypto_ctx = &self.crypto_ctx[packet::Epoch::Application];
+
+        let Some(seal) = crypto_ctx.crypto_seal.as_ref() else {
+            return Ok(());
+        };
+
+        let Some(limit) = seal.alg().confidentiality_limit() else {
+            return Ok(());
+        };
+
+        // Start early, to leave time for a previous update to complete.
+        if seal.sealed_count < limit / 2 {
+            return Ok(());
+        }
+
+        // Wait until the key used before the previous update can be discarded.
+        // On a busy connection `on_timeout()` might not have been called yet.
+        let is_previous_update_done =
+            crypto_ctx.key_update.as_ref().is_none_or(|key_update| {
+                key_update.timer.is_some_and(|timer| timer <= now)
+            });
+
+        // Keys can't be updated before the handshake is confirmed, and not
+        // again before the peer acknowledged a packet encrypted with the
+        // current ones.
+        let largest_acked = self
+            .paths
+            .iter()
+            .filter_map(|(_, p)| {
+                p.recovery
+                    .get_largest_acked_on_epoch(packet::Epoch::Application)
+            })
+            .max();
+
+        if self.handshake_confirmed &&
+            is_previous_update_done &&
+            largest_acked >= seal.first_pkt_num()
+        {
+            return self.initiate_key_update(now);
+        }
+
+        // Keep the last packet for the CONNECTION_CLOSE frame.
+        if seal.sealed_count >= limit - 1 {
+            trace!("{} AEAD confidentiality limit reached", self.trace_id);
+
+            self.close(false, WireErrorCode::AeadLimitReached as u64, b"")?;
+        }
+
+        Ok(())
+    }
+
+    /// Switches to the next 1-RTT keys.
+    ///
+    /// The previous key is kept to decrypt packets the peer sent before it
+    /// switched as well.
+    #[allow(unused_variables)]
+    fn initiate_key_update(&mut self, now: Instant) -> Result<()> {
+        let crypto_ctx = &mut self.crypto_ctx[packet::Epoch::Application];
+
+        let (Some(open), Some(seal)) =
+            (&mut crypto_ctx.crypto_open, &mut crypto_ctx.crypto_seal)
+        else {
+            return Err(Error::InvalidState);
+        };
+
+        trace!("{} locally-initiated key update", self.trace_id);
+
+        let open_next = open.derive_next_packet_key()?;
+        *seal = seal.derive_next_packet_key()?;
+
+        crypto_ctx.key_update = Some(packet::KeyUpdate {
+            crypto_open: std::mem::replace(open, open_next),
+            pn_on_update: None,
+            update_acked: false,
+            timer: None,
+        });
+
+        self.key_phase = !self.key_phase;
+
+        #[cfg(feature = "qlog")]
+        self.qlog_key_update(
+            qlog::events::quic::KeyUpdateOrRetiredTrigger::LocalUpdate,
+            now,
+        );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "qlog")]
+    fn qlog_key_update(
+        &mut self, trigger: qlog::events::quic::KeyUpdateOrRetiredTrigger,
+        now: Instant,
+    ) {
+        qlog_with_type!(QLOG_PACKET_RX, self.qlog, q, {
+            for key_type in [
+                qlog::events::quic::KeyType::Client1RttSecret,
+                qlog::events::quic::KeyType::Server1RttSecret,
+            ] {
+                let ev_data =
+                    EventData::QuicKeyUpdated(qlog::events::quic::KeyUpdated {
+                        key_type,
+                        trigger: Some(trigger.clone()),
+                        ..Default::default()
+                    });
+
+                q.add_event_data_with_instant(ev_data, now).ok();
+            }
+        });
     }
 
     /// Drops the keys and recovery state for the given epoch.
