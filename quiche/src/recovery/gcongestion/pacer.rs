@@ -80,6 +80,11 @@ pub struct Pacer {
 }
 
 impl Pacer {
+    #[cfg(test)]
+    pub(super) fn bbr_for_test(&mut self) -> &mut BBRv2 {
+        &mut self.sender
+    }
+
     /// Create a new [`Pacer`] with and underlying [`Congestion`]
     /// implementation, and an optional throttling as specified by
     /// `max_pacing_rate`.
@@ -189,7 +194,7 @@ impl Pacer {
         &mut self, rtt_updated: bool, prior_in_flight: usize,
         bytes_in_flight: usize, event_time: Instant, acked_packets: &[Acked],
         lost_packets: &[Lost], least_unacked: u64, rtt_stats: &RttStats,
-        recovery_stats: &mut RecoveryStats,
+        recovery_stats: &mut RecoveryStats, dgram_limited: bool,
     ) {
         self.sender.on_congestion_event(
             rtt_updated,
@@ -201,6 +206,7 @@ impl Pacer {
             least_unacked,
             rtt_stats,
             recovery_stats,
+            dgram_limited,
         );
 
         if !self.enabled {
@@ -338,6 +344,7 @@ mod tests {
             burst,
             &rtt_stats,
             &mut RecoveryStats::default(),
+            false,
         );
 
         pacer.on_congestion_event(
@@ -350,6 +357,7 @@ mod tests {
             burst,
             &rtt_stats,
             &mut RecoveryStats::default(),
+            false,
         );
         assert_eq!(pacer.burst_tokens, 0);
 
@@ -366,6 +374,7 @@ mod tests {
             burst,
             &rtt_stats,
             &mut RecoveryStats::default(),
+            false,
         );
         assert_eq!(pacer.burst_tokens, 0);
 
@@ -385,6 +394,7 @@ mod tests {
             burst + 2,
             &rtt_stats,
             &mut RecoveryStats::default(),
+            false,
         );
         assert_eq!(pacer.burst_tokens, INITIAL_UNPACED_BURST);
 

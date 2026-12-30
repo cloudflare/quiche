@@ -596,9 +596,17 @@ impl ProbeBW {
             // the number of bytes delivered in a round is larger inflight_hi.
             return;
         } else {
-            // TODO(vlad): probe_up_simplify_inflight_hi?
-            if congestion_event.prior_bytes_in_flight <
-                congestion_event.prior_cwnd
+            // A DATAGRAM can exhaust usable cwnd without filling the
+            // last few bytes. Only count confirmed pressure in a round
+            // without loss. Leave the full-window case unchanged.
+            let blocked = congestion_event.dgram_limited &&
+                congestion_event.bytes_acked > 0 &&
+                self.model.loss_events_in_round() == 0 &&
+                congestion_event.last_packet_send_state.is_valid &&
+                congestion_event.prior_bytes_in_flight > 0;
+            if !blocked &&
+                congestion_event.prior_bytes_in_flight <
+                    congestion_event.prior_cwnd
             {
                 // Not fully utilizing cwnd, so can't safely grow.
                 return;
@@ -659,6 +667,7 @@ mod tests {
                     event_time: probe_bw.cycle.start_time,
                     prior_cwnd: probe_bw.model.inflight_hi(),
                     prior_bytes_in_flight: probe_bw.model.inflight_hi(),
+                    dgram_limited: false,
                     bytes_in_flight: 0,
                     bytes_acked,
                     bytes_lost: 0,

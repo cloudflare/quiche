@@ -1341,6 +1341,30 @@ pub enum TxBufferTrackingState {
     Inconsistent,
 }
 
+/// Evidence that the congestion window alone prevented sending a complete
+/// DATAGRAM. A subsequent send, queue purge or path change invalidates it.
+struct DatagramBlock {
+    path: usize,
+    len: usize,
+    cwnd: usize,
+    remaining: usize,
+    deadline: Instant,
+}
+
+impl DatagramBlock {
+    fn matches(
+        &self, now: Instant, path: usize, head: Option<usize>, cwnd: usize,
+        remaining: usize,
+    ) -> bool {
+        now < self.deadline &&
+            remaining > 0 &&
+            path == self.path &&
+            head == Some(self.len) &&
+            cwnd == self.cwnd &&
+            remaining == self.remaining
+    }
+}
+
 /// Tracks if the connection hit the peer stream limit and which
 /// STREAMS_BLOCKED frames have been sent.
 #[derive(Default)]
@@ -1609,6 +1633,7 @@ where
     /// DATAGRAM queues.
     dgram_recv_queue: dgram::DatagramQueue<F>,
     dgram_send_queue: dgram::DatagramQueue<F>,
+    dgram_block: Option<DatagramBlock>,
 
     /// Whether to emit DATAGRAM frames in the next packet.
     emit_dgram: bool,
@@ -2269,6 +2294,7 @@ impl<F: BufFactory> Connection<F> {
                 config.dgram_send_max_queue_len,
             ),
 
+            dgram_block: None,
             emit_dgram: true,
 
             disable_dcid_reuse: config.disable_dcid_reuse,
@@ -4016,6 +4042,7 @@ impl<F: BufFactory> Connection<F> {
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>,
     ) -> Result<(usize, SendInfo)> {
+        self.dgram_block = None;
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -4134,6 +4161,9 @@ impl<F: BufFactory> Connection<F> {
 
             return Err(Error::Done);
         }
+
+        // A coalesced packet was sent, so this was not an empty send.
+        self.dgram_block = None;
 
         if has_initial && left > 0 && done < MIN_CLIENT_INITIAL_LEN {
             let pad_len = cmp::min(left, MIN_CLIENT_INITIAL_LEN - done);
@@ -4702,9 +4732,45 @@ impl<F: BufFactory> Connection<F> {
                 .saturating_sub(left_before_packing_ack_frame - left),
         );
 
+        // DATAGRAM frames are indivisible. Distinguish a lack of cwnd
+        // from a small output buffer, a probe or a turn given to STREAM.
+        let blocked = max_dgram_len.and_then(|max| {
+            if send_limit_from_cwnd >= left_before_packing_ack_frame ||
+                pkt_type != Type::Short ||
+                bypass_cwnd ||
+                is_closing ||
+                !frames.is_empty() ||
+                !path.active() ||
+                !path.validated() ||
+                !path.recovery.gcongestion_enabled() ||
+                (!self.emit_dgram && self.streams.has_flushable())
+            {
+                return None;
+            }
+
+            let len = self.dgram_send_queue.peek_front_len()?;
+            let frame_len = len + 1 + frame::MAX_DGRAM_OVERHEAD;
+            if len == 0 ||
+                len > max ||
+                frame_len <= send_limit_from_cwnd ||
+                frame_len > left_before_packing_ack_frame
+            {
+                return None;
+            }
+
+            Some(DatagramBlock {
+                path: send_pid,
+                len,
+                cwnd: path.recovery.cwnd(),
+                remaining: path.recovery.cwnd_available(),
+                deadline: path.recovery.loss_detection_timer()?,
+            })
+        });
+
         // Make sure there is enough space for the minimum payload length.
         // ACK frames are always longer than that.
         if frames.is_empty() && left < PAYLOAD_MIN_LEN {
+            self.dgram_block = blocked;
             path.recovery.update_app_limited(false);
             return Err(Error::Done);
         }
@@ -5479,6 +5545,7 @@ impl<F: BufFactory> Connection<F> {
         }
 
         if frames.is_empty() {
+            self.dgram_block = blocked;
             // When we reach this point we are not able to write more, so set
             // app_limited to false.
             path.recovery.update_app_limited(false);
@@ -7153,6 +7220,7 @@ impl<F: BufFactory> Connection<F> {
     #[inline]
     pub fn dgram_purge_outgoing<FN: Fn(&[u8]) -> bool>(&mut self, f: FN) {
         self.dgram_send_queue.purge(f);
+        self.dgram_block = None;
     }
 
     /// Returns the maximum DATAGRAM payload that can be sent.
@@ -7271,6 +7339,7 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// If no timeout has occurred it does nothing.
     pub fn on_timeout(&mut self) {
+        self.dgram_block = None;
         let now = Instant::now();
 
         if let Some(draining_timer) = self.draining_timer {
@@ -8555,6 +8624,7 @@ impl<F: BufFactory> Connection<F> {
             frame::Frame::ACK {
                 ranges, ack_delay, ..
             } => {
+                let block = self.dgram_block.take();
                 let ack_delay = ack_delay
                     .checked_mul(2_u64.pow(
                         self.peer_transport_params.ack_delay_exponent as u32,
@@ -8576,7 +8646,22 @@ impl<F: BufFactory> Connection<F> {
                     "ACK frames should always have at least one ack range",
                 );
 
-                for (_, p) in self.paths.iter_mut() {
+                // Only the first ACK can consume the observation, even if
+                // it acknowledges nothing new or arrives on another path.
+                let block = block.filter(|b| {
+                    b.path == recv_path_id &&
+                        self.paths
+                            .get(b.path)
+                            .is_ok_and(|p| p.active() && p.validated()) &&
+                        epoch == packet::Epoch::Application &&
+                        self.is_established() &&
+                        self.local_error.is_none() &&
+                        !self.is_draining() &&
+                        self.dgram_max_writable_len()
+                            .is_some_and(|n| b.len <= n)
+                });
+
+                for (pid, p) in self.paths.iter_mut() {
                     if self.pkt_num_spaces[epoch]
                         .largest_tx_pkt_num
                         .is_some_and(|largest_sent| largest_sent < largest_acked)
@@ -8590,6 +8675,18 @@ impl<F: BufFactory> Connection<F> {
 
                     if is_app_limited {
                         p.recovery.delivery_rate_update_app_limited(true);
+                    }
+
+                    if let (Some(b), recovery::Recovery::GCongestion(g)) =
+                        (block.as_ref(), &mut p.recovery)
+                    {
+                        g.dgram_limited = b.matches(
+                            now,
+                            pid,
+                            self.dgram_send_queue.peek_front_len(),
+                            g.cwnd(),
+                            g.cwnd_available(),
+                        );
                     }
 
                     let OnAckReceivedOutcome {
@@ -9427,6 +9524,7 @@ impl<F: BufFactory> Connection<F> {
 
     /// Sets the path with identifier 'path_id' to be active.
     fn set_active_path(&mut self, path_id: usize, now: Instant) -> Result<()> {
+        self.dgram_block = None;
         if let Ok(old_active_path) = self.paths.get_active_mut() {
             for &e in packet::Epoch::epochs(
                 packet::Epoch::Initial..=packet::Epoch::Application,
