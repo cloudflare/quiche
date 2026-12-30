@@ -109,6 +109,18 @@ impl Algorithm {
             Algorithm::ChaCha20_Poly1305 => 12,
         }
     }
+
+    /// Returns the maximum number of packets that can be encrypted with the
+    /// same key, or `None` if it's larger than the number of possible packets.
+    ///
+    /// See <https://www.rfc-editor.org/rfc/rfc9001#section-6.6>.
+    pub const fn confidentiality_limit(self) -> Option<u64> {
+        match self {
+            Algorithm::AES128_GCM => Some(1 << 23),
+            Algorithm::AES256_GCM => Some(1 << 23),
+            Algorithm::ChaCha20_Poly1305 => None,
+        }
+    }
 }
 
 #[allow(non_camel_case_types)]
@@ -224,6 +236,12 @@ pub struct Seal {
     header: HeaderProtectionKey,
 
     packet: PacketKey,
+
+    /// Number of packets encrypted with this key.
+    pub(crate) sealed_count: u64,
+
+    /// The packet number of the first packet encrypted with this key.
+    first_pkt_num: Option<u64>,
 }
 
 impl Seal {
@@ -244,6 +262,10 @@ impl Seal {
             header: HeaderProtectionKey::new(alg, hp_key)?,
 
             packet: PacketKey::new(alg, key, iv, Self::ENCRYPT)?,
+
+            sealed_count: 0,
+
+            first_pkt_num: None,
         })
     }
 
@@ -256,6 +278,10 @@ impl Seal {
             header: HeaderProtectionKey::from_secret(aead, secret)?,
 
             packet: PacketKey::from_secret(aead, secret, Self::ENCRYPT)?,
+
+            sealed_count: 0,
+
+            first_pkt_num: None,
         })
     }
 
@@ -285,13 +311,24 @@ impl Seal {
             header: self.header.clone(),
 
             packet: next_packet_key,
+
+            sealed_count: 0,
+
+            first_pkt_num: None,
         })
+    }
+
+    pub fn first_pkt_num(&self) -> Option<u64> {
+        self.first_pkt_num
     }
 
     pub fn seal_with_u64_counter(
         &mut self, counter: u64, ad: &[u8], buf: &mut [u8], in_len: usize,
         extra_in: Option<&[u8]>,
     ) -> Result<usize> {
+        self.sealed_count += 1;
+        self.first_pkt_num.get_or_insert(counter);
+
         if cfg!(feature = "fuzzing") {
             let tag_len = self.alg.tag_len();
 

@@ -849,16 +849,20 @@ pub struct KeyUpdate {
     /// 1-RTT key used prior to a key update.
     pub crypto_open: crypto::Open,
 
-    /// The packet number triggered the latest key-update.
+    /// The packet number of the first packet received with the new key.
     ///
-    /// Incoming packets with lower pn should use this (prev) crypto key.
-    pub pn_on_update: u64,
+    /// Incoming packets with lower pn should use this (prev) crypto key. This
+    /// is `None` until the peer responds to a locally-initiated key update.
+    pub pn_on_update: Option<u64>,
 
     /// Whether ACK frame for key-update has been sent.
     pub update_acked: bool,
 
     /// When the old key should be discarded.
-    pub timer: Instant,
+    ///
+    /// This is `None` until the peer responds to a locally-initiated key
+    /// update.
+    pub timer: Option<Instant>,
 }
 
 pub struct PktNumSpace {
