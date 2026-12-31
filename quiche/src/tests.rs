@@ -9348,6 +9348,209 @@ fn handshake_anti_deadlock(
 }
 
 #[rstest]
+/// Tests that the connection is closed once more packets failed authentication
+/// than the AEAD's integrity limit allows.
+fn close_on_integrity_limit(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] is_server: bool,
+    #[values(
+        (crypto::Algorithm::AES128_GCM, 1 << 52),
+        (crypto::Algorithm::AES256_GCM, 1 << 52),
+        (crypto::Algorithm::ChaCha20_Poly1305, 1 << 36)
+    )]
+    alg_and_limit: (crypto::Algorithm, u64),
+) {
+    let (alg, limit) = alg_and_limit;
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Use the tested algorithm, whichever one was negotiated.
+    for conn in [&mut pipe.client, &mut pipe.server] {
+        let crypto_ctx = &mut conn.crypto_ctx[packet::Epoch::Application];
+        let secret = [0xab; 32];
+
+        crypto_ctx.crypto_open =
+            Some(crypto::Open::from_secret(alg, &secret).unwrap());
+        crypto_ctx.crypto_seal =
+            Some(crypto::Seal::from_secret(alg, &secret).unwrap());
+    }
+
+    let info = if is_server {
+        RecvInfo {
+            to: test_utils::Pipe::server_addr(),
+            from: test_utils::Pipe::client_addr(),
+        }
+    } else {
+        RecvInfo {
+            to: test_utils::Pipe::client_addr(),
+            from: test_utils::Pipe::server_addr(),
+        }
+    };
+
+    let (conn, peer) = if is_server {
+        (&mut pipe.server, &mut pipe.client)
+    } else {
+        (&mut pipe.client, &mut pipe.server)
+    };
+
+    let stream_id = if is_server { 0 } else { 1 };
+
+    let mut recv_from_peer = |conn: &mut Connection, data, is_forged| {
+        let frames = [frame::Frame::Stream {
+            stream_id,
+            data: <RangeBuf>::from(data, 0, false),
+        }];
+
+        let len =
+            test_utils::encode_pkt(peer, Type::Short, &frames, &mut buf).unwrap();
+
+        if is_forged {
+            buf[len - 1] ^= 1;
+        }
+
+        assert_eq!(conn.recv(&mut buf[..len], info), Ok(len));
+    };
+
+    conn.auth_failed_count = limit - 1;
+
+    // The last failure allowed doesn't affect the connection.
+    recv_from_peer(conn, b"forged", true);
+    assert_eq!(conn.local_error(), None);
+
+    recv_from_peer(conn, b"hello", false);
+    assert!(conn.stream_readable(stream_id));
+
+    let recv_count = conn.recv_count;
+
+    // The next one closes it.
+    recv_from_peer(conn, b"forged", true);
+    assert_eq!(
+        conn.local_error(),
+        Some(&ConnectionError {
+            is_app: false,
+            error_code: WireErrorCode::AeadLimitReached as u64,
+            reason: vec![],
+        })
+    );
+
+    // No more packets are processed, not even valid ones.
+    recv_from_peer(conn, b"hello, world", false);
+    assert_eq!(conn.recv_count, recv_count);
+
+    // The peer is told about the reason.
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let peer = if is_server {
+        &pipe.client
+    } else {
+        &pipe.server
+    };
+    assert_eq!(
+        peer.peer_error().map(|e| e.error_code),
+        Some(WireErrorCode::AeadLimitReached as u64)
+    );
+}
+
+#[rstest]
+/// Tests that packets failing authentication are counted across all keys, and
+/// that packets dropped for other reasons are not.
+fn count_auth_failures_across_keys(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+
+    // Give both endpoints their Handshake keys.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    let frames = [
+        frame::Frame::Ping { mtu_probe: None },
+        frame::Frame::Padding { len: 10 },
+    ];
+
+    let forged_len = test_utils::encode_pkt(
+        &mut pipe.client,
+        Type::Handshake,
+        &frames,
+        &mut buf,
+    )
+    .unwrap();
+    buf[forged_len - 1] ^= 1;
+
+    let mut forged_handshake = buf[..forged_len].to_vec();
+    assert_eq!(
+        pipe.server_recv(&mut forged_handshake.clone()),
+        Ok(forged_len)
+    );
+    assert_eq!(pipe.server.auth_failed_count, 1);
+
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // The padding after coalesced packets might look like a packet too, so
+    // don't rely on the exact count after the handshake.
+    let count = pipe.server.auth_failed_count;
+    assert!(count >= 1);
+
+    // The server discarded its Handshake keys, so it can't authenticate the
+    // packet anymore.
+    assert_eq!(pipe.server_recv(&mut forged_handshake), Ok(forged_len));
+    assert_eq!(pipe.server.auth_failed_count, count);
+
+    let mut server_recv = |pipe: &mut test_utils::Pipe, is_forged| {
+        let len = test_utils::encode_pkt(
+            &mut pipe.client,
+            Type::Short,
+            &frames,
+            &mut buf,
+        )
+        .unwrap();
+
+        if is_forged {
+            buf[len - 1] ^= 1;
+        }
+
+        let pkt = buf[..len].to_vec();
+
+        assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
+
+        pkt
+    };
+
+    server_recv(&mut pipe, true);
+    assert_eq!(pipe.server.auth_failed_count, count + 1);
+
+    // Same with a packet claiming to use the next key, and after the update.
+    assert_eq!(pipe.client_update_key(), Ok(()));
+
+    let key_phase = pipe.server.key_phase;
+    server_recv(&mut pipe, true);
+    assert_eq!(pipe.server.auth_failed_count, count + 2);
+    assert_eq!(pipe.server.key_phase, key_phase);
+
+    let mut valid = server_recv(&mut pipe, false);
+    assert_eq!(pipe.server.auth_failed_count, count + 2);
+    assert_ne!(pipe.server.key_phase, key_phase);
+
+    server_recv(&mut pipe, true);
+    assert_eq!(pipe.server.auth_failed_count, count + 3);
+
+    // Duplicate packets are authentic.
+    let len = valid.len();
+    assert_eq!(pipe.server_recv(&mut valid), Ok(len));
+    assert_eq!(pipe.server.auth_failed_count, count + 3);
+
+    assert_eq!(pipe.server.local_error(), None);
+}
+
+#[rstest]
 /// Tests that packets with corrupted type (from Handshake to Initial) are
 /// properly ignored.
 fn handshake_packet_type_corruption(
