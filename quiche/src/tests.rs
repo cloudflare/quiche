@@ -14973,3 +14973,77 @@ fn server_qlog() {
         panic!("expected Qlog event");
     }
 }
+
+/// Tests that an ACK that arrives after its packet was declared lost still
+/// stops the retransmission. Otherwise the same data is sent forever on a path
+/// where packets are always reordered by more than the packet threshold.
+#[rstest]
+fn late_ack_stops_retransmission(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(false, true)] retransmit_before_late_ack: bool,
+    #[values(false, true)] ack_in_between: bool,
+) {
+    let mut buf = [0; 65535];
+
+    let mut pipe = test_utils::Pipe::new(cc_algorithm_name).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert_eq!(pipe.client.stream_send(4, b"request", true), Ok(7));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stream_recv(4, &mut buf), Ok((7, true)));
+    assert_eq!(pipe.server.stream_send(4, b"response", true), Ok(8));
+
+    let response = test_utils::emit_flight(&mut pipe.server).unwrap();
+
+    // The packets sent after the response overtake it. The client acks them
+    // once or twice before the response arrives.
+    let mut acks = Vec::new();
+    let pkt_thresh = pipe
+        .server
+        .paths
+        .get_active()
+        .unwrap()
+        .recovery
+        .pkt_thresh()
+        .unwrap();
+
+    for i in 0..=pkt_thresh {
+        pipe.server.send_ack_eliciting().unwrap();
+        let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+        test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+        if i == pkt_thresh || (ack_in_between && i == pkt_thresh - 1) {
+            acks.push(test_utils::emit_flight(&mut pipe.client).unwrap());
+        }
+    }
+
+    // The response arrives, so the last ACK covers it.
+    test_utils::process_flight(&mut pipe.client, response).unwrap();
+    assert_eq!(pipe.client.stream_recv(4, &mut buf), Ok((8, true)));
+    let late_ack = test_utils::emit_flight(&mut pipe.client).unwrap();
+
+    // The first ACKs make the server declare the response lost.
+    for ack in acks {
+        test_utils::process_flight(&mut pipe.server, ack).unwrap();
+    }
+    assert_eq!(pipe.server.stats().lost, 1);
+
+    if retransmit_before_late_ack {
+        // This one gets lost.
+        test_utils::emit_flight(&mut pipe.server).unwrap();
+        assert_eq!(pipe.server.stats().retrans, 1);
+    }
+    assert!(!pipe.server.streams.is_collected(4));
+
+    test_utils::process_flight(&mut pipe.server, late_ack).unwrap();
+    assert!(pipe.server.streams.is_collected(4));
+
+    // Nothing is retransmitted any more, also after more losses.
+    let stream_retrans_bytes = pipe.server.stats().stream_retrans_bytes;
+    test_utils::trigger_ack_based_loss(&mut pipe.server, &mut pipe.client);
+    assert_eq!(test_utils::emit_flight(&mut pipe.server), Err(Error::Done));
+    assert_eq!(
+        pipe.server.stats().stream_retrans_bytes,
+        stream_retrans_bytes
+    );
+}
