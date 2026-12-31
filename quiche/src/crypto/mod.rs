@@ -102,6 +102,18 @@ impl Algorithm {
         }
     }
 
+    /// Returns the maximum number of received packets that can fail
+    /// authentication within a connection, across all keys.
+    ///
+    /// See <https://www.rfc-editor.org/rfc/rfc9001#section-6.6>.
+    pub const fn integrity_limit(self) -> u64 {
+        match self {
+            Algorithm::AES128_GCM => 1 << 52,
+            Algorithm::AES256_GCM => 1 << 52,
+            Algorithm::ChaCha20_Poly1305 => 1 << 36,
+        }
+    }
+
     pub const fn nonce_len(self) -> usize {
         match self {
             Algorithm::AES128_GCM => 12,

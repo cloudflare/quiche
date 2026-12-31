@@ -1442,6 +1442,10 @@ where
     /// Total number of received packets.
     recv_count: usize,
 
+    /// Total number of received packets that failed authentication, across all
+    /// keys.
+    auth_failed_count: u64,
+
     /// Total number of sent packets.
     sent_count: usize,
 
@@ -2165,6 +2169,7 @@ impl<F: BufFactory> Connection<F> {
             application_protos: config.application_protos.clone(),
 
             recv_count: 0,
+            auth_failed_count: 0,
             sent_count: 0,
             lost_count: 0,
             spurious_lost_count: 0,
@@ -2999,6 +3004,21 @@ impl<F: BufFactory> Connection<F> {
         Ok(done)
     }
 
+    /// Counts a received packet that failed authentication, and closes the
+    /// connection once there are more of them than the AEAD's limit allows.
+    ///
+    /// See <https://www.rfc-editor.org/rfc/rfc9001#section-6.6>.
+    fn on_auth_failed(&mut self, integrity_limit: u64) {
+        self.auth_failed_count += 1;
+
+        if self.auth_failed_count > integrity_limit {
+            trace!("{} AEAD integrity limit reached", self.trace_id);
+
+            self.close(false, WireErrorCode::AeadLimitReached as u64, b"")
+                .ok();
+        }
+    }
+
     fn process_undecrypted_0rtt_packets(&mut self) -> Result<()> {
         // Process previously undecryptable 0-RTT packets if the decryption key
         // is now available.
@@ -3409,6 +3429,8 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
+        let integrity_limit = aead.alg().integrity_limit();
+
         let mut payload = packet::decrypt_pkt(
             &mut b,
             pn,
@@ -3417,6 +3439,10 @@ impl<F: BufFactory> Connection<F> {
             aead,
         )
         .map_err(|e| {
+            if e == Error::CryptoFail {
+                self.on_auth_failed(integrity_limit);
+            }
+
             drop_pkt_on_err(e, self.recv_count, self.is_server, &self.trace_id)
         })?;
 
