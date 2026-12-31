@@ -88,6 +88,23 @@ const GRANULARITY: Duration = Duration::from_millis(1);
 
 const MAX_PTO_PROBES_COUNT: usize = 2;
 
+/// Returns true if an ACK of `frame` still matters after the packet that
+/// carried it was declared lost.
+///
+/// The packet might only have been reordered. In that case its ACK shows that
+/// the peer has the content of these frames, so it is not sent again.
+///
+/// https://www.rfc-editor.org/rfc/rfc9000.html#section-13.3
+fn can_be_acked_after_loss(frame: &frame::Frame) -> bool {
+    matches!(
+        frame,
+        frame::Frame::CryptoHeader { .. } |
+            frame::Frame::StreamHeader { .. } |
+            frame::Frame::ResetStream { .. } |
+            frame::Frame::HandshakeDone
+    )
+}
+
 const MINIMUM_WINDOW_PACKETS: usize = 2;
 
 const LOSS_REDUCTION_FACTOR: f64 = 0.5;

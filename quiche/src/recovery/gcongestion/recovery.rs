@@ -20,6 +20,7 @@ use crate::recovery::QlogMetrics;
 use crate::frame;
 
 use crate::recovery::bytes_in_flight::BytesInFlight;
+use crate::recovery::can_be_acked_after_loss;
 use crate::recovery::gcongestion::Bandwidth;
 use crate::recovery::rtt::RttStats;
 use crate::recovery::CongestionControlAlgorithm;
@@ -53,6 +54,14 @@ const MAX_WINDOW_PACKETS: usize = 20_000;
 struct SentPacket {
     pkt_num: u64,
     status: SentStatus,
+}
+
+/// A packet that was declared lost, but might still be acked.
+#[derive(Debug)]
+struct LostPacket {
+    pkt_num: u64,
+    time_lost: Instant,
+    frames: SmallVec<[frame::Frame; 1]>,
 }
 
 #[derive(Debug)]
@@ -100,6 +109,11 @@ struct RecoveryEpoch {
     /// An association of packet numbers in a packet number space to information
     /// about them.
     sent_packets: VecDeque<SentPacket>,
+
+    /// Packets that were recently declared lost, in the order of their packet
+    /// numbers. This is separate from `sent_packets`, which drops lost packets
+    /// early and is walked on every ACK.
+    lost_packets: VecDeque<LostPacket>,
 
     loss_probes: usize,
     pkts_in_flight: usize,
@@ -184,6 +198,7 @@ impl RecoveryEpoch {
         let unacked_bytes = self.abandon(cc);
 
         std::mem::take(&mut self.sent_packets);
+        std::mem::take(&mut self.lost_packets);
         self.clear_lost_frames();
         std::mem::take(&mut self.acked_frames);
 
@@ -215,6 +230,18 @@ impl RecoveryEpoch {
                 // for a packet it did not send as
                 // a connection error of type PROTOCOL_VIOLATION
                 return Err(Error::OptimisticAckDetected);
+            }
+
+            let start = self
+                .lost_packets
+                .partition_point(|p| p.pkt_num < peer_sent_range.start);
+
+            for lost in self.lost_packets.range_mut(start..) {
+                if lost.pkt_num >= peer_sent_range.end {
+                    break;
+                }
+
+                self.acked_frames.extend(std::mem::take(&mut lost.frames));
             }
 
             // Because packets always have incrementing numbers, they are always
@@ -320,6 +347,20 @@ impl RecoveryEpoch {
                         ..
                     } = status.lose()
                     {
+                        let late_ack_frames: SmallVec<_> = frames
+                            .iter()
+                            .filter(|f| can_be_acked_after_loss(f))
+                            .cloned()
+                            .collect();
+
+                        if !late_ack_frames.is_empty() {
+                            self.lost_packets.push_back(LostPacket {
+                                pkt_num: *pkt_num,
+                                time_lost: now,
+                                frames: late_ack_frames,
+                            });
+                        }
+
                         self.lost_frames_ack.extend(frames);
 
                         if in_flight {
@@ -353,6 +394,17 @@ impl RecoveryEpoch {
 
             pmtud_lost_bytes,
             pmtud_lost_packets,
+        }
+    }
+
+    /// Forgets the packets that were declared lost more than `max_age` ago.
+    fn drain_lost_packets(&mut self, now: Instant, max_age: Duration) {
+        while self
+            .lost_packets
+            .front()
+            .is_some_and(|p| now.saturating_duration_since(p.time_lost) > max_age)
+        {
+            self.lost_packets.pop_front();
         }
     }
 
@@ -841,6 +893,9 @@ impl RecoveryOps for GRecovery {
             skip_pn,
             trace_id,
         )?;
+
+        let pto = self.pto();
+        self.epochs[epoch].drain_lost_packets(now, pto);
 
         self.lost_spurious_count += spurious_losses;
         if let Some(thresh) = spurious_pkt_thresh {

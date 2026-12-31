@@ -31,6 +31,8 @@ use std::time::Instant;
 
 use std::collections::VecDeque;
 
+use smallvec::SmallVec;
+
 use super::RecoveryConfig;
 use super::Sent;
 
@@ -54,6 +56,7 @@ use qlog::events::EventData;
 
 use super::Congestion;
 use crate::recovery::bytes_in_flight::BytesInFlight;
+use crate::recovery::can_be_acked_after_loss;
 use crate::recovery::rtt::RttStats;
 use crate::recovery::LossDetectionTimer;
 use crate::recovery::OnAckReceivedOutcome;
@@ -177,6 +180,9 @@ impl RecoveryEpoch {
                         .get_or_insert(largest_acked - unacked.pkt_num + 1);
                     unacked.time_acked = Some(now);
 
+                    self.acked_frames
+                        .extend(std::mem::take(&mut unacked.frames));
+
                     if unacked.in_flight {
                         has_in_flight_spurious_loss = true;
                     }
@@ -252,7 +258,14 @@ impl RecoveryEpoch {
             if unacked.time_sent <= lost_send_time ||
                 largest_acked >= unacked.pkt_num + pkt_thresh
             {
-                self.lost_frames_ack.extend(unacked.frames.drain(..));
+                let frames = std::mem::take(&mut unacked.frames);
+                let late_ack_frames: SmallVec<_> = frames
+                    .iter()
+                    .filter(|f| can_be_acked_after_loss(f))
+                    .cloned()
+                    .collect();
+
+                self.lost_frames_ack.extend(frames);
 
                 unacked.time_lost = Some(now);
 
@@ -280,6 +293,9 @@ impl RecoveryEpoch {
                         epoch
                     );
                 }
+
+                // Keep these for the case that the packet is acked later.
+                unacked.frames = late_ack_frames;
 
                 lost_packets += 1;
             } else {
