@@ -345,7 +345,6 @@ impl Frame {
             (packet::Type::ZeroRTT, Frame::NewToken { .. }) => false,
             (packet::Type::ZeroRTT, Frame::PathResponse { .. }) => false,
             (packet::Type::ZeroRTT, Frame::RetireConnectionId { .. }) => false,
-            (packet::Type::ZeroRTT, Frame::ConnectionClose { .. }) => false,
 
             // ACK, CRYPTO and CONNECTION_CLOSE can be sent on all other packet
             // types.
@@ -2069,7 +2068,7 @@ mod tests {
         assert!(Frame::from_bytes(&mut b, packet::Type::Initial).is_ok());
 
         let mut b = octets::Octets::with_slice(&d);
-        assert!(Frame::from_bytes(&mut b, packet::Type::ZeroRTT).is_err());
+        assert!(Frame::from_bytes(&mut b, packet::Type::ZeroRTT).is_ok());
 
         let mut b = octets::Octets::with_slice(&d);
         assert!(Frame::from_bytes(&mut b, packet::Type::Handshake).is_ok());
