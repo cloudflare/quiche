@@ -4980,7 +4980,7 @@ impl<F: BufFactory> Connection<F> {
                 if push_frame_to_pkt!(b, frames, frame, left) {
                     let recv_win = stream.recv.window();
 
-                    stream.recv.update_max_data(now);
+                    stream.recv.update_max_data();
 
                     self.streams.remove_almost_full(stream_id);
 
@@ -5014,7 +5014,7 @@ impl<F: BufFactory> Connection<F> {
                     self.should_send_max_data = false;
 
                     // Commits the new max_rx_data limit.
-                    flow_control.update_max_data(now);
+                    flow_control.update_max_data();
 
                     ack_eliciting = true;
                     in_flight = true;
