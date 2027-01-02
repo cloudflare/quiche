@@ -14973,3 +14973,37 @@ fn server_qlog() {
         panic!("expected Qlog event");
     }
 }
+
+#[rstest]
+fn disable_active_migration_blocks_client_migration(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_disable_active_migration(true);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let (c_cid, c_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&c_cid, c_reset_token, true), Ok(1));
+
+    let (s_cid, s_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.server.new_scid(&s_cid, s_reset_token, true), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr_2 = "127.0.0.1:5678".parse().unwrap();
+
+    assert_eq!(
+        pipe.client.probe_path(client_addr_2, server_addr),
+        Err(Error::InvalidState),
+    );
+    assert_eq!(
+        pipe.client.migrate_source(client_addr_2),
+        Err(Error::InvalidState),
+    );
+    assert_eq!(
+        pipe.client.migrate(client_addr_2, server_addr),
+        Err(Error::InvalidState),
+    );
+}
