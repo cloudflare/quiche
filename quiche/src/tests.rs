@@ -1913,6 +1913,41 @@ fn flow_control_update(
 }
 
 #[rstest]
+/// The limits are renewed before the peer has used half of the window, so that
+/// it can go on sending while the update is on its way.
+fn flow_control_update_before_half_window(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+    #[values(true, false)] discard: bool,
+) {
+    const STREAM_WINDOW: usize = 32 * 1024;
+    const WINDOW: usize = 2 * STREAM_WINDOW;
+    const READ: usize = WINDOW / 8 + 1;
+
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_initial_max_data(WINDOW as u64);
+    config.set_initial_max_stream_data_bidi_remote(STREAM_WINDOW as u64);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    assert_eq!(pipe.client.stream_send(0, &[0; READ], false), Ok(READ));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(
+        stream_recv_discard(&mut pipe.server, discard, 0),
+        Ok((READ, false))
+    );
+    assert_eq!(pipe.advance(), Ok(()));
+
+    // Everything that was read is given back, for the stream and for the
+    // connection.
+    assert_eq!(
+        pipe.client.streams.get(0).unwrap().send.max_off(),
+        (STREAM_WINDOW + READ) as u64
+    );
+    assert_eq!(pipe.client.max_tx_data, (WINDOW + READ) as u64);
+}
+
+#[rstest]
 /// Tests that flow control is properly updated even when a stream is shut
 /// down.
 fn flow_control_drain(

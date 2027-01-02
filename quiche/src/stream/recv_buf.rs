@@ -359,8 +359,8 @@ impl RecvBuf {
     }
 
     /// Commits the new max_data limit.
-    pub fn update_max_data(&mut self, now: Instant) {
-        self.flow_control.update_max_data(now);
+    pub fn update_max_data(&mut self) {
+        self.flow_control.update_max_data();
     }
 
     /// Return the new max_data limit.
