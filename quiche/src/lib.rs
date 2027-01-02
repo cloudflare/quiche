@@ -7382,6 +7382,9 @@ impl<F: BufFactory> Connection<F> {
     /// Returns the Destination Connection ID sequence number associated to that
     /// path.
     ///
+    /// This returns [`InvalidState`] if the peer set the
+    /// `disable_active_migration` transport parameter.
+    ///
     /// [`PathEvent::New`]: enum.PathEvent.html#variant.New
     /// [`OutOfIdentifiers`]: enum.Error.html#OutOfIdentifiers
     /// [`InvalidState`]: enum.Error.html#InvalidState
@@ -7390,6 +7393,10 @@ impl<F: BufFactory> Connection<F> {
     pub fn probe_path(
         &mut self, local_addr: SocketAddr, peer_addr: SocketAddr,
     ) -> Result<u64> {
+        if self.peer_transport_params.disable_active_migration {
+            return Err(Error::InvalidState);
+        }
+
         // We may want to probe an existing path.
         let pid = match self.paths.path_id_from_addrs(&(local_addr, peer_addr)) {
             Some(pid) => pid,
@@ -7427,12 +7434,17 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// Returns the Destination Connection ID associated to that migrated path.
     ///
+    /// This returns [`InvalidState`] if the peer set the
+    /// `disable_active_migration` transport parameter.
+    ///
     /// [`OutOfIdentifiers`]: enum.Error.html#OutOfIdentifiers
     /// [`InvalidState`]: enum.Error.html#InvalidState
     pub fn migrate(
         &mut self, local_addr: SocketAddr, peer_addr: SocketAddr,
     ) -> Result<u64> {
-        if self.is_server {
+        if self.is_server ||
+            self.peer_transport_params.disable_active_migration
+        {
             return Err(Error::InvalidState);
         }
 
