@@ -3026,21 +3026,36 @@ impl<F: BufFactory> Connection<F> {
             return false;
         }
 
-        // TODO: we should iterate over all active destination connection IDs
-        // and check against their reset token.
-        match self.peer_transport_params.stateless_reset_token {
-            Some(token) => {
-                let token_len = 16;
+        let token_len = 16;
+        let buf_token = &buf[buf_len - token_len..buf_len];
 
-                crypto::verify_slices_are_equal(
-                    &token.to_be_bytes(),
-                    &buf[buf_len - token_len..buf_len],
-                )
-                .is_ok()
-            },
+        let mut is_reset = false;
 
-            None => false,
+        if let Some(token) = self.peer_transport_params.stateless_reset_token {
+            is_reset |= crypto::verify_slices_are_equal(
+                &token.to_be_bytes(),
+                buf_token,
+            )
+            .is_ok();
         }
+
+        for entry in self.ids.dcids_iter() {
+            // Only tokens for connection IDs associated with a path are
+            // considered, while unused and retired IDs are excluded.
+            if entry.path_id.is_none() {
+                continue;
+            }
+
+            if let Some(token) = entry.reset_token {
+                is_reset |= crypto::verify_slices_are_equal(
+                    &token.to_be_bytes(),
+                    buf_token,
+                )
+                .is_ok();
+            }
+        }
+
+        is_reset
     }
 
     /// Processes a single QUIC packet received from the peer.

@@ -14973,3 +14973,40 @@ fn server_qlog() {
         panic!("expected Qlog event");
     }
 }
+
+#[rstest]
+fn stateless_reset_detects_new_connection_id_token(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    let mut config = test_utils::Pipe::default_config(cc_algorithm_name).unwrap();
+    config.set_active_connection_id_limit(2);
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let (c_cid, c_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.client.new_scid(&c_cid, c_reset_token, true), Ok(1));
+
+    let (s_cid, s_reset_token) = test_utils::create_cid_and_reset_token(16);
+    assert_eq!(pipe.server.new_scid(&s_cid, s_reset_token, true), Ok(1));
+
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.client.available_dcids(), 1);
+
+    let server_addr = test_utils::Pipe::server_addr();
+    let client_addr = "127.0.0.1:5678".parse().unwrap();
+    assert_eq!(pipe.client.probe_path(client_addr, server_addr), Ok(1));
+    assert_eq!(pipe.advance(), Ok(()));
+
+    let mut reset = vec![0x40; 5];
+    reset.extend_from_slice(&s_reset_token.to_be_bytes());
+
+    let info = RecvInfo {
+        from: server_addr,
+        to: client_addr,
+    };
+
+    let len = reset.len();
+    assert_eq!(pipe.client.recv(&mut reset, info), Ok(len));
+    assert!(pipe.client.is_closed() || pipe.client.is_draining());
+}
