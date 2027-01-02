@@ -14973,3 +14973,29 @@ fn server_qlog() {
         panic!("expected Qlog event");
     }
 }
+
+#[test]
+fn stateless_reset_enters_draining() {
+    let token = 0x1234_5678_9abc_def0_1122_3344_5566_7788u128;
+
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.set_stateless_reset_token(Some(token));
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+
+    let mut reset = vec![0x40; 5];
+    reset.extend_from_slice(&token.to_be_bytes());
+
+    let info = RecvInfo {
+        from: test_utils::Pipe::server_addr(),
+        to: test_utils::Pipe::client_addr(),
+    };
+
+    let len = reset.len();
+    assert_eq!(pipe.client.recv(&mut reset, info), Ok(len));
+
+    assert!(pipe.client.is_draining());
+    assert!(!pipe.client.is_closed());
+    assert!(pipe.client.timeout_instant().is_some());
+}

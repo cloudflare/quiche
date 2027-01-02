@@ -2973,7 +2973,8 @@ impl<F: BufFactory> Connection<F> {
                     if self.is_stateless_reset(&buf[len - left..len]) {
                         trace!("{} packet is a stateless reset", self.trace_id);
 
-                        self.mark_closed();
+                        let pto = self.paths.get_active()?.recovery.pto();
+                        self.draining_timer = Some(Instant::now() + (pto * 3));
                     }
 
                     left
